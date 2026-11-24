@@ -103,7 +103,7 @@ import { useDialogTarget } from '@/hooks/useDialogTarget';
 import { useDisclosure } from '@/hooks/useDisclosure';
 import { useListFilters } from '@/hooks/useListFilters';
 import { syncUrl } from '@/lib/links';
-import { sessionConnectionHint, sessionsByNotebook } from '@/lib/sessions';
+import { isPublicAppUser, sessionConnectionHint, sessionsByNotebook } from '@/lib/sessions';
 import { canEditProject, canManageProject, canUseApps } from '@/lib/roles';
 import { notebookAppUrl } from '@/lib/notebookUrls';
 import type { DropdownMenuOption } from '@/components/ui';
@@ -348,7 +348,9 @@ function useProjectContent() {
 	const computeLive = computeTarget ? sessionByNotebook.get(computeTarget.id) : undefined;
 	const computeEditSession = computeLive?.edit?.can?.stop ? computeLive.edit : undefined;
 	const computeAppSession =
-		computeLive?.apps?.length === 1 && computeLive.apps[0].can?.stop
+		computeLive?.apps?.length === 1 &&
+		computeLive.apps[0].can?.stop &&
+		!isPublicAppUser(computeLive.apps[0].user_id)
 			? computeLive.apps[0]
 			: undefined;
 

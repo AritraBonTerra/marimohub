@@ -1,13 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+	ALL_APP_POOL_NAMESPACES,
+	AppPoolStore,
 	createServices,
 	DEFAULT_APP_POOL_POLICY,
 	Millis,
 	ProxyExposure,
+	sessionAppPoolNamespace,
 	sessionAudience,
 	SubdomainExposure,
 } from '@marimo-hub/core';
-import type { DeepLink, ProjectIntegrationsService } from '@marimo-hub/core';
+import type { DeepLink, NotebookId, ProjectId, ProjectIntegrationsService } from '@marimo-hub/core';
 import {
 	ACTOR,
 	localResourceSecurity,
@@ -57,6 +60,38 @@ async function setupProjectAndNotebook() {
 		ACTOR,
 	);
 	return { bucket, services, project, notebook };
+}
+
+type SessionView = {
+	session_id: string;
+	sandbox_url?: string;
+	app_assignment?: { visit_id: string; generation: string };
+};
+
+async function publishLink(
+	client: ReturnType<typeof createTestApi>,
+	pid: ProjectId,
+	nid: NotebookId,
+	{ slug, allowProjectIntegrations }: { slug: string; allowProjectIntegrations?: boolean },
+) {
+	const base = `/projects/${pid}/notebooks/${nid}/deep-links`;
+	const link = await expectOk<DeepLink>(await client.request('POST', base, { slug }));
+	await expectOk(
+		await client.request('PATCH', `${base}/${slug}`, {
+			registration_id: link.registration_id,
+			access: { mode: 'public', allow_project_integrations: allowProjectIntegrations },
+		}),
+	);
+}
+
+async function openVisit(client: ReturnType<typeof createTestApi>, slug: string) {
+	return expectOk<{ status: string; visit_token: string }>(
+		await client.app.request('/api/public/v1/visits', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ slug }),
+		}),
+	);
 }
 
 afterEach(() => vi.restoreAllMocks());
@@ -472,6 +507,134 @@ describe('Public app links', () => {
 		};
 		expect(callCtx.scope).toBe('project-only');
 		expect(callCtx.resolveFederatedCredentials).toBeUndefined();
+	});
+
+	it('keeps opted-in links running credential-free once the deployment gate is off', async () => {
+		const { bucket, services, project, notebook } = await setupProjectAndNotebook();
+		await publishLink(
+			createTestApi({
+				bucket,
+				deps: { publicApps: makePublicConfig({ allowProjectIntegrations: true }) },
+			}),
+			project.id,
+			notebook.id,
+			{ slug: 'opted-in', allowProjectIntegrations: true },
+		);
+
+		const client = createTestApi({
+			bucket,
+			compute: makeFakeCompute(),
+			deps: { publicApps: makePublicConfig({ allowProjectIntegrations: false }) },
+		});
+		expect((await openVisit(client, 'opted-in')).status).toBe('running');
+		await sweepAppPools(client.deps);
+
+		const active = await services.sessions.listActivePublicApps();
+		expect(active).toHaveLength(1);
+		expect(sessionAppPoolNamespace(active[0])).toBe('public');
+	});
+
+	it.each([false, true])(
+		'keeps member controls off public pools (project integrations: %s)',
+		async (allowProjectIntegrations) => {
+			const { bucket, services, project, notebook } = await setupProjectAndNotebook();
+			const namespace = allowProjectIntegrations ? 'public-integrations' : 'public';
+			const client = createTestApi({
+				bucket,
+				compute: makeFakeCompute(),
+				deps: { publicApps: makePublicConfig({ allowProjectIntegrations }) },
+			});
+			await publishLink(client, project.id, notebook.id, {
+				slug: 'demo',
+				allowProjectIntegrations,
+			});
+			const sessionsPath = `/projects/${project.id}/notebooks/${notebook.id}/sessions`;
+			const member = await expectOk<SessionView>(
+				await client.request('POST', sessionsPath, { mode: 'app', app_visit_id: 'member' }),
+			);
+			const { visit_token } = await openVisit(client, 'demo');
+			const [{ session_id: publicId }] = await services.sessions.listActivePublicApps();
+			const readPools = () =>
+				Promise.all(
+					ALL_APP_POOL_NAMESPACES.map((ns) =>
+						new AppPoolStore(bucket, undefined, ns).read(project.id, notebook.id),
+					),
+				);
+
+			const { items } = await expectOk<{ items: SessionView[] }>(
+				await client.request('GET', `/projects/${project.id}/sessions`),
+			);
+			const listed = new Map(items.map((session) => [session.session_id, session]));
+			expect(listed.get(publicId)).toMatchObject({
+				app_pool: { state: 'ready', users: 1, max_users: 5 },
+				can: { attach: false, stop: true },
+			});
+			expect(listed.get(publicId)?.sandbox_url).toBeUndefined();
+			expect(listed.get(member.session_id)).toMatchObject({
+				app_pool: { state: 'ready', users: 1 },
+				can: { attach: true },
+			});
+
+			const before = await readPools();
+			const visit = { visit_id: 'member', generation: member.app_assignment!.generation };
+			await expectError(
+				await client.request('POST', `${sessionsPath}/${publicId}/heartbeat`, visit),
+				404,
+			);
+			await expectError(
+				await client.request('POST', `${sessionsPath}/${publicId}/leave`, visit),
+				404,
+			);
+			await expectError(
+				await client.request('POST', sessionsPath, {
+					mode: 'app',
+					replace_app_session_id: publicId,
+				}),
+				404,
+			);
+			expect(await readPools()).toEqual(before);
+
+			const pool = () =>
+				new AppPoolStore(bucket, undefined, namespace).read(project.id, notebook.id);
+			expect((await pool())?.assignments).toHaveLength(1);
+			await expectOk(await client.request('DELETE', `${sessionsPath}/${publicId}?wait=true`));
+			expect(await pool()).toMatchObject({
+				members: [{ session_id: publicId, state: 'retiring' }],
+				assignments: [],
+			});
+			expect(
+				(await new AppPoolStore(bucket).read(project.id, notebook.id))?.assignments,
+			).toHaveLength(1);
+
+			// The stopped visit ends, and the same public link still opens a new sandbox.
+			const heartbeat = await client.app.request('/api/public/v1/visits/heartbeat', {
+				method: 'POST',
+				headers: { [PUBLIC_VISIT_TOKEN_HEADER]: visit_token },
+			});
+			expect(heartbeat.status).toBe(404);
+			expect((await openVisit(client, 'demo')).status).toBe('running');
+		},
+	);
+
+	it('retires a dead public sandbox in its own pool', async () => {
+		const { bucket, services, project, notebook } = await setupProjectAndNotebook();
+		const client = createTestApi({
+			bucket,
+			compute: makeFakeCompute(),
+			deps: { publicApps: makePublicConfig(), kernelProbe: async () => 'dead' },
+		});
+		await publishLink(client, project.id, notebook.id, { slug: 'dead' });
+		await openVisit(client, 'dead');
+		const [{ session_id: publicId }] = await services.sessions.listActivePublicApps();
+
+		await client.app.request('/api/public/v1/visits', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ slug: 'dead' }),
+		});
+		const pool = await new AppPoolStore(bucket, undefined, 'public').read(project.id, notebook.id);
+		expect(pool?.assignments.some((item) => item.session_id === publicId)).toBe(false);
+		expect(await new AppPoolStore(bucket).read(project.id, notebook.id)).toBeNull();
 	});
 
 	it('downgrades public links and retires public sandboxes when security labels are added', async () => {

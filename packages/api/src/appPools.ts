@@ -287,7 +287,12 @@ async function sweepPublicAppPools(
 				}
 				// Straggler check: if the gate is off, labels were added, or no live public link
 				// remains for this variant, invalidate all members so reconcile destroys them.
-				const linkVariant = isIntegrations ? 'integrations' : 'default';
+				// With the deployment gate off, opted-in links run in the default pool too.
+				const linkVariant = isIntegrations
+					? 'integrations'
+					: deps.publicApps?.allowProjectIntegrations
+						? 'default'
+						: 'any';
 				const stillPublic =
 					Boolean(deps.publicApps) &&
 					(!isIntegrations || deps.publicApps!.allowProjectIntegrations) &&
