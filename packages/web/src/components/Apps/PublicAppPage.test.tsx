@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { AuthProvider } from '@/context/AuthContext';
@@ -117,5 +117,59 @@ describe('PublicAppLinkPage', () => {
 			expect(screen.getByRole('button', { name: /sign in/i })).toBeTruthy();
 		});
 		expect(screen.queryByTitle('Public Sales App')).toBeNull();
+	});
+
+	describe('when the visit stops being valid', () => {
+		beforeEach(() => vi.useFakeTimers({ shouldAdvanceTime: true }));
+		afterEach(() => vi.useRealTimers());
+
+		async function openThenLoseVisit(stillPublic: boolean) {
+			let lost = false;
+			const app = {
+				slug: 'team/sales',
+				title: 'Public Sales App',
+				heartbeat_interval_seconds: 30,
+				startup_timeout_seconds: 60,
+			};
+			const visit = {
+				...app,
+				status: 'running',
+				sandbox_url: 'https://sb-123.sandbox.example.net/',
+				visit_token: 'v1.opaque-token',
+			};
+			vi.stubGlobal(
+				'fetch',
+				vi.fn(async (input: RequestInfo | URL) => {
+					const url = String(input);
+					const ok = (data: object) => Response.json({ success: true, data });
+					if (url.includes('/api/v1/theme')) return ok({});
+					if (url.includes('/public/v1/apps/') && (!lost || stillPublic)) return ok(app);
+					if (url.includes('/visits') && !(lost && url.includes('/heartbeat'))) return ok(visit);
+					return Response.json(
+						{ success: false, error: { code: 'NOT_FOUND', message: 'Not found' } },
+						{ status: 404 },
+					);
+				}),
+			);
+			renderPublicRoute('/app/team/sales');
+			await screen.findByTitle('Public Sales App');
+			lost = true;
+			await act(() => vi.advanceTimersByTimeAsync(30_000));
+		}
+
+		it('offers Open app for an ended session and reopens it', async () => {
+			await openThenLoseVisit(true);
+			expect(await screen.findByText('This app session has ended.')).toBeVisible();
+			expect(screen.queryByText(/no longer publicly available/)).toBeNull();
+			expect(screen.queryByTitle('Public Sales App')).toBeNull();
+			fireEvent.click(screen.getByRole('button', { name: 'Open app' }));
+			expect(await screen.findByTitle('Public Sales App')).toBeVisible();
+		});
+
+		it('shows the revoked message once the link is private', async () => {
+			await openThenLoseVisit(false);
+			expect(await screen.findByText('This app is no longer publicly available')).toBeVisible();
+			expect(screen.queryByRole('button', { name: 'Open app' })).toBeNull();
+		});
 	});
 });
