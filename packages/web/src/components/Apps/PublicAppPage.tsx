@@ -42,7 +42,8 @@ export function PublicAppLinkPage() {
 			</output>
 		);
 	}
-	if (query.isError || !query.data) {
+	// A failed background refetch keeps its data; unmounting the visit would restart it unasked.
+	if (!query.data) {
 		if (!query.error || isPublicAppNotFound(query.error)) {
 			return <SignIn />;
 		}

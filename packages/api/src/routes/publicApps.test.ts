@@ -134,6 +134,34 @@ describe('Public app links', () => {
 		expect(await privateRes.json()).toEqual(await missingRes.json());
 	});
 
+	it.each(['deep link', 'project', 'notebook'] as const)(
+		'reports a retryable error when the %s lookup fails',
+		async (failing) => {
+			const { bucket, services, project, notebook } = await setupProjectAndNotebook();
+			const { deps, app, request } = createTestApi({
+				bucket,
+				deps: { publicApps: makePublicConfig() },
+			});
+			const base = `/projects/${project.id}/notebooks/${notebook.id}/deep-links`;
+			const link = await expectOk<DeepLink>(await request('POST', base, { slug: 'sales' }));
+			await expectOk(
+				await request('PATCH', `${base}/sales`, {
+					registration_id: link.registration_id,
+					access: { mode: 'public' },
+				}),
+			);
+			const { deepLinks, projects, notebooks } = deps.services ?? services;
+			const fail = new Error('secret storage detail');
+			if (failing === 'deep link') vi.spyOn(deepLinks, 'resolvePublic').mockRejectedValue(fail);
+			if (failing === 'project') vi.spyOn(projects, 'getProject').mockRejectedValue(fail);
+			if (failing === 'notebook') vi.spyOn(notebooks, 'getNotebookMeta').mockRejectedValue(fail);
+
+			const res = await app.request('/api/public/v1/apps/sales');
+			expect(res.status).toBe(503);
+			expect(await res.text()).not.toContain('secret storage detail');
+		},
+	);
+
 	it('enforces session-only enable, manager role, multi-segment slugs, strict hub isolation, and hard revocation', async () => {
 		const { bucket, services, project, notebook } = await setupProjectAndNotebook();
 		const publicApps = makePublicConfig();

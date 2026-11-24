@@ -4,11 +4,12 @@ import { MemoryRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { AuthProvider } from '@/context/AuthContext';
 import { ThemeProvider } from '@/context/ThemeContext';
+import { publicAppKeys } from '@/api/publicApps';
 import { PublicAppLinkPage } from './PublicAppPage';
 
 function renderPublicRoute(initialEntry: string) {
 	const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-	return render(
+	render(
 		<QueryClientProvider client={client}>
 			<MemoryRouter initialEntries={[initialEntry]}>
 				<ThemeProvider>
@@ -19,6 +20,7 @@ function renderPublicRoute(initialEntry: string) {
 			</MemoryRouter>
 		</QueryClientProvider>,
 	);
+	return client;
 }
 
 describe('PublicAppLinkPage', () => {
@@ -164,6 +166,49 @@ describe('PublicAppLinkPage', () => {
 			expect(screen.queryByTitle('Public Sales App')).toBeNull();
 			fireEvent.click(screen.getByRole('button', { name: 'Open app' }));
 			expect(await screen.findByTitle('Public Sales App')).toBeVisible();
+		});
+
+		it('keeps the visit mounted when a background lookup fails', async () => {
+			let offline = false;
+			let starts = 0;
+			const app = {
+				slug: 'team/sales',
+				title: 'Public Sales App',
+				heartbeat_interval_seconds: 30,
+				startup_timeout_seconds: 60,
+			};
+			vi.stubGlobal(
+				'fetch',
+				vi.fn(async (input: RequestInfo | URL) => {
+					const url = String(input);
+					const ok = (data: object) => Response.json({ success: true, data });
+					if (url.includes('/api/v1/theme')) return ok({});
+					if (offline) throw new TypeError('offline');
+					if (url.includes('/public/v1/apps/')) return ok(app);
+					if (url.endsWith('/visits')) starts++;
+					return ok({
+						...app,
+						status: 'running',
+						sandbox_url: 'https://sb-123.sandbox.example.net/',
+						visit_token: 'v1.opaque-token',
+					});
+				}),
+			);
+			const client = renderPublicRoute('/app/team/sales');
+			await screen.findByTitle('Public Sales App');
+			const refetch = () =>
+				act(async () => {
+					await client.refetchQueries({ queryKey: publicAppKeys.resolve('team/sales') });
+					await vi.advanceTimersByTimeAsync(10);
+				});
+			offline = true;
+			await refetch();
+			expect(client.getQueryState(publicAppKeys.resolve('team/sales'))?.status).toBe('error');
+			expect(screen.getByTitle('Public Sales App')).toBeVisible();
+			offline = false;
+			await refetch();
+			expect(screen.getByTitle('Public Sales App')).toBeVisible();
+			expect(starts).toBe(1);
 		});
 
 		it('shows the revoked message once the link is private', async () => {
