@@ -6,6 +6,7 @@ import { toast } from 'sonner';
 import { ApiRequestError } from '@/api/client';
 import {
 	useDeepLinksQuery,
+	fetchPublication,
 	usePublicationQuery,
 	usePublishNotebook,
 	usePublishPreviewQuery,
@@ -125,6 +126,34 @@ function PublishReviewDialog({
 		});
 	};
 
+	const retryPublish = async () => {
+		const request = publish.variables;
+		if (!request) return;
+		// Another manager may have published since; replaying this request would replace theirs.
+		const lookup = await fetchPublication(projectId, notebookId).then(
+			(publication) => ({ publication }),
+			() => null,
+		);
+		if (!lookup) return;
+		const active = lookup.publication;
+		const extras =
+			active?.files.filter(
+				(file) => file.path !== active.entry_notebook && file.path !== 'pyproject.toml',
+			) ?? [];
+		const stillActive =
+			active?.version_id === request.version_id &&
+			extras.length === request.files.length &&
+			request.files.every((file) =>
+				extras.some((extra) => extra.path === file.path && extra.sha256 === file.sha256),
+			);
+		if (!stillActive) {
+			toast('A newer publication is already active.');
+			close();
+			return;
+		}
+		submit(request);
+	};
+
 	return (
 		<ConfirmDialog
 			isOpen={isOpen}
@@ -212,10 +241,7 @@ function PublishReviewDialog({
 						</Button>
 					</div>
 				) : (
-					<ChangeError
-						error={publish.error}
-						onRetry={() => publish.variables && submit(publish.variables)}
-					/>
+					<ChangeError error={publish.error} onRetry={() => void retryPublish()} />
 				))}
 		</ConfirmDialog>
 	);

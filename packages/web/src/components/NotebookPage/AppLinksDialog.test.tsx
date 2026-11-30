@@ -468,7 +468,9 @@ describe('AppLinksDialog publication review', () => {
 		publicationFails = false,
 		labeled = false,
 		notebookFails = false,
+		teardownIncomplete = false,
 	} = {}) {
+		const state = { publication };
 		let publicationLookups = 0;
 		const failing = { notebook: notebookFails };
 		const posts: unknown[] = [];
@@ -493,13 +495,19 @@ describe('AppLinksDialog publication review', () => {
 							409,
 						);
 					}
+					if (teardownIncomplete)
+						return jsonError(
+							'TEARDOWN_INCOMPLETE',
+							'The publication is active. Some running sessions are still stopping.',
+							503,
+						);
 					return ok(published);
 				}
 				if (pathname.endsWith('/deep-links/publication')) {
 					publicationLookups += 1;
 					return publicationFails
 						? jsonError('SERVICE_UNAVAILABLE', 'Unavailable', 503)
-						: ok(publication);
+						: ok(state.publication);
 				}
 				if (pathname.endsWith('/deep-links/publish-preview'))
 					return ok(previewFor(hash(++previews === 1 ? 'a' : 'b')));
@@ -531,6 +539,7 @@ describe('AppLinksDialog publication review', () => {
 			previews: () => previews,
 			publicationLookups: () => publicationLookups,
 			failing,
+			state,
 		};
 	}
 
@@ -606,6 +615,39 @@ describe('AppLinksDialog publication review', () => {
 		).toBeInTheDocument();
 		expect(t.publicationLookups()).toBe(0);
 		expect(screen.queryByRole('button', { name: 'Reload publication' })).not.toBeInTheDocument();
+	});
+
+	it.each([
+		['retries teardown for its own publication', true],
+		['does not replace a newer publication on retry', false],
+	])('%s', async (_, stillActive) => {
+		const user = setupUser();
+		const t = setup({ teardownIncomplete: true });
+		expect(await screen.findByText(/Not published yet/)).toBeInTheDocument();
+		await user.click(screen.getByRole('button', { name: 'Make public' }));
+		await screen.findByRole('checkbox', { name: 'helpers.py' });
+		await user.click(screen.getByRole('button', { name: 'Publish' }));
+		await screen.findByText(/Some running sessions are still stopping/);
+
+		t.state.publication = {
+			...published,
+			version_id: 'ver_2',
+			files: [
+				{ path: 'notebook.py', sha256: hash('e'), size_bytes: 4 },
+				{
+					path: stillActive ? 'helpers.py' : 'other.csv',
+					sha256: stillActive ? hash('a') : hash('o'),
+					size_bytes: 4,
+				},
+			],
+		};
+		await user.click(screen.getByRole('button', { name: 'Try again' }));
+		await waitFor(() => expect(t.publicationLookups()).toBeGreaterThan(0));
+		await waitFor(() => expect(t.posts).toHaveLength(stillActive ? 2 : 1));
+		if (!stillActive)
+			await waitFor(() =>
+				expect(screen.queryByText(/Some running sessions are still stopping/)).toBeNull(),
+			);
 	});
 
 	it('offers a republish review when the published version is current', async () => {

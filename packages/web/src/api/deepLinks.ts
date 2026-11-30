@@ -126,17 +126,19 @@ export function useReleaseDeepLink(pid: string, nid: string) {
 	});
 }
 
+export const fetchPublication = (pid: string, nid: string, signal?: AbortSignal) =>
+	apiData(
+		apiClient.GET('/api/v1/projects/{pid}/notebooks/{nid}/deep-links/publication', {
+			params: { path: { pid, nid } },
+			signal,
+		}),
+	);
+
 /** The publication every public link of the notebook serves; null before the first publish. */
 export function usePublicationQuery(pid: string, nid: string, enabled: boolean) {
 	return useQuery({
 		queryKey: deepLinkKeys.publication(pid, nid),
-		queryFn: ({ signal }) =>
-			apiData(
-				apiClient.GET('/api/v1/projects/{pid}/notebooks/{nid}/deep-links/publication', {
-					params: { path: { pid, nid } },
-					signal,
-				}),
-			),
+		queryFn: ({ signal }) => fetchPublication(pid, nid, signal),
 		enabled,
 		staleTime: 0,
 		gcTime: 0,
