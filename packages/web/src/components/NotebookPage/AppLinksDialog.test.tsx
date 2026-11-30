@@ -543,6 +543,35 @@ describe('AppLinksDialog publication review', () => {
 		};
 	}
 
+	it('selects and clears every workspace file at once', async () => {
+		const user = setupUser();
+		const t = setup();
+		expect(await screen.findByText(/Not published yet/)).toBeInTheDocument();
+		await user.click(screen.getByRole('button', { name: 'Make public' }));
+		await screen.findByRole('checkbox', { name: 'helpers.py' });
+		expect(screen.getByText('1 of 3 selected')).toBeInTheDocument();
+
+		await user.click(screen.getByRole('button', { name: 'Clear' }));
+		for (const name of ['data.csv', 'helpers.py', 'other.csv'])
+			expect(screen.getByRole('checkbox', { name })).not.toBeChecked();
+
+		await user.click(screen.getByRole('button', { name: 'Select all' }));
+		expect(screen.getByText('3 of 3 selected')).toBeInTheDocument();
+		await user.click(screen.getByRole('button', { name: 'Publish' }));
+		await waitFor(() =>
+			expect(t.posts).toEqual([
+				{
+					version_id: 'ver_2',
+					files: [
+						{ path: 'data.csv', sha256: hash('d') },
+						{ path: 'helpers.py', sha256: hash('a') },
+						{ path: 'other.csv', sha256: hash('o') },
+					],
+				},
+			]),
+		);
+	});
+
 	it('publishes exactly the checked files before making the first link public', async () => {
 		const user = setupUser();
 		const t = setup();

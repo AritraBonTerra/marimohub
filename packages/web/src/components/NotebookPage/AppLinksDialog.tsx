@@ -199,6 +199,34 @@ function PublishReviewDialog({
 					</div>
 					<fieldset>
 						<legend className="font-medium">Workspace files</legend>
+						{review.files.length > 0 && (
+							<div className="mt-1 flex items-center gap-2">
+								<span className="text-muted-foreground">
+									{chosen.size} of {review.files.length} selected
+								</span>
+								<Button
+									variant="ghost"
+									size="sm"
+									isDisabled={chosen.size === review.files.length}
+									onPress={() =>
+										setSelection({
+											version_id: review.version_id,
+											paths: new Set(review.files.map((file) => file.path)),
+										})
+									}
+								>
+									Select all
+								</Button>
+								<Button
+									variant="ghost"
+									size="sm"
+									isDisabled={chosen.size === 0}
+									onPress={() => setSelection({ version_id: review.version_id, paths: new Set() })}
+								>
+									Clear
+								</Button>
+							</div>
+						)}
 						{review.files.length === 0 ? (
 							<p className="mt-1 text-muted-foreground">No other workspace files.</p>
 						) : (
@@ -219,7 +247,8 @@ function PublishReviewDialog({
 							</ul>
 						)}
 						<p className="mt-1 text-xs text-muted-foreground">
-							Modules the notebook imports start checked. Check data files the app reads.
+							Modules the notebook imports start checked. Check data files the app reads. Hidden
+							files such as .env and .git are never published.
 						</p>
 					</fieldset>
 					{usesProjectIntegrations && <Callout variant="warning">{INTEGRATIONS_WARNING}</Callout>}
