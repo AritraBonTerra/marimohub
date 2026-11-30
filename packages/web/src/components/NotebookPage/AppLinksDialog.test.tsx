@@ -426,3 +426,165 @@ describe('AppLinksDialog', () => {
 		expect(screen.queryByText('No app links yet.')).not.toBeInTheDocument();
 	});
 });
+
+describe('AppLinksDialog publication review', () => {
+	const hash = (char: string) => char.repeat(64);
+	const file = (path: string, sha256: string, preselected: boolean) => ({
+		path,
+		sha256,
+		size_bytes: 4,
+		preselected,
+	});
+	const previewFor = (helpersHash: string) => ({
+		version_id: 'ver_2',
+		commit: null,
+		saved_at: '2026-11-30T10:00:00.000Z',
+		entry_notebook: { path: 'notebook.py', sha256: hash('e'), size_bytes: 4 },
+		pyproject: { path: 'pyproject.toml', sha256: hash('f'), size_bytes: 4 },
+		files: [
+			file('data.csv', hash('d'), false),
+			file('helpers.py', helpersHash, true),
+			file('other.csv', hash('o'), false),
+		],
+		publication: null,
+		limits: { max_files: 50, max_file_bytes: 1, max_total_bytes: 1 },
+	});
+	const published = {
+		publication_id: '01ARZ3NDEKTSV4RRFFQ69G5FAX',
+		notebook_id: 'nb-1',
+		version_id: 'ver_1',
+		commit: 'abcdef1234567890',
+		entry_notebook: 'notebook.py',
+		files: [{ path: 'notebook.py', sha256: hash('e'), size_bytes: 4 }],
+		published_by: 'user-1',
+		published_at: '2026-11-29T10:00:00.000Z',
+		version_saved_at: '2026-11-29T09:00:00.000Z',
+	};
+
+	function setup({
+		publication = null as typeof published | null,
+		links = [saved] as { slug: string; registration_id: string; access?: object }[],
+		drift = false,
+	} = {}) {
+		const posts: unknown[] = [];
+		const patches: unknown[] = [];
+		let previews = 0;
+		let drifting = drift;
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				const { pathname } = new URL(
+					input instanceof Request ? input.url : String(input),
+					window.location.origin,
+				);
+				const method = init?.method ?? 'GET';
+				if (pathname.endsWith('/deep-links/publication') && method === 'POST') {
+					posts.push(JSON.parse(String(init?.body)));
+					if (drifting) {
+						drifting = false;
+						return jsonError(
+							'CONFLICT',
+							'helpers.py changed since it was reviewed. Review the publication again.',
+							409,
+						);
+					}
+					return ok(published);
+				}
+				if (pathname.endsWith('/deep-links/publication')) return ok(publication);
+				if (pathname.endsWith('/deep-links/publish-preview'))
+					return ok(previewFor(hash(++previews === 1 ? 'a' : 'b')));
+				if (method === 'PATCH') {
+					patches.push(JSON.parse(String(init?.body)));
+					return ok({ ...saved, access: { mode: 'public' } });
+				}
+				if (pathname.endsWith('/deep-links')) return ok(links);
+				if (pathname.endsWith('/capabilities'))
+					return ok({ public_app_links: { available: true, allow_project_integrations: true } });
+				if (pathname.endsWith('/notebooks/nb-1'))
+					return ok({ meta: {}, source: { current_version_id: 'ver_2' } });
+				if (pathname.endsWith('/projects/proj-1')) return ok({ id: 'proj-1' });
+				return ok([]);
+			}),
+		);
+		renderWithClient(
+			<AppLinksDialog projectId="proj-1" notebookId="nb-1" canManage onClose={() => {}} />,
+			{ toaster: true },
+		);
+		return { posts, patches, previews: () => previews };
+	}
+
+	it('publishes exactly the checked files before making the first link public', async () => {
+		const user = setupUser();
+		const t = setup();
+		expect(await screen.findByText(/Not published yet/)).toBeInTheDocument();
+		await user.click(screen.getByRole('button', { name: 'Make public' }));
+
+		expect(await screen.findByRole('checkbox', { name: 'helpers.py' })).toBeChecked();
+		expect(screen.getByRole('checkbox', { name: 'data.csv' })).not.toBeChecked();
+		expect(screen.getByRole('checkbox', { name: 'other.csv' })).not.toBeChecked();
+		expect(screen.getByText('notebook.py')).toBeInTheDocument();
+		expect(screen.getByText('pyproject.toml')).toBeInTheDocument();
+		await user.click(screen.getByRole('checkbox', { name: 'data.csv' }));
+		await user.click(screen.getByRole('button', { name: 'Publish' }));
+
+		await screen.findByRole('dialog', { name: 'Make app link public?' });
+		expect(t.posts).toEqual([
+			{
+				version_id: 'ver_2',
+				files: [
+					{ path: 'data.csv', sha256: hash('d') },
+					{ path: 'helpers.py', sha256: hash('a') },
+				],
+			},
+		]);
+		await user.click(screen.getByRole('checkbox', { name: /Include this project’s integrations/ }));
+		expect(screen.getByText(/approved queries run with the project’s integration/)).toBeVisible();
+		await user.click(screen.getByRole('button', { name: 'Make public' }));
+		await waitFor(() =>
+			expect(t.patches).toEqual([
+				{
+					registration_id: saved.registration_id,
+					access: { mode: 'public', allow_project_integrations: true },
+				},
+			]),
+		);
+	});
+
+	it('offers to publish a newer version and warns about integrations and visitors', async () => {
+		const user = setupUser();
+		setup({
+			publication: published,
+			links: [{ ...saved, access: { mode: 'public', allow_project_integrations: true } }],
+		});
+		expect(await screen.findByText(/at commit abcdef1, with 1 file/)).toBeInTheDocument();
+		await user.click(screen.getByRole('button', { name: 'Publish latest' }));
+
+		await screen.findByRole('checkbox', { name: 'helpers.py' });
+		expect(screen.getByText(/approved queries run with the project’s integration/)).toBeVisible();
+		expect(screen.getByText(/disconnects current visitors/)).toHaveTextContent(
+			'keeps working until its sandbox stops',
+		);
+	});
+
+	it('reloads the review after a file changed', async () => {
+		const user = setupUser();
+		const t = setup({ publication: published, drift: true });
+		await user.click(await screen.findByRole('button', { name: 'Publish latest' }));
+		await screen.findByRole('checkbox', { name: 'helpers.py' });
+		await user.click(screen.getByRole('button', { name: 'Publish' }));
+
+		expect(await screen.findByRole('alert')).toHaveTextContent('helpers.py changed');
+		expect(screen.getByRole('button', { name: 'Publish' })).toBeDisabled();
+		await user.click(screen.getByRole('button', { name: 'Reload review' }));
+		await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+		await screen.findByRole('checkbox', { name: 'helpers.py' });
+		await user.click(screen.getByRole('button', { name: 'Publish' }));
+
+		await waitFor(() => expect(t.posts).toHaveLength(2));
+		expect(t.previews()).toBe(2);
+		expect(t.posts[1]).toEqual({
+			version_id: 'ver_2',
+			files: [{ path: 'helpers.py', sha256: hash('b') }],
+		});
+	});
+});

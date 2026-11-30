@@ -6,6 +6,9 @@ import { toast } from 'sonner';
 import { ApiRequestError } from '@/api/client';
 import {
 	useDeepLinksQuery,
+	usePublicationQuery,
+	usePublishNotebook,
+	usePublishPreviewQuery,
 	useRegisterDeepLink,
 	useReleaseDeepLink,
 	useUpdateDeepLinkAccess,
@@ -17,6 +20,7 @@ import {
 	useNotebookQuery,
 } from '@/api/hooks';
 import { Button } from '@/components/ui/Button';
+import { Callout } from '@/components/ui/Callout';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { DialogModal } from '@/components/ui/Dialog';
 import { IconButton } from '@/components/ui/IconButton';
@@ -24,6 +28,7 @@ import { TextField } from '@/components/ui/TextField';
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { withBasePath } from '@/lib/basePath';
 import { shareableNotebookQuery } from '@/lib/notebookUrls';
+import { formatAbsolute } from '@/lib/time';
 
 interface AppLinksDialogProps {
 	projectId: string;
@@ -34,8 +39,10 @@ interface AppLinksDialogProps {
 }
 
 /**
- * Retry is offered when a revocation is saved but running sessions are still stopping. Replaying
- * a revocation can only close access; earlier sessions of a newly public link stop on their own.
+ * Retry is offered when a revocation or publication is saved but running sessions are still
+ * stopping. Replaying either only finishes teardown: a revocation can only close access, and the
+ * same publish request does not publish again. Earlier sessions of a newly public link stop on
+ * their own.
  */
 function ChangeError({ error, onRetry }: { error: Error; onRetry?: () => void }) {
 	return (
@@ -53,6 +60,166 @@ function ChangeError({ error, onRetry }: { error: Error; onRetry?: () => void })
 type PendingToggle =
 	| { kind: 'enable'; slug: string; registration_id: string }
 	| { kind: 'disable'; slug: string; registration_id: string };
+
+const INTEGRATIONS_WARNING =
+	'Visitors can make this notebook’s approved queries run with the project’s integration credentials.';
+
+const shortCommit = (commit: string) => commit.slice(0, 7);
+
+/**
+ * The owner confirms exactly which files public links serve. The entry notebook and
+ * `pyproject.toml` are always included; other files start checked only when preselected.
+ */
+function PublishReviewDialog({
+	projectId,
+	notebookId,
+	isOpen,
+	republishing,
+	usesProjectIntegrations,
+	onClose,
+	onPublished,
+}: {
+	projectId: string;
+	notebookId: string;
+	isOpen: boolean;
+	republishing: boolean;
+	usesProjectIntegrations: boolean;
+	onClose: () => void;
+	onPublished: () => void;
+}) {
+	const preview = usePublishPreviewQuery(projectId, notebookId, isOpen);
+	const publish = usePublishNotebook(projectId, notebookId);
+	const [selection, setSelection] = useState<{ version_id: string; paths: Set<string> } | null>(
+		null,
+	);
+	const review = preview.isFetching ? undefined : preview.data;
+	const chosen =
+		review && selection?.version_id === review.version_id
+			? selection.paths
+			: new Set(review?.files.filter((file) => file.preselected).map((file) => file.path));
+	const drifted = publish.error instanceof ApiRequestError && publish.error.status === 409;
+	const close = () => {
+		setSelection(null);
+		publish.reset();
+		onClose();
+	};
+	const reload = () => {
+		setSelection(null);
+		publish.reset();
+		void preview.refetch();
+	};
+	const toggle = (path: string, checked: boolean) => {
+		if (!review) return;
+		const paths = new Set(chosen);
+		if (checked) paths.add(path);
+		else paths.delete(path);
+		setSelection({ version_id: review.version_id, paths });
+	};
+	const submit = (body: Parameters<typeof publish.mutate>[0]) => {
+		publish.mutate(body, {
+			onSuccess: () => {
+				toast.success('Published for public links');
+				close();
+				onPublished();
+			},
+		});
+	};
+
+	return (
+		<ConfirmDialog
+			isOpen={isOpen}
+			onClose={close}
+			title="Review public publication"
+			variant="primary"
+			confirmLabel="Publish"
+			pendingLabel="Publishing…"
+			isPending={publish.isPending}
+			confirmDisabled={!review || drifted}
+			description="Public links serve only this version and the files below. Nothing else in the workspace reaches visitors."
+			onConfirm={() =>
+				review &&
+				submit({
+					version_id: review.version_id,
+					files: review.files
+						.filter((file) => chosen.has(file.path))
+						.map(({ path, sha256 }) => ({ path, sha256 })),
+				})
+			}
+		>
+			{preview.isError && (
+				<div role="alert" className="text-sm text-destructive">
+					{preview.error.message}{' '}
+					<Button variant="ghost" onPress={reload}>
+						Try again
+					</Button>
+				</div>
+			)}
+			{!review && !preview.isError && <output className="text-sm">Loading files…</output>}
+			{review && (
+				<div className="flex flex-col gap-3 text-sm">
+					<p className="text-muted-foreground">
+						Version saved {formatAbsolute(review.saved_at)}
+						{review.commit && <> at commit {shortCommit(review.commit)}</>}
+					</p>
+					<div>
+						<p className="font-medium">Always included</p>
+						<ul className="mt-1 ml-5 list-disc text-muted-foreground">
+							<li>{review.entry_notebook.path}</li>
+							{review.pyproject && <li>{review.pyproject.path}</li>}
+						</ul>
+					</div>
+					<fieldset>
+						<legend className="font-medium">Workspace files</legend>
+						{review.files.length === 0 ? (
+							<p className="mt-1 text-muted-foreground">No other workspace files.</p>
+						) : (
+							<ul className="mt-1 flex max-h-60 flex-col gap-1 overflow-y-auto">
+								{review.files.map((file) => (
+									<li key={file.path}>
+										<label className="flex cursor-pointer items-center gap-2 break-all">
+											<input
+												type="checkbox"
+												aria-label={file.path}
+												checked={chosen.has(file.path)}
+												onChange={(event) => toggle(file.path, event.target.checked)}
+											/>
+											{file.path}
+										</label>
+									</li>
+								))}
+							</ul>
+						)}
+						<p className="mt-1 text-xs text-muted-foreground">
+							Modules the notebook imports start checked. Check data files the app reads.
+						</p>
+					</fieldset>
+					{usesProjectIntegrations && <Callout variant="warning">{INTEGRATIONS_WARNING}</Callout>}
+					{republishing && (
+						<Callout variant="info">
+							Publishing disconnects current visitors of this notebook’s public links; they reopen
+							the app to get the new version. A sandbox URL a visitor copied keeps working until its
+							sandbox stops.
+						</Callout>
+					)}
+				</div>
+			)}
+			{publish.isError &&
+				(drifted ? (
+					<div role="alert" className="text-sm text-destructive">
+						{publish.error.message}{' '}
+						<Button variant="ghost" onPress={reload}>
+							Reload review
+						</Button>
+					</div>
+				) : (
+					<ChangeError
+						error={publish.error}
+						onRetry={() => publish.variables && submit(publish.variables)}
+					/>
+				))}
+		</ConfirmDialog>
+	);
+}
 
 export function AppLinksDialog({
 	projectId,
@@ -81,6 +248,13 @@ export function AppLinksDialog({
 	const notebookQuery = useNotebookQuery(projectId, notebookId, {
 		enabled: canManage && publicLinksAvailable,
 	});
+	const publicationQuery = usePublicationQuery(
+		projectId,
+		notebookId,
+		canManage && publicLinksAvailable,
+	);
+	const publication = publicationQuery.isSuccess ? publicationQuery.data : undefined;
+	const currentVersionId = notebookQuery.data?.source.current_version_id;
 	const integrationsQuery = useIntegrationsQuery(
 		{ pid: projectId },
 		canManage && publicLinksAvailable && allowIntegrationsOptIn,
@@ -96,6 +270,8 @@ export function AppLinksDialog({
 	const [slug, setSlug] = useState('');
 	const [pendingToggle, setPendingToggle] = useState<PendingToggle | null>(null);
 	const [includeProjectIntegrations, setIncludeProjectIntegrations] = useState(false);
+	/** Open while reviewing; `enable` is the link to make public once published. */
+	const [review, setReview] = useState<{ enable?: PendingToggle } | null>(null);
 	const canonicalSlug = slug.trim().toLowerCase();
 	const valid = DeepLinkSlugSchema.safeParse(canonicalSlug).success;
 	const removeLink = (link: { slug: string; registration_id: string }) =>
@@ -194,11 +370,14 @@ export function AppLinksDialog({
 													updateAccess.reset();
 													release.reset();
 													setIncludeProjectIntegrations(false);
-													setPendingToggle({
+													const toggle: PendingToggle = {
 														kind: isPublic ? 'disable' : 'enable',
 														slug: link.slug,
 														registration_id: link.registration_id,
-													});
+													};
+													// The first public link needs a publication to serve.
+													if (!isPublic && publication === null) setReview({ enable: toggle });
+													else setPendingToggle(toggle);
 												}}
 											>
 												{isPublic ? 'Make private' : 'Make public'}
@@ -231,6 +410,40 @@ export function AppLinksDialog({
 							);
 						})}
 					</ul>
+					{publication !== undefined && !hasSecurityLabels && (
+						<div className="flex flex-col gap-2 rounded-md border p-2.5 text-sm">
+							{publication ? (
+								<>
+									<p>
+										Public links serve the version saved{' '}
+										{formatAbsolute(publication.version_saved_at)}
+										{publication.commit && <> at commit {shortCommit(publication.commit)}</>}, with{' '}
+										{publication.files.length} {publication.files.length === 1 ? 'file' : 'files'}.
+									</p>
+									{currentVersionId && currentVersionId !== publication.version_id && (
+										<div className="flex flex-wrap items-center gap-2">
+											<span className="text-muted-foreground">
+												The notebook has a newer version.
+											</span>
+											<Button
+												variant="default"
+												size="sm"
+												isDisabled={pending}
+												onPress={() => setReview({})}
+											>
+												Publish latest
+											</Button>
+										</div>
+									)}
+								</>
+							) : (
+								<p className="text-muted-foreground">
+									Not published yet. Making a link public first asks you to review exactly which
+									files visitors can run.
+								</p>
+							)}
+						</div>
+					)}
 					{canManage && publicLinksAvailable && hasSecurityLabels && (
 						<p className="text-xs text-muted-foreground">
 							Public access is unavailable while this project or notebook has security labels.
@@ -367,6 +580,9 @@ export function AppLinksDialog({
 								</span>
 							</label>
 						</div>
+						{includeProjectIntegrations && (
+							<Callout variant="warning">{INTEGRATIONS_WARNING}</Callout>
+						)}
 						{projectIntegrations.length > 0 ? (
 							<ul className="ml-6 list-disc text-xs text-muted-foreground">
 								{projectIntegrations.map((entry) => (
@@ -383,6 +599,22 @@ export function AppLinksDialog({
 					</div>
 				)}
 			</ConfirmDialog>
+
+			<PublishReviewDialog
+				projectId={projectId}
+				notebookId={notebookId}
+				isOpen={review !== null}
+				republishing={Boolean(publication)}
+				usesProjectIntegrations={Boolean(
+					currentLinks?.some(
+						(link) => link.access?.mode === 'public' && link.access.allow_project_integrations,
+					),
+				)}
+				onClose={() => setReview(null)}
+				onPublished={() => {
+					if (review?.enable) setPendingToggle(review.enable);
+				}}
+			/>
 
 			<ConfirmDialog
 				isOpen={pendingToggle?.kind === 'disable'}

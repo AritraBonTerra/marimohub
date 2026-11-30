@@ -156,18 +156,34 @@ individual app links publicly accessible without sign-in.
 2. Optionally set `MARIMOHUB_PUBLIC_APPS_ALLOW_INTEGRATIONS=on` (default `off`)
    to allow managers to opt individual public links into **project-scoped**
    integrations (such as read-only database connections or custom environment
-   variables).
-3. Publish the notebook for public links from an interactive browser session
-   (`GET …/deep-links/publish-preview`, then `POST …/deep-links/publication`).
-   Review the committed version and choose the workspace files to include. The
-   entry notebook and `pyproject.toml` are always included. Local modules the
-   notebook imports are preselected; other files are not. Hidden files (such as
-   `.env` and `.git`), caches, and generated files can never be published.
-4. Open **Share notebook → App links**, create a link, and select **Make public**.
+   variables). Visitors of such a link can make the notebook's approved queries
+   run with the project's integration credentials. Use read-only credentials.
+3. Open **Share notebook → App links**, create a link, and select **Make public**.
+   The first time, the dialog opens a review of the notebook's committed version.
+   The entry notebook and `pyproject.toml` are always included. Every other
+   workspace file that can be published has a checkbox: local modules the
+   notebook imports start checked, and everything else starts unchecked. Check
+   the data files the app reads, then select **Publish**. Hidden files (such as
+   `.env` and `.git`), caches, and generated files are never listed. If the
+   notebook or a file changes during the review, publishing fails; reload the
+   review and confirm again. After publishing, confirm making the link public.
 
-All public links of a notebook share one publication. Publishing again replaces
-it and stops the notebook's public sandboxes, so visitors reopen the app. Making
-the last link private keeps the publication.
+Public links serve only the approved publication: a staged copy of the reviewed
+version and files. Editor saves, Git syncs, and later workspace changes do not
+reach visitors, including visitors who open the app later. If the publication
+is missing or unreadable, its public links return 404.
+
+The App links dialog shows the published version's save time, its Git commit
+for synced notebooks, and its file count. When the notebook has a newer version,
+**Publish latest** opens the same review. All public links of a notebook share
+one publication. Publishing again replaces it and stops the notebook's public
+sandboxes, so current visitors are disconnected and reopen the app to get the
+new version. Making the last link private keeps the publication.
+
+Scripts can use the same flow from an interactive browser session:
+`GET …/deep-links/publish-preview`, then `POST …/deep-links/publication` with
+the reviewed `version_id` and `files`. `GET …/deep-links/publication` returns the
+active publication.
 
 Key isolation guarantees:
 

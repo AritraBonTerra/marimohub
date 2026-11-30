@@ -21,6 +21,7 @@ import type {
 	Project,
 	ProjectId,
 	MarimoConfigContributor,
+	PublicPublicationManifest,
 	Session,
 	SessionAdmissionRecord,
 	SessionMode,
@@ -1490,6 +1491,8 @@ export interface PublicSessionAccess {
 	slug: string;
 	registrationId: string;
 	grantId: string;
+	/** The only source a public launch reads: its staged files, never the live workspace. */
+	publication: PublicPublicationManifest;
 	visitId: string;
 	allowProjectIntegrations: boolean;
 	config: PublicAppsConfig;
@@ -1866,7 +1869,15 @@ async function startNotebookSessionOnce(
 		) {
 			throw new NotFoundError('App link not found');
 		}
-		if ((await deps.services.deepLinks.publicAccessState(pid, nid)) !== publicAccessState) {
+		const [state, publication] = await Promise.all([
+			deps.services.deepLinks.publicAccessState(pid, nid),
+			deps.services.publicPublications.active(pid, nid),
+		]);
+		// The state read at admission may already name a newer publication than this launch serves.
+		if (
+			state !== publicAccessState ||
+			publication?.publication_id !== publicAccess.publication.publication_id
+		) {
 			throw new ConflictError('Public access to this app changed. Retry shortly.');
 		}
 	};
@@ -1977,12 +1988,20 @@ async function startNotebookSessionOnce(
 	}
 	const notebookPaths = paths.project(pid).notebook(nid);
 	const syncedVersionPaths = syncedVersionId ? notebookPaths.version(syncedVersionId) : undefined;
-	const workspacePrefix = syncedVersionPaths?.workspacePrefix;
-	const workspaceArchive = syncedVersionPaths?.workspaceArchive;
-	const pullSourceGit = pullSourceGitOptions(notebook.source, syncedVersionPaths);
+	// A public launch restores only the staged publication: no archive, Git metadata, or overlay.
+	const publicFilesPrefix = publicAccess
+		? notebookPaths.publicPublicationRecord(publicAccess.publication.publication_id).filesPrefix
+		: undefined;
+	const entryNotebook = publicAccess?.publication.entry_notebook ?? workspacePolicy.entryNotebook;
+	const workspacePrefix = publicFilesPrefix ?? syncedVersionPaths?.workspacePrefix;
+	const workspaceArchive = publicAccess ? undefined : syncedVersionPaths?.workspaceArchive;
+	const pullSourceGit = publicAccess
+		? {}
+		: pullSourceGitOptions(notebook.source, syncedVersionPaths);
 	const workspaceDir = sessionWorkspaceDir(notebook.source, deps.sandbox.workdir);
 	// Apps and synced notebooks retain their source version so clients can detect stale sessions.
 	const sourceVersionId =
+		publicAccess?.publication.version_id ??
 		syncedVersionId ??
 		(MODE_POLICY[mode].persistsEdits
 			? undefined
@@ -1999,10 +2018,10 @@ async function startNotebookSessionOnce(
 			: undefined;
 	if (isPreview && !origin) throw new ConflictError('Preview revision provenance is unavailable');
 	let launchSource = resolveNotebookLaunchSource({
-		entryNotebook: workspacePolicy.entryNotebook,
+		entryNotebook,
 		workspacePrefix: workspacePrefix ?? notebookPaths.workspacePrefix,
 		localVersion:
-			notebook.source.type === 'local'
+			!publicAccess && notebook.source.type === 'local'
 				? notebookPaths.version(sourceVersionId ?? notebook.source.current_version_id)
 				: undefined,
 		localCapture:
@@ -2568,7 +2587,7 @@ async function startNotebookSessionOnce(
 				: {}),
 			sessionEnv: envResolution!.sessionEnv,
 			gitIdentity: envResolution!.gitIdentity,
-			entryNotebook: workspacePolicy.entryNotebook,
+			entryNotebook,
 			launchStrategy: envResolution!.launchStrategy,
 			launchMode: mode,
 			// Viewer sandboxes copy files: mounts expose bucket credentials and write
@@ -2722,7 +2741,8 @@ async function startNotebookSessionOnce(
 										public_access_state: publicAccessState ?? undefined,
 									}
 								: {}),
-							source_version_id: sourceVersionId,
+							// Staged files outlive version pruning, so a public session does not pin a version.
+							source_version_id: publicAccess ? undefined : sourceVersionId,
 							editor_sandbox_sharing: mode === 'edit' ? sharing : undefined,
 							authorization_expires_at: earliestDeadline(
 								authorizationExpiresAt,

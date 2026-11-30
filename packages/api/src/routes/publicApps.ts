@@ -27,6 +27,7 @@ import type {
 	Project,
 	PublicAppVisitTokenClaims,
 	PublicDeepLinkAccess,
+	PublicPublicationManifest,
 	Session,
 } from '@marimo-hub/core';
 import type { HonoEnv, PublicAppsConfig, ResolvedApiDeps } from '../context';
@@ -158,6 +159,7 @@ interface ResolvedPublicTarget {
 	link: DeepLink & { access: PublicDeepLinkAccess };
 	project: Project;
 	meta: NotebookMeta;
+	publication: PublicPublicationManifest;
 	allowProjectIntegrations: boolean;
 	namespace: AppPoolNamespace;
 }
@@ -194,10 +196,15 @@ async function resolveLivePublicTarget(
 	if (!meta || meta.status === 'deleted' || meta.preview || meta.security_labels !== undefined) {
 		return null;
 	}
+	const publication = await deps.services.publicPublications
+		.active(link.target.project_id, link.target.notebook_id)
+		.catch(nullIfNotFound);
+	if (!publication) return null;
 	return {
 		link,
 		project,
 		meta,
+		publication,
 		allowProjectIntegrations,
 		namespace: allowProjectIntegrations ? 'public-integrations' : 'public',
 	};
@@ -426,6 +433,7 @@ app.openapi(startVisitRoute, async (c) => {
 				slug: resolved.link.slug,
 				registrationId: resolved.link.registration_id,
 				grantId: resolved.link.access.grant_id,
+				publication: resolved.publication,
 				visitId,
 				allowProjectIntegrations: resolved.allowProjectIntegrations,
 				config,

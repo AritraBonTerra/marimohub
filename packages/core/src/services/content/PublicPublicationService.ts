@@ -1,4 +1,5 @@
 import { decodeTime, isValid, ulid } from 'ulidx';
+import type { z } from 'zod';
 import type { Bucket } from '../../ports/bucket';
 import { ConflictError, NotFoundError, ValidationError } from '../../errors';
 import type { NotebookId, ProjectId, UserId, VersionId } from '../../ids';
@@ -16,7 +17,13 @@ import type {
 	PublicPublicationHead,
 	PublicPublicationManifest,
 } from '../../publicPublication';
-import { NotebookMetaSchema, SourceSchema, VersionSchema, readStored } from '../../schema';
+import {
+	NotebookMetaSchema,
+	SourceSchema,
+	StoredObjectError,
+	VersionSchema,
+	readStored,
+} from '../../schema';
 import { mapWithConcurrency } from '../../concurrency';
 import { sha256Hex } from '../../internal/sha256';
 import { decodeUtf8PreservingBom } from '../../text';
@@ -80,6 +87,34 @@ export class PublicPublicationService {
 	): Promise<PublicPublicationManifest | null> {
 		const head = await readPublicPublicationHead(this.bucket, projectId, notebookId);
 		return head ? this.manifest(projectId, notebookId, head.publication_id) : null;
+	}
+
+	/**
+	 * The publication public launches serve, or null when its head or manifest is missing,
+	 * corrupt, or not this notebook's. Storage failures still throw.
+	 */
+	async active(
+		projectId: ProjectId,
+		notebookId: NotebookId,
+	): Promise<PublicPublicationManifest | null> {
+		const nb = paths.project(projectId).notebook(notebookId);
+		const read = async <T>(schema: z.ZodType<T>, key: string): Promise<T | null> => {
+			const object = await this.bucket.get(key);
+			if (!object) return null;
+			return readStored(schema, object, key).catch((error: unknown) => {
+				if (error instanceof StoredObjectError) return null;
+				throw error;
+			});
+		};
+		const head = await read(PublicPublicationHeadSchema, nb.publicPublication);
+		if (!head) return null;
+		const manifest = await read(
+			PublicPublicationManifestSchema,
+			nb.publicPublicationRecord(head.publication_id).manifest,
+		);
+		return manifest?.publication_id === head.publication_id && manifest.notebook_id === notebookId
+			? manifest
+			: null;
 	}
 
 	private async manifest(

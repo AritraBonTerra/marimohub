@@ -6,6 +6,9 @@ import { appKeys } from './queryKeys';
 export const deepLinkKeys = {
 	resolve: (slug: string) => ['deep-links', 'resolve', slug] as const,
 	list: (pid: string, nid: string) => ['deep-links', 'list', pid, nid] as const,
+	publication: (pid: string, nid: string) => ['deep-links', 'publication', pid, nid] as const,
+	publishPreview: (pid: string, nid: string) =>
+		['deep-links', 'publish-preview', pid, nid] as const,
 };
 
 function resolveAppLink(client: QueryClient, slug: string, signal?: AbortSignal) {
@@ -120,5 +123,61 @@ export function useReleaseDeepLink(pid: string, nid: string) {
 				}),
 			),
 		onSettled: () => client.invalidateQueries({ queryKey: ['deep-links'] }),
+	});
+}
+
+/** The publication every public link of the notebook serves; null before the first publish. */
+export function usePublicationQuery(pid: string, nid: string, enabled: boolean) {
+	return useQuery({
+		queryKey: deepLinkKeys.publication(pid, nid),
+		queryFn: ({ signal }) =>
+			apiData(
+				apiClient.GET('/api/v1/projects/{pid}/notebooks/{nid}/deep-links/publication', {
+					params: { path: { pid, nid } },
+					signal,
+				}),
+			),
+		enabled,
+		staleTime: 0,
+		gcTime: 0,
+	});
+}
+
+/**
+ * Hashes every eligible workspace file, so it is fetched only while a review is open, and only
+ * reloaded on request so the list never changes under the owner.
+ */
+export function usePublishPreviewQuery(pid: string, nid: string, enabled: boolean) {
+	return useQuery({
+		queryKey: deepLinkKeys.publishPreview(pid, nid),
+		queryFn: ({ signal }) =>
+			apiData(
+				apiClient.GET('/api/v1/projects/{pid}/notebooks/{nid}/deep-links/publish-preview', {
+					params: { path: { pid, nid } },
+					signal,
+				}),
+			),
+		enabled,
+		staleTime: 0,
+		gcTime: 0,
+		retry: false,
+		refetchOnWindowFocus: false,
+		refetchOnReconnect: false,
+	});
+}
+
+export function usePublishNotebook(pid: string, nid: string) {
+	const client = useQueryClient();
+	return useMutation({
+		meta: { suppressErrorToast: true },
+		mutationFn: (body: { version_id: string; files: { path: string; sha256: string }[] }) =>
+			apiData(
+				apiClient.POST('/api/v1/projects/{pid}/notebooks/{nid}/deep-links/publication', {
+					params: { path: { pid, nid } },
+					body,
+				}),
+			),
+		// Not the review: after a drift 409 the owner reloads it explicitly.
+		onSettled: () => client.invalidateQueries({ queryKey: deepLinkKeys.publication(pid, nid) }),
 	});
 }
