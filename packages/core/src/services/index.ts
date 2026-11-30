@@ -37,6 +37,7 @@ import { IdentityService } from './identity/IdentityService';
 import { MaintenanceService } from './catalog/MaintenanceService';
 import { NotebookService } from './content/NotebookService';
 import { DeepLinkService } from './content/DeepLinkService';
+import { PublicPublicationService } from './content/PublicPublicationService';
 import { WorkingBranchService } from './content/WorkingBranchService';
 import type { SourceControlRegistry } from '../ports/sourceControl';
 import { NotebookProposalService } from './content/NotebookProposalService';
@@ -59,6 +60,14 @@ export {
 export { HostRetryStore } from './runtime/HostRetryStore';
 export type { HostRetryClaim, HostRetryReply } from './runtime/HostRetryStore';
 export { DeepLinkService } from './content/DeepLinkService';
+export {
+	PUBLIC_PUBLICATION_RETENTION_MS,
+	PublicPublicationService,
+} from './content/PublicPublicationService';
+export type {
+	PublicPublicationPreview,
+	PublishPublicationInput,
+} from './content/PublicPublicationService';
 export { CatalogService } from './catalog/CatalogService';
 export type { KnownObject } from './catalog/cas';
 export type { CatalogRecoverySource, CatalogRecoveryReport } from './catalog/recovery';
@@ -811,6 +820,7 @@ export function createServices(
 		jobs,
 		jobRuns,
 		deepLinks,
+		publicPublications: wrap('PublicPublicationService', new PublicPublicationService(bucket)),
 		identities,
 		tokens,
 		cliAuthorizations,

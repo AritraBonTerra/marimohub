@@ -256,10 +256,11 @@ export class NotebookService {
 		const from = paths.project(source).notebook(nid);
 		const to = paths.project(destination).notebook(nid);
 		const metaFiles = ['meta.json', 'preview-runtime.json'];
+		// Public publications stay behind: destination managers must review the files again.
 		await copyMovePrefix(this.bucket, `${from.base}/`, `${to.base}/`, {
 			include: (key) =>
 				!metaFiles.includes(key) &&
-				!/^(jobs\/|job-index\/|proposals\/|thumbnail.json$|thumbnails\/|thumbnail-attempts\/|deep-links\/|uploads\/|workspace_mutation_claim.json$|integration_sync_token.json$|fs_snapshot.json$)/.test(
+				!/^(jobs\/|job-index\/|proposals\/|thumbnail.json$|thumbnails\/|thumbnail-attempts\/|deep-links\/|uploads\/|workspace_mutation_claim.json$|integration_sync_token.json$|fs_snapshot.json$|public-publication.json$|public-publications\/)/.test(
 					key,
 				),
 		});

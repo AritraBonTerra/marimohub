@@ -78,6 +78,8 @@ export * from './fsm';
 
 export * from './deepLinks';
 
+export * from './publicPublication';
+
 export * from './tagPaths';
 
 export * from './sourceControlPublication';

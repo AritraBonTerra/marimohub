@@ -33,8 +33,14 @@ const TRANSFERRED: Record<string, string> = {
 	'deep-links/{slug}.json': 'DeepLinkService.moveNotebook',
 };
 
-/** Records that stay behind: operational state that does not survive a change of project. */
+/**
+ * Records that stay behind: operational state and public publications, which the destination's
+ * managers must review again.
+ */
 const DROPPED = new Set([
+	'public-publication.json',
+	'public-publications/{publication_id}/manifest.json',
+	'public-publications/{publication_id}/files/{relative_path}',
 	'fs_snapshot.json',
 	'integration_sync_token.json',
 	'workspace_mutation_claim.json',

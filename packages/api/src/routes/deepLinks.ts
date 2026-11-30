@@ -5,9 +5,16 @@ import {
 	DeepLinkSchema,
 	DeepLinkSlugSchema,
 	NotFoundError,
+	PUBLIC_PUBLICATION_LIMITS,
+	PublicPublicationFileSchema,
+	PublicPublicationManifestSchema,
 	TeardownIncompleteError,
 	ValidationError,
 } from '@marimo-hub/core';
+import type { NotebookId, ProjectId } from '@marimo-hub/core';
+import type { Context } from 'hono';
+import type { HonoEnv } from '../context';
+import { describeError, logEvent } from '../log';
 import {
 	assertProjectRole,
 	assertSessionAuthenticated,
@@ -49,6 +56,105 @@ const UpdateAccessBodySchema = z.strictObject({
 			}
 		}),
 });
+
+const PublicationFileSchema = z.strictObject(PublicPublicationFileSchema.shape);
+const PublicationSchema = z.strictObject(
+	PublicPublicationManifestSchema.omit({ schema_version: true }).shape,
+);
+const PublishPreviewSchema = z
+	.strictObject({
+		version_id: z.string(),
+		commit: z.string().nullable().describe('The Git commit of the version, for synced notebooks.'),
+		saved_at: z.string(),
+		entry_notebook: PublicationFileSchema,
+		pyproject: PublicationFileSchema.nullable(),
+		files: z
+			.array(z.strictObject({ ...PublicationFileSchema.shape, preselected: z.boolean() }))
+			.describe(
+				'Workspace files that may be published. Local modules the entry notebook imports are preselected.',
+			),
+		publication: PublicationSchema.nullable().describe('The active publication, if any.'),
+		limits: z.strictObject({
+			max_files: z.number().int(),
+			max_file_bytes: z.number().int(),
+			max_total_bytes: z.number().int(),
+		}),
+	})
+	.openapi('PublicPublishPreview');
+const PublishBodySchema = z.strictObject({
+	version_id: z.string().min(1),
+	files: z
+		.array(z.strictObject({ path: z.string().min(1), sha256: z.string().regex(/^[0-9a-f]{64}$/) }))
+		.max(PUBLIC_PUBLICATION_LIMITS.maxFiles)
+		.default([])
+		.describe(
+			'The extra workspace files to publish, exactly as reviewed. The entry notebook and `pyproject.toml` are always published.',
+		),
+});
+
+const publishPreview = createRoute({
+	method: 'get',
+	path: `${notebookPath}/publish-preview`,
+	operationId: 'deep-links.publishPreview',
+	tags: ['App links'],
+	summary: 'Review what a public publication of the notebook would contain',
+	description:
+		'Returns the committed version, its entry notebook and `pyproject.toml`, and the workspace files that may be published, with sizes and SHA-256 digests. Hidden, cache, and generated paths are never listed. Requires a browser session and the `deep-link.publish` permission.',
+	security: SESSION_ONLY_SECURITY,
+	request: { params: NotebookIdParam },
+	responses: {
+		200: jsonContent(
+			z.object({ success: z.literal(true), data: PublishPreviewSchema }),
+			'Publication preview',
+		),
+		...errors,
+	},
+});
+const publish = createRoute({
+	method: 'post',
+	path: `${notebookPath}/publication`,
+	operationId: 'deep-links.publish',
+	tags: ['App links'],
+	summary: 'Publish the reviewed notebook version and files for public app links',
+	description:
+		'Copies the reviewed version and files into a new immutable publication that every public link of the notebook serves. A 409 means the version or a file changed since the review; the active publication is unchanged. Publishing stops every public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the publication is active but some sandboxes are still stopping. Repeat the request to retry.',
+	security: SESSION_ONLY_SECURITY,
+	request: { params: NotebookIdParam, body: jsonBody(PublishBodySchema) },
+	responses: {
+		200: jsonContent(
+			z.object({ success: z.literal(true), data: PublicationSchema }),
+			'Active publication',
+		),
+		...errors,
+	},
+});
+
+/** The checks shared by every request that exposes the notebook to anonymous visitors. */
+async function authorizePublish(
+	c: Context<HonoEnv>,
+	pid: ProjectId,
+	nid: NotebookId,
+	action: string,
+): Promise<void> {
+	const deps = c.get('deps');
+	const user = c.get('user');
+	assertSessionAuthenticated(c, action);
+	if (!deps.publicApps) {
+		throw new ValidationError('Public app links are disabled on this deployment');
+	}
+	const project = await assertProjectRole(
+		deps.services.projects,
+		pid,
+		user,
+		'deep-link.publish',
+		deps,
+	);
+	const meta = await loadAuthorizedNotebookMeta(deps, project, nid, user, 'deep-link.publish');
+	if (meta.preview) throw new NotFoundError('Notebook not found');
+	if (project.security_labels !== undefined || meta.security_labels !== undefined) {
+		throw new ConflictError('Notebooks or projects with security labels cannot be made public');
+	}
+}
 
 const resolve = createRoute({
 	method: 'get',
@@ -116,7 +222,7 @@ const updateAccess = createRoute({
 	tags: ['App links'],
 	summary: 'Enable or disable public access for an app link',
 	description:
-		'Enabling public access requires a browser session, the `deep-link.publish` permission, and a committed notebook without security labels. Every change stops the public sandboxes the notebook’s new public access does not cover, which disconnects their visitors on any of its links. A 503 `TEARDOWN_INCOMPLETE` means the change is saved but some sandboxes are still stopping. Repeat the request to retry.',
+		'Enabling public access requires a browser session, the `deep-link.publish` permission, a notebook without security labels, and a publication (`POST …/deep-links/publication`); a 409 means there is none yet. Every change stops the public sandboxes the notebook’s new public access does not cover, which disconnects their visitors on any of its links. A 503 `TEARDOWN_INCOMPLETE` means the change is saved but some sandboxes are still stopping. Repeat the request to retry.',
 	security: SESSION_ONLY_SECURITY,
 	request: {
 		params: NotebookIdParam.extend(SlugParam.shape),
@@ -147,6 +253,13 @@ const release = createRoute({
 		...errors,
 	},
 });
+
+function withoutSchemaVersion<T extends { schema_version: number }>({
+	schema_version: _schema_version,
+	...rest
+}: T) {
+	return rest;
+}
 
 const app = createApp();
 // Proxies can decode %2F before routing; OpenAPI still describes one slug parameter.
@@ -224,30 +337,17 @@ app.openapi(
 		const target = { kind: 'app' as const, project_id: pid, notebook_id: nid };
 
 		if (body.access.mode === 'public') {
-			assertSessionAuthenticated(c, 'enable public access for an app link');
-			if (!deps.publicApps) {
-				throw new ValidationError('Public app links are disabled on this deployment');
-			}
-			if (body.access.allow_project_integrations && !deps.publicApps.allowProjectIntegrations) {
+			await authorizePublish(c, pid, nid, 'enable public access for an app link');
+			if (body.access.allow_project_integrations && !deps.publicApps?.allowProjectIntegrations) {
 				throw new ValidationError(
 					'Project integrations for public app links are disabled on this deployment',
 				);
 			}
-			const project = await assertProjectRole(
-				deps.services.projects,
-				pid,
-				user,
-				'deep-link.publish',
-				deps,
-			);
-			const meta = await loadAuthorizedNotebookMeta(deps, project, nid, user, 'deep-link.publish');
-			if (meta.preview) throw new NotFoundError('Notebook not found');
-			if (project.security_labels !== undefined || meta.security_labels !== undefined) {
-				throw new ConflictError('Notebooks or projects with security labels cannot be made public');
-			}
-			const notebook = await deps.services.notebooks.getNotebook(pid, nid);
-			if (!notebook.source.current_version_id) {
-				throw new ConflictError('Save or commit a notebook version before making this link public');
+			// A publication is never deleted while it is active, so this cannot go stale.
+			if (!(await deps.services.publicPublications.current(pid, nid))) {
+				throw new ConflictError(
+					'Publish the notebook for public links before making a link public',
+				);
 			}
 			const { link, changed } = await deps.services.deepLinks.setAccess(
 				slug,
@@ -315,6 +415,65 @@ app.openapi(
 		return c.json({ success: true as const, data: link }, 200);
 	},
 );
+app.openapi(publishPreview, async (c) => {
+	const deps = c.get('deps');
+	const { pid, nid } = c.req.valid('param');
+	await authorizePublish(c, pid, nid, 'review a public publication');
+	const preview = await deps.services.publicPublications.preview(pid, nid);
+	return c.json(
+		{
+			success: true as const,
+			data: {
+				...preview,
+				publication: preview.publication && withoutSchemaVersion(preview.publication),
+				limits: {
+					max_files: PUBLIC_PUBLICATION_LIMITS.maxFiles,
+					max_file_bytes: PUBLIC_PUBLICATION_LIMITS.maxFileBytes,
+					max_total_bytes: PUBLIC_PUBLICATION_LIMITS.maxTotalBytes,
+				},
+			},
+		},
+		200,
+	);
+});
+app.openapi(publish, async (c) => {
+	const deps = c.get('deps');
+	const user = c.get('user');
+	const { pid, nid } = c.req.valid('param');
+	await authorizePublish(c, pid, nid, 'publish a notebook for public app links');
+	const { publication } = await deps.services.publicPublications.publish(
+		pid,
+		nid,
+		c.req.valid('json'),
+		user.id,
+	);
+	await deps.services.events
+		.append({
+			event: 'deep_link.public.published',
+			actor: user.id,
+			project_id: pid,
+			notebook_id: nid,
+			publication_id: publication.publication_id,
+			version_id: publication.version_id,
+			file_count: publication.files.length,
+		})
+		.catch(() => {});
+	await deps.services.publicPublications.pruneSuperseded(pid, nid).catch((err: unknown) =>
+		logEvent({
+			level: 'warn',
+			event: 'public_publication_prune_failed',
+			project_id: pid,
+			notebook_id: nid,
+			error: describeError(err),
+		}),
+	);
+	if (!(await retirePublicApps(deps, pid, nid))) {
+		throw new TeardownIncompleteError(
+			'The publication is active. Some running sessions are still stopping.',
+		);
+	}
+	return c.json({ success: true as const, data: withoutSchemaVersion(publication) }, 200);
+});
 app.openapi({ ...release, path: `${notebookPath}/:slug{[\\s\\S]+}`, hide: true }, async (c) => {
 	const deps = c.get('deps');
 	const user = c.get('user');

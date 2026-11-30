@@ -1,0 +1,161 @@
+import { z } from 'zod';
+import { isSafeWorkspacePath, isWorkspaceInternalPath } from './integrations/remoteWorkspace';
+import { NotebookIdSchema, UserIdSchema, VersionIdSchema } from './schema';
+import { ulidString, utcTimestamp } from './stringFormats';
+
+/** Bounds on one public publication, counting the entry notebook and `pyproject.toml`. */
+export const PUBLIC_PUBLICATION_LIMITS = {
+	maxFiles: 50,
+	maxFileBytes: 25 * 1024 * 1024,
+	maxTotalBytes: 50 * 1024 * 1024,
+} as const;
+
+const MAX_PATH_BYTES = 512;
+const MAX_IMPORT_DEPTH = 8;
+
+export const PublicPublicationFileSchema = z.strictObject({
+	path: z.string(),
+	size_bytes: z.number().int().nonnegative(),
+	sha256: z.string().regex(/^[0-9a-f]{64}$/),
+});
+export type PublicPublicationFile = z.infer<typeof PublicPublicationFileSchema>;
+
+/** Immutable record of one approved publication; `files` lists every staged file. */
+export const PublicPublicationManifestSchema = z.object({
+	schema_version: z.literal(1),
+	publication_id: ulidString(),
+	notebook_id: NotebookIdSchema,
+	version_id: VersionIdSchema,
+	commit: z.string().optional(),
+	entry_notebook: z.string(),
+	files: z.array(PublicPublicationFileSchema).max(PUBLIC_PUBLICATION_LIMITS.maxFiles),
+	published_by: UserIdSchema,
+	published_at: utcTimestamp(),
+});
+export type PublicPublicationManifest = z.infer<typeof PublicPublicationManifestSchema>;
+
+/** The notebook's active publication; the previous one is kept for starts already reading it. */
+export const PublicPublicationHeadSchema = z.object({
+	schema_version: z.literal(1),
+	publication_id: ulidString(),
+	previous_publication_id: ulidString().nullable(),
+	updated_at: utcTimestamp(),
+});
+export type PublicPublicationHead = z.infer<typeof PublicPublicationHeadSchema>;
+
+const GENERATED_SEGMENTS = new Set(['__pycache__', '__marimo__', '__pypackages__', 'node_modules']);
+const WINDOWS_DEVICE_NAME = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i;
+
+/** Why a workspace path can never be published, or null when it can. */
+export function publicPublicationPathProblem(path: string): string | null {
+	if (!isSafeWorkspacePath(path) || new TextEncoder().encode(path).byteLength > MAX_PATH_BYTES)
+		return 'is not a valid relative path';
+	if (isWorkspaceInternalPath(path)) return 'is reserved';
+	for (const segment of path.split('/')) {
+		// Covers .env*, .git/, .venv/ and every other hidden file or directory.
+		if (segment.startsWith('.')) return 'is hidden';
+		if (GENERATED_SEGMENTS.has(segment) || /\.py[co]$/.test(segment)) return 'is generated';
+		if (WINDOWS_DEVICE_NAME.test(segment)) return 'is reserved';
+	}
+	return null;
+}
+
+interface ImportStatement {
+	level: number;
+	module: string[];
+	names: string[];
+}
+
+const IMPORT_STATEMENT = /^[ \t]*import[ \t]+([^\n#;]+)/gm;
+const FROM_STATEMENT =
+	/^[ \t]*from[ \t]+(\.*)[ \t]*([\w.]*)[ \t]+import[ \t]+(\([^)]*\)|[^\n#;]*)/gm;
+const IDENTIFIER = /^\w+$/;
+
+function dottedName(value: string): string[] | null {
+	const parts = value.split('.');
+	return parts.every((part) => IDENTIFIER.test(part)) ? parts : null;
+}
+
+function importedNames(list: string): string[] {
+	return list
+		.replaceAll(/[()\\]/g, ' ')
+		.split(',')
+		.map((item) => item.trim().split(/\s+/)[0] ?? '')
+		.filter((name) => IDENTIFIER.test(name));
+}
+
+/** A line-based scan, not a parser: a miss only leaves a file unselected for the owner to tick. */
+function scanImports(source: string): ImportStatement[] {
+	const statements: ImportStatement[] = [];
+	for (const [, list] of source.matchAll(IMPORT_STATEMENT)) {
+		for (const item of list.split(',')) {
+			const module = dottedName(item.trim().split(/\s+/)[0] ?? '');
+			if (module) statements.push({ level: 0, module, names: [] });
+		}
+	}
+	for (const [, dots, name, list] of source.matchAll(FROM_STATEMENT)) {
+		const module = name ? dottedName(name) : [];
+		if (module && (dots.length > 0 || module.length > 0))
+			statements.push({ level: dots.length, module, names: importedNames(list) });
+	}
+	return statements;
+}
+
+function directoryOf(path: string): string {
+	return path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
+}
+
+function join(base: string, parts: string[]): string {
+	return [...(base ? [base] : []), ...parts].join('/');
+}
+
+function candidatePaths(statement: ImportStatement, from: string, roots: string[]): string[] {
+	let bases = roots;
+	if (statement.level > 0) {
+		const segments = directoryOf(from).split('/').filter(Boolean);
+		if (statement.level - 1 > segments.length) return [];
+		bases = [segments.slice(0, segments.length - (statement.level - 1)).join('/')];
+	}
+	const paths: string[] = [];
+	for (const base of bases) {
+		const { module } = statement;
+		for (let length = 1; length <= module.length; length++) {
+			const prefix = module.slice(0, length);
+			paths.push(join(base, [...prefix, '__init__.py']));
+			if (length === module.length) paths.push(`${join(base, prefix)}.py`);
+		}
+		for (const name of statement.names) {
+			paths.push(
+				`${join(base, [...module, name])}.py`,
+				join(base, [...module, name, '__init__.py']),
+			);
+		}
+	}
+	return paths;
+}
+
+/**
+ * Local `.py` modules and packages the entry notebook imports, followed recursively. `modules`
+ * maps each candidate workspace path to its text; absolute imports resolve against the entry
+ * notebook's directory and the workspace root, as they do in the sandbox.
+ */
+export function localImportClosure(
+	entry: { path: string; text: string },
+	modules: ReadonlyMap<string, string>,
+): string[] {
+	const roots = [...new Set([directoryOf(entry.path), ''])];
+	const selected = new Set<string>();
+	const queue = [{ ...entry, depth: 0 }];
+	for (let next = queue.shift(); next; next = queue.shift()) {
+		for (const statement of scanImports(next.text)) {
+			for (const path of candidatePaths(statement, next.path, roots)) {
+				const text = modules.get(path);
+				if (text === undefined || path === entry.path || selected.has(path)) continue;
+				if (selected.size >= PUBLIC_PUBLICATION_LIMITS.maxFiles) return [...selected].sort();
+				selected.add(path);
+				if (next.depth + 1 < MAX_IMPORT_DEPTH) queue.push({ path, text, depth: next.depth + 1 });
+			}
+		}
+	}
+	return [...selected].sort();
+}

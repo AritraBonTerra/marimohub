@@ -1184,6 +1184,27 @@ slugs with CAS. Registration can also reclaim a slug whose target is deleted or
 missing. Storage errors never count as proof of deletion. Purge retries cleanup
 before it deletes local indexes.
 
+#### Public publications
+
+All public links of a notebook serve one approved publication. `PublicPublicationService`
+is the sole writer of these records:
+
+- `projects/{pid}/notebooks/{nid}/public-publication.json`: the CAS head naming the
+  active publication and the one it replaced.
+- `projects/{pid}/notebooks/{nid}/public-publications/{publication_id}/manifest.json`:
+  the immutable approved version, entry notebook, and file list with sizes and SHA-256
+  digests.
+- `projects/{pid}/notebooks/{nid}/public-publications/{publication_id}/files/{relative_path}`:
+  immutable staged copies of the entry notebook, `pyproject.toml`, and each approved file.
+
+Publishing copies the reviewed files under a new publication ID, verifies each copy, and
+only then moves the head by CAS. A publication is never changed after the head names it;
+republishing writes a new one. A failed copy deletes its own files and leaves the head
+unchanged. After each publish, publications other than the active and previous ones are
+deleted once their ID is an hour old. The head's publication ID is part of the notebook's
+public access state, so publishing retires every public sandbox of the notebook. Notebook
+moves do not copy publications, so the destination's managers must publish again.
+
 ---
 
 ## 5. ID Scheme

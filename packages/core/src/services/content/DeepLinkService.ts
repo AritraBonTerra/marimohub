@@ -14,6 +14,7 @@ import { mapWithConcurrency } from '../../concurrency';
 import { sha256Hex } from '../../internal/sha256';
 import { putIfAbsent, withCasRetry } from '../catalog/cas';
 import { listAllKeys, listAllPrefixes } from '../catalog/storage';
+import { readPublicPublicationHead } from './PublicPublicationService';
 
 function sameTarget(a: DeepLinkTarget, b: DeepLinkTarget): boolean {
 	return a.kind === b.kind && a.project_id === b.project_id && a.notebook_id === b.notebook_id;
@@ -213,16 +214,23 @@ export class DeepLinkService {
 	}
 
 	/**
-	 * Identifies who the notebook is public to, or null when no link is public. Every change to a
-	 * public link changes it, atomically with that link's record.
+	 * Identifies who the notebook is public to and which publication they see, or null when no
+	 * link is public. Every change to a public link or to the publication head changes it,
+	 * atomically with that record.
 	 */
 	async publicAccessState(projectId: ProjectId, notebookId: NotebookId): Promise<string | null> {
-		const links = await this.list({ kind: 'app', project_id: projectId, notebook_id: notebookId });
+		const [links, publication] = await Promise.all([
+			this.list({ kind: 'app', project_id: projectId, notebook_id: notebookId }),
+			readPublicPublicationHead(this.bucket, projectId, notebookId),
+		]);
 		const grants = links
 			.filter(isPublicDeepLink)
 			.map((link) => link.access.grant_id)
 			.sort();
-		return grants.length > 0 ? sha256Hex(grants.join('\n')) : null;
+		if (grants.length === 0) return null;
+		return sha256Hex(
+			[...grants, ...(publication ? [`publication:${publication.publication_id}`] : [])].join('\n'),
+		);
 	}
 
 	async register(slug: string, target: DeepLinkTarget, actor: UserId): Promise<DeepLink> {

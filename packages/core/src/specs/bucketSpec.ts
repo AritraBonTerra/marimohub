@@ -42,6 +42,7 @@ import { WarmPoolRecordSchema } from '../services/runtime/WarmPoolStore';
 import { AppPoolSchema } from '../services/runtime/AppPoolRouter';
 import { ThumbnailRecordSchema } from '../services/content/ThumbnailService';
 import { DeepLinkRecordSchema } from '../deepLinks';
+import { PublicPublicationHeadSchema, PublicPublicationManifestSchema } from '../publicPublication';
 import type { z } from 'zod';
 import { NotebookMoveSchema } from '../services/content/notebookMoveRecord';
 import { jsonSchema } from './jsonSchema';
@@ -108,6 +109,7 @@ const UID = '{uid}' as UserId;
 const SNAPSHOT_ID = '{snapshot_id}' as SnapshotId;
 const JOB_ID = '{job_id}' as JobId;
 const RUN_ID = '{run_id}' as RunId;
+const PUBLICATION_ID = '{publication_id}';
 const IMPORT_ID = '{import_id}' as ImportId;
 
 // Some path builders encodeURIComponent their segment, which mangles the
@@ -284,6 +286,26 @@ export const STORED_OBJECTS: BucketObject[] = [
 		summary: 'Authoritative slug mapping or released marker.',
 		mutability: 'cas',
 		owner: 'DeepLinkService',
+		tag: 'deep-links',
+	},
+	{
+		name: 'PublicPublicationHead',
+		key: notebook.publicPublication,
+		schema: PublicPublicationHeadSchema,
+		summary:
+			"The notebook's approved public publication and the one it replaced. Every public link of the notebook serves it.",
+		mutability: 'cas',
+		owner: 'PublicPublicationService',
+		tag: 'deep-links',
+	},
+	{
+		name: 'PublicPublicationManifest',
+		key: notebook.publicPublicationRecord(PUBLICATION_ID).manifest,
+		schema: PublicPublicationManifestSchema,
+		summary:
+			'Immutable approved publication: the reviewed version, entry notebook, and staged files with sizes and SHA-256 digests.',
+		mutability: 'immutable',
+		owner: 'PublicPublicationService',
 		tag: 'deep-links',
 	},
 	{
@@ -869,6 +891,15 @@ const ARTIFACTS: BucketArtifact[] = [
 		summary: 'Immutable pull-source Git metadata file, addressed relative to `.git`.',
 		mutability: 'immutable',
 		tag: 'notebook',
+	},
+	{
+		name: 'PublicPublicationFile',
+		key: notebook.publicPublicationRecord(PUBLICATION_ID).file('{relative_path}'),
+		summary:
+			'Immutable staged copy of one approved file. Superseded publications other than the previous one are deleted an hour after creation.',
+		mutability: 'immutable',
+		owner: 'PublicPublicationService',
+		tag: 'deep-links',
 	},
 ];
 

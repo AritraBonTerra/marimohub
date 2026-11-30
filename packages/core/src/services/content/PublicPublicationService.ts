@@ -1,0 +1,315 @@
+import { decodeTime, isValid, ulid } from 'ulidx';
+import type { Bucket } from '../../ports/bucket';
+import { ConflictError, NotFoundError, ValidationError } from '../../errors';
+import type { NotebookId, ProjectId, UserId, VersionId } from '../../ids';
+import { workspaceSourcePolicy } from '../../integrations/remoteWorkspace';
+import { paths } from '../../paths';
+import {
+	PUBLIC_PUBLICATION_LIMITS,
+	PublicPublicationHeadSchema,
+	PublicPublicationManifestSchema,
+	localImportClosure,
+	publicPublicationPathProblem,
+} from '../../publicPublication';
+import type {
+	PublicPublicationFile,
+	PublicPublicationHead,
+	PublicPublicationManifest,
+} from '../../publicPublication';
+import { NotebookMetaSchema, SourceSchema, VersionSchema, readStored } from '../../schema';
+import { mapWithConcurrency } from '../../concurrency';
+import { sha256Hex } from '../../internal/sha256';
+import { decodeUtf8PreservingBom } from '../../text';
+import { withCasRetry } from '../catalog/cas';
+import { deleteByPrefix, listAllObjects, listAllPrefixes } from '../catalog/storage';
+import { assertNotMoving } from './notebookMoveRecord';
+
+/** Superseded publications older than this may be deleted; no start reads one for that long. */
+export const PUBLIC_PUBLICATION_RETENTION_MS = 60 * 60_000;
+
+const HASH_CONCURRENCY = 4;
+
+export interface PublicPublicationPreview {
+	version_id: VersionId;
+	commit: string | null;
+	saved_at: string;
+	entry_notebook: PublicPublicationFile;
+	pyproject: PublicPublicationFile | null;
+	files: (PublicPublicationFile & { preselected: boolean })[];
+	publication: PublicPublicationManifest | null;
+}
+
+export interface PublishPublicationInput {
+	version_id: string;
+	files: { path: string; sha256: string }[];
+}
+
+interface CommittedFile {
+	path: string;
+	key: string;
+}
+
+export async function readPublicPublicationHead(
+	bucket: Bucket,
+	projectId: ProjectId,
+	notebookId: NotebookId,
+): Promise<PublicPublicationHead | null> {
+	const key = paths.project(projectId).notebook(notebookId).publicPublication;
+	const object = await bucket.get(key);
+	return object ? readStored(PublicPublicationHeadSchema, object, key) : null;
+}
+
+const drifted = (what: string) =>
+	new ConflictError(`${what} changed since it was reviewed. Review the publication again.`);
+
+/**
+ * Owns each notebook's `public-publication.json` head and the immutable approved publications
+ * it points at: a manifest plus staged copies of the reviewed files.
+ */
+export class PublicPublicationService {
+	constructor(
+		private bucket: Bucket,
+		private now: () => number = Date.now,
+	) {}
+
+	async current(
+		projectId: ProjectId,
+		notebookId: NotebookId,
+	): Promise<PublicPublicationManifest | null> {
+		const head = await readPublicPublicationHead(this.bucket, projectId, notebookId);
+		if (!head) return null;
+		const key = paths
+			.project(projectId)
+			.notebook(notebookId)
+			.publicPublicationRecord(head.publication_id).manifest;
+		const object = await this.bucket.get(key);
+		if (!object) throw new Error(`Public publication manifest ${key} is missing`);
+		return readStored(PublicPublicationManifestSchema, object, key);
+	}
+
+	async preview(projectId: ProjectId, notebookId: NotebookId): Promise<PublicPublicationPreview> {
+		const committed = await this.committed(projectId, notebookId);
+		const [entry, pyproject, publication] = await Promise.all([
+			this.read(committed.entry),
+			committed.pyproject ? this.read(committed.pyproject) : null,
+			this.current(projectId, notebookId),
+		]);
+		const extras = await mapWithConcurrency(committed.extras, HASH_CONCURRENCY, (file) =>
+			this.read(file),
+		);
+		const modules = new Map(
+			extras
+				.filter((file) => file.path.endsWith('.py'))
+				.flatMap((file) => {
+					try {
+						return [[file.path, decodeUtf8PreservingBom(file.bytes, { fatal: true })] as const];
+					} catch {
+						return [];
+					}
+				}),
+		);
+		const preselected = new Set(
+			localImportClosure({ path: entry.path, text: decodeUtf8PreservingBom(entry.bytes) }, modules),
+		);
+		return {
+			version_id: committed.versionId,
+			commit: committed.commit,
+			saved_at: committed.savedAt,
+			entry_notebook: entry.file,
+			pyproject: pyproject?.file ?? null,
+			files: extras.map((file) => ({ ...file.file, preselected: preselected.has(file.path) })),
+			publication,
+		};
+	}
+
+	/**
+	 * Stages the reviewed version and files as a new immutable publication, then points the
+	 * head at it. Any drift from the review is a 409, and a failure before the head moves leaves
+	 * the previous publication active.
+	 */
+	async publish(
+		projectId: ProjectId,
+		notebookId: NotebookId,
+		input: PublishPublicationInput,
+		actor: UserId,
+	): Promise<{ publication: PublicPublicationManifest; previous: string | null }> {
+		const committed = await this.committed(projectId, notebookId);
+		if (committed.versionId !== input.version_id) throw drifted('The notebook');
+		const expected = new Map<string, string>();
+		for (const file of input.files) {
+			const problem =
+				file.path === committed.entry.path || file.path === 'pyproject.toml'
+					? 'is always published'
+					: publicPublicationPathProblem(file.path);
+			if (problem) throw new ValidationError(`${JSON.stringify(file.path)} ${problem}`);
+			if (expected.has(file.path))
+				throw new ValidationError(`${JSON.stringify(file.path)} is listed twice`);
+			expected.set(file.path, file.sha256);
+		}
+		const extras = new Map(committed.extras.map((file) => [file.path, file]));
+		const sources = [
+			committed.entry,
+			...(committed.pyproject ? [committed.pyproject] : []),
+			...[...expected.keys()].map((path) => {
+				const file = extras.get(path);
+				if (!file) throw drifted(path);
+				return file;
+			}),
+		];
+		if (sources.length > PUBLIC_PUBLICATION_LIMITS.maxFiles)
+			throw new ValidationError(
+				`A public publication holds at most ${PUBLIC_PUBLICATION_LIMITS.maxFiles} files`,
+			);
+
+		const nb = paths.project(projectId).notebook(notebookId);
+		const publicationId = ulid(this.now());
+		const record = nb.publicPublicationRecord(publicationId);
+		let committing = false;
+		try {
+			const files: PublicPublicationFile[] = [];
+			let totalBytes = 0;
+			for (const source of sources) {
+				const { bytes, file } = await this.read(source);
+				totalBytes += bytes.byteLength;
+				if (totalBytes > PUBLIC_PUBLICATION_LIMITS.maxTotalBytes)
+					throw new ValidationError(
+						`A public publication holds at most ${PUBLIC_PUBLICATION_LIMITS.maxTotalBytes} bytes`,
+					);
+				const want = expected.get(source.path);
+				if (want !== undefined && want !== file.sha256) throw drifted(source.path);
+				await this.bucket.put(record.file(source.path), bytes, { onlyIfNotExists: true });
+				files.push(file);
+			}
+			for (const file of files) {
+				const staged = await this.bucket.get(record.file(file.path));
+				if (!staged || (await sha256Hex(await staged.bytes())) !== file.sha256)
+					throw new Error(`Staged public publication file ${file.path} did not verify`);
+			}
+			const publication: PublicPublicationManifest = {
+				schema_version: 1,
+				publication_id: publicationId,
+				notebook_id: notebookId,
+				version_id: committed.versionId,
+				...(committed.commit ? { commit: committed.commit } : {}),
+				entry_notebook: committed.entry.path,
+				files,
+				published_by: actor,
+				published_at: new Date(this.now()).toISOString(),
+			};
+			await this.bucket.put(record.manifest, JSON.stringify(publication), {
+				onlyIfNotExists: true,
+			});
+			const previous = await withCasRetry(this.bucket, async (cas) => {
+				// The version or move fence may have changed while the files were copied.
+				if ((await this.committed(projectId, notebookId, false)).versionId !== input.version_id)
+					throw drifted('The notebook');
+				const object = await this.bucket.get(nb.publicPublication);
+				const head = object
+					? await readStored(PublicPublicationHeadSchema, object, nb.publicPublication)
+					: null;
+				const next: PublicPublicationHead = {
+					schema_version: 1,
+					publication_id: publicationId,
+					previous_publication_id: head?.publication_id ?? null,
+					updated_at: publication.published_at,
+				};
+				committing = true;
+				await cas.put(
+					nb.publicPublication,
+					JSON.stringify(next),
+					object ? { onlyIfEtagMatches: object.etag } : { onlyIfNotExists: true },
+				);
+				return next.previous_publication_id;
+			});
+			return { publication, previous };
+		} catch (error) {
+			// After a commit attempt the head may name this publication, so only age prunes it.
+			if (!committing) await deleteByPrefix(this.bucket, record.base).catch(() => {});
+			throw error;
+		}
+	}
+
+	/** Deletes publications other than the active and previous one once they age out. */
+	async pruneSuperseded(projectId: ProjectId, notebookId: NotebookId): Promise<number> {
+		const nb = paths.project(projectId).notebook(notebookId);
+		const head = await readPublicPublicationHead(this.bucket, projectId, notebookId);
+		const keep = new Set([head?.publication_id, head?.previous_publication_id]);
+		const cutoff = this.now() - PUBLIC_PUBLICATION_RETENTION_MS;
+		let pruned = 0;
+		for (const prefix of await listAllPrefixes(this.bucket, nb.publicPublicationsPrefix)) {
+			const id = prefix.slice(nb.publicPublicationsPrefix.length).replace(/\/$/, '');
+			if (!isValid(id) || keep.has(id) || decodeTime(id) > cutoff) continue;
+			await deleteByPrefix(this.bucket, prefix);
+			pruned++;
+		}
+		return pruned;
+	}
+
+	private async read(file: CommittedFile) {
+		const object = await this.bucket.get(file.key);
+		if (!object) throw drifted(file.path);
+		if (object.size > PUBLIC_PUBLICATION_LIMITS.maxFileBytes)
+			throw new ValidationError(
+				`${JSON.stringify(file.path)} is larger than ${PUBLIC_PUBLICATION_LIMITS.maxFileBytes} bytes`,
+			);
+		const bytes = await object.bytes();
+		return {
+			path: file.path,
+			bytes,
+			file: { path: file.path, size_bytes: bytes.byteLength, sha256: await sha256Hex(bytes) },
+		};
+	}
+
+	/** The committed version's entry notebook, `pyproject.toml`, and publishable workspace files. */
+	private async committed(projectId: ProjectId, notebookId: NotebookId, listFiles = true) {
+		const nb = paths.project(projectId).notebook(notebookId);
+		const [metaObject, sourceObject] = await Promise.all([
+			this.bucket.get(nb.meta),
+			this.bucket.get(nb.source),
+		]);
+		if (!metaObject || !sourceObject) throw new NotFoundError('Notebook not found');
+		const meta = await readStored(NotebookMetaSchema, metaObject, nb.meta);
+		if (meta.status === 'deleted' || meta.preview) throw new NotFoundError('Notebook not found');
+		assertNotMoving(meta, notebookId);
+		if (meta.security_labels !== undefined)
+			throw new ConflictError('Notebooks with security labels cannot be made public');
+		const source = await readStored(SourceSchema, sourceObject, nb.source);
+		const versionId = source.current_version_id;
+		if (!versionId)
+			throw new ConflictError('Save or commit a notebook version before publishing it');
+		const version = nb.version(versionId);
+		const entryPath = workspaceSourcePolicy(source).entryNotebook;
+		const prefix = source.type === 'local' ? nb.workspacePrefix : version.workspacePrefix;
+		const entry: CommittedFile = {
+			path: entryPath,
+			key: source.type === 'local' ? version.code : `${prefix}${entryPath}`,
+		};
+		const pyprojectKey = source.type === 'local' ? version.deps : `${prefix}pyproject.toml`;
+		const [versionObject, pyprojectObject, objects] = await Promise.all([
+			this.bucket.get(version.meta),
+			this.bucket.head(pyprojectKey),
+			listFiles ? listAllObjects(this.bucket, prefix) : [],
+		]);
+		if (!versionObject) throw new NotFoundError(`Notebook version ${versionId} not found`);
+		const stored = await readStored(VersionSchema, versionObject, version.meta);
+		const extras = objects
+			.map((object) => ({ path: object.key.slice(prefix.length), key: object.key, object }))
+			.filter(
+				({ path, object }) =>
+					path !== entryPath &&
+					path !== 'pyproject.toml' &&
+					object.size <= PUBLIC_PUBLICATION_LIMITS.maxFileBytes &&
+					publicPublicationPathProblem(path) === null,
+			)
+			.map(({ path, key }) => ({ path, key }))
+			.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+		return {
+			versionId,
+			commit: stored.commit ?? null,
+			savedAt: stored.saved_at,
+			entry,
+			pyproject: pyprojectObject ? { path: 'pyproject.toml', key: pyprojectKey } : null,
+			extras,
+		};
+	}
+}
