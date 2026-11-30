@@ -23,6 +23,11 @@ jobs:
       # Match @playwright/test in pnpm-lock.yaml; includes browsers and OS dependencies.
       image: mcr.microsoft.com/playwright:v1.61.0-noble@sha256:57b65fdc9ceabe0ef613124c7bbe2babcf9362c4d85e382fe3b03604e84b428a
       options: --init --ipc=host
+    env:
+      # Local kernels install the newest marimo, and 0.26.0 breaks the editor lifecycle tests.
+      # Resolve releases from before it, matching the sandbox image's 0.25.2, until the fork
+      # takes upstream's 0.26 support (marimo-team/marimohub#750 and #752).
+      UV_EXCLUDE_NEWER: '2026-11-24T23:00:00Z'
     defaults:
       run:
         shell: bash
