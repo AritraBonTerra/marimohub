@@ -129,7 +129,18 @@ export function usePublicAppVisit(slug: string, defaultHeartbeatSeconds = 30): P
 					await pause(polledAt + MIN_POLL_SPACING_MS - Date.now(), controller.signal);
 					if (!active) return;
 					polledAt = Date.now();
-					visit = await pollPublicAppVisit(visit.visit_token, 15, controller.signal);
+					try {
+						visit = await pollPublicAppVisit(visit.visit_token, 15, controller.signal);
+					} catch (err) {
+						// Tabs sharing one address can exhaust its poll budget; wait it out while startup allows.
+						const waitMs =
+							err instanceof PublicAppApiError && err.status === 429 && err.retryAfterSeconds
+								? err.retryAfterSeconds * 1000
+								: undefined;
+						if (waitMs === undefined || Date.now() + waitMs >= deadline) throw err;
+						await pause(waitMs, controller.signal);
+						continue;
+					}
 					if (!active) return;
 					visitToken = visit.visit_token;
 					heartbeatIntervalRef.current = visit.heartbeat_interval_seconds;

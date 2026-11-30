@@ -9,7 +9,7 @@ const WINDOW_MS = 60_000;
 
 // A visitor resolves once per load, starts once, long-polls every 15 s (at most once a second when
 // waiters are full), and heartbeats every 30 s. These leave room for a few dozen visitors behind
-// one NAT address.
+// one NAT address. Each is a burst size and a refill rate per minute.
 export const CLIENT_REQUESTS_PER_MINUTE = {
 	resolve: 120,
 	start: 30,
@@ -30,41 +30,43 @@ export function publicClientKey(forwardedFor: string | undefined): string {
 	return hop ? hop.slice(0, 64) : 'unknown';
 }
 
-interface ClientWindow {
-	start: number;
-	current: number;
-	previous: number;
+interface Bucket {
+	tokens: number;
+	at: number;
 }
 
-export interface ClientBudget {
+export interface ClientLimiter {
 	/** Counts one request, or returns the Retry-After seconds when the client is over budget. */
-	consume(client: string, now?: number): number | undefined;
+	consume(client: string, route: PublicAppRoute, now?: number): number | undefined;
 	tracked(): number;
 }
 
 /**
- * Sliding-window counter: the previous minute's count weighted by its remaining overlap plus the
- * current minute's count. Constant memory per client, and at most `maxClients` clients.
+ * A token bucket per client and route: each route allows a burst of its per-minute limit and
+ * refills at that rate, so Retry-After is exact. One bounded map holds every client's buckets,
+ * so memory stays constant per client and bounded overall.
  */
-export function createClientBudget(limit: number, maxClients = MAX_TRACKED_CLIENTS): ClientBudget {
-	const windows = new BoundedLruMap<string, ClientWindow>(maxClients);
+export function createClientLimiter(
+	limits: Record<PublicAppRoute, number> = CLIENT_REQUESTS_PER_MINUTE,
+	maxClients = MAX_TRACKED_CLIENTS,
+): ClientLimiter {
+	const clients = new BoundedLruMap<string, Partial<Record<PublicAppRoute, Bucket>>>(maxClients);
 	return {
-		consume(client, now = Date.now()) {
-			const start = now - (now % WINDOW_MS);
-			const prior = windows.get(client);
-			const window =
-				prior?.start === start
-					? prior
-					: { start, current: 0, previous: prior?.start === start - WINDOW_MS ? prior.current : 0 };
-			windows.set(client, window);
-			const elapsed = now - start;
-			if (window.previous * (1 - elapsed / WINDOW_MS) + window.current >= limit) {
-				return Math.max(1, Math.ceil((WINDOW_MS - elapsed) / 1000));
+		consume(client, route, now = Date.now()) {
+			const limit = limits[route];
+			const perMs = limit / WINDOW_MS;
+			const buckets = clients.get(client) ?? {};
+			clients.set(client, buckets);
+			const prior = buckets[route];
+			const tokens = prior ? Math.min(limit, prior.tokens + (now - prior.at) * perMs) : limit;
+			if (tokens < 1) {
+				buckets[route] = { tokens, at: now };
+				return Math.max(1, Math.ceil((1 - tokens) / perMs / 1000));
 			}
-			window.current += 1;
+			buckets[route] = { tokens: tokens - 1, at: now };
 			return;
 		},
-		tracked: () => windows.size,
+		tracked: () => clients.size,
 	};
 }
 
@@ -72,12 +74,6 @@ export function createClientBudget(limit: number, maxClients = MAX_TRACKED_CLIEN
 export const publicAppLimits = weakMemo((_config: PublicAppsConfig) => ({
 	resolve: createSlidingWindowBudget<'resolve'>({ windowMs: WINDOW_MS, limit: 600 }),
 	startPerSlug: createSlidingWindowBudget<string>({ windowMs: WINDOW_MS, limit: 120 }),
-	perClient: {
-		resolve: createClientBudget(CLIENT_REQUESTS_PER_MINUTE.resolve),
-		start: createClientBudget(CLIENT_REQUESTS_PER_MINUTE.start),
-		current: createClientBudget(CLIENT_REQUESTS_PER_MINUTE.current),
-		heartbeat: createClientBudget(CLIENT_REQUESTS_PER_MINUTE.heartbeat),
-		leave: createClientBudget(CLIENT_REQUESTS_PER_MINUTE.leave),
-	} satisfies Record<PublicAppRoute, ClientBudget>,
+	perClient: createClientLimiter(),
 	waiters: { active: 0 },
 }));

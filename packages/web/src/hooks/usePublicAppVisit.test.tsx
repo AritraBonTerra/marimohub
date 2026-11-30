@@ -6,7 +6,7 @@ const SLUG = 'team/sales';
 const HEARTBEAT_MS = 30_000;
 const SANDBOX_URL = 'https://sb-1.sandbox.example.net/';
 
-type Reply = { status: number; data?: object } | 'offline';
+type Reply = { status: number; data?: object; retryAfter?: number } | 'offline';
 type Call = 'start' | 'poll' | 'heartbeat' | 'leave' | 'resolve';
 
 const visit = (status: 'starting' | 'running' | 'ended', token = 'v1.first'): Reply => ({
@@ -44,7 +44,10 @@ function stubApi(script: Partial<Record<Call, Reply[]>>) {
 				reply.status === 200
 					? { success: true, data: reply.data }
 					: { success: false, error: { code: 'ERROR', message: 'Request failed' } },
-				{ status: reply.status },
+				{
+					status: reply.status,
+					headers: reply.retryAfter ? { 'Retry-After': String(reply.retryAfter) } : undefined,
+				},
 			);
 		}),
 	);
@@ -143,6 +146,24 @@ describe('usePublicAppVisit', () => {
 		expect(polls()).toBe(2);
 		await advance(1_000);
 		expect(polls()).toBe(3);
+		expect(result.current.sandboxUrl).toBe(SANDBOX_URL);
+	});
+
+	it('waits out a throttled startup poll and keeps the same visit', async () => {
+		const calls = stubApi({
+			start: [visit('starting')],
+			poll: [{ status: 429, retryAfter: 5 }, visit('running')],
+		});
+		const { result } = await openApp();
+		const polls = () => calls.filter(({ call }) => call === 'poll');
+		expect(polls()).toHaveLength(1);
+		await advance(4_999);
+		expect(polls()).toHaveLength(1);
+		expect(result.current.error).toBeNull();
+		await advance(1);
+		expect(polls()).toHaveLength(2);
+		expect(polls()[1].token).toBe('v1.first');
+		expect(calls.filter(({ call }) => call === 'start')).toHaveLength(1);
 		expect(result.current.sandboxUrl).toBe(SANDBOX_URL);
 	});
 

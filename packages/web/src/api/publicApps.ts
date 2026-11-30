@@ -25,6 +25,8 @@ export class PublicAppApiError extends Error {
 		message: string,
 		readonly status: number,
 		readonly code: string,
+		/** Seconds to wait before retrying, from a throttled response's `Retry-After`. */
+		readonly retryAfterSeconds?: number,
 	) {
 		super(message);
 		this.name = 'PublicAppApiError';
@@ -63,10 +65,12 @@ async function parsePublicResponse<T>(response: Response): Promise<T> {
 		body && typeof body === 'object' && 'error' in body
 			? (body as { error?: { code?: string; message?: string } }).error
 			: undefined;
+	const retryAfter = Number(response.headers.get('retry-after'));
 	throw new PublicAppApiError(
 		err?.message ?? 'Unable to open this app right now.',
 		response.status,
 		err?.code ?? 'UNKNOWN',
+		Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : undefined,
 	);
 }
 

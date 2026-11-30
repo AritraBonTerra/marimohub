@@ -99,8 +99,9 @@ function publicError<S extends 400 | 404 | 429 | 500 | 503>(
 }
 
 function throttleClient(c: Context<HonoEnv>, config: PublicAppsConfig, route: PublicAppRoute) {
-	const retryAfter = publicAppLimits(config).perClient[route].consume(
+	const retryAfter = publicAppLimits(config).perClient.consume(
 		publicClientKey(c.req.header('x-forwarded-for')),
+		route,
 	);
 	if (retryAfter === undefined) return null;
 	return publicError(c, 429, 'RESOURCE_EXHAUSTED', 'Too many requests. Retry shortly.', retryAfter);

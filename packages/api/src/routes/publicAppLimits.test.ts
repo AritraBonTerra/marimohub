@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createClientBudget, MAX_TRACKED_CLIENTS, publicClientKey } from './publicAppLimits';
+import { createClientLimiter, MAX_TRACKED_CLIENTS, publicClientKey } from './publicAppLimits';
 
 const MINUTE = 60_000;
 const T0 = 1_800_000_000_000 - (1_800_000_000_000 % MINUTE);
@@ -20,33 +20,43 @@ describe('publicClientKey', () => {
 	});
 });
 
-describe('createClientBudget', () => {
-	it('refuses a client over its limit with a Retry-After, and keeps others independent', () => {
-		const budget = createClientBudget(3);
-		for (let i = 0; i < 3; i++) expect(budget.consume('a', T0 + 15_000)).toBeUndefined();
-		expect(budget.consume('a', T0 + 15_000)).toBe(45);
-		expect(budget.consume('b', T0 + 15_000)).toBeUndefined();
+describe('createClientLimiter', () => {
+	const limits = { resolve: 3, start: 3, current: 4, heartbeat: 3, leave: 3 };
+
+	it('refuses a client over its burst with an exact Retry-After, and keeps others independent', () => {
+		const limiter = createClientLimiter(limits);
+		for (let i = 0; i < 3; i++) expect(limiter.consume('a', 'start', T0)).toBeUndefined();
+		// One token refills every 20 s at 3 per minute.
+		expect(limiter.consume('a', 'start', T0)).toBe(20);
+		expect(limiter.consume('a', 'start', T0 + 19_000)).toBe(1);
+		expect(limiter.consume('a', 'start', T0 + 20_000)).toBeUndefined();
+		expect(limiter.consume('b', 'start', T0)).toBeUndefined();
+		expect(limiter.consume('a', 'resolve', T0)).toBeUndefined();
 	});
 
-	it('weights the previous minute by its remaining overlap', () => {
-		const budget = createClientBudget(4);
-		for (let i = 0; i < 4; i++) budget.consume('a', T0);
-		// Half a minute later, half of the previous minute's 4 requests still count.
-		expect(budget.consume('a', T0 + MINUTE + 30_000)).toBeUndefined();
-		expect(budget.consume('a', T0 + MINUTE + 30_000)).toBeUndefined();
-		expect(budget.consume('a', T0 + MINUTE + 30_000)).toBe(30);
-		expect(budget.consume('a', T0 + 3 * MINUTE)).toBeUndefined();
+	it('refills at the per-minute rate and never above the burst', () => {
+		const limiter = createClientLimiter(limits);
+		for (let i = 0; i < 4; i++) limiter.consume('a', 'current', T0);
+		expect(limiter.consume('a', 'current', T0 + 30_000)).toBeUndefined();
+		expect(limiter.consume('a', 'current', T0 + 30_000)).toBeUndefined();
+		expect(limiter.consume('a', 'current', T0 + 30_000)).toBe(15);
+		for (let i = 0; i < 4; i++)
+			expect(limiter.consume('a', 'current', T0 + 10 * MINUTE)).toBeUndefined();
+		expect(limiter.consume('a', 'current', T0 + 10 * MINUTE)).toBe(15);
 	});
 
-	it('never tracks more than its client bound', () => {
-		const small = createClientBudget(1, 4);
-		for (let i = 0; i < 100; i++) small.consume(`client-${i}`, T0);
+	it('tracks every route of a client in one bounded entry', () => {
+		const small = createClientLimiter(limits, 4);
+		for (let i = 0; i < 100; i++)
+			for (const route of ['resolve', 'start', 'current', 'heartbeat', 'leave'] as const)
+				small.consume(`client-${i}`, route, T0);
 		expect(small.tracked()).toBe(4);
-		// The most recent clients are the ones kept.
-		expect(small.consume('client-99', T0)).toBe(60);
 
-		const budget = createClientBudget(1);
-		for (let i = 0; i < MAX_TRACKED_CLIENTS + 500; i++) budget.consume(`client-${i}`, T0);
-		expect(budget.tracked()).toBe(MAX_TRACKED_CLIENTS);
+		const limiter = createClientLimiter();
+		for (let i = 0; i < MAX_TRACKED_CLIENTS + 500; i++) {
+			limiter.consume(`client-${i}`, 'start', T0);
+			limiter.consume(`client-${i}`, 'current', T0);
+		}
+		expect(limiter.tracked()).toBe(MAX_TRACKED_CLIENTS);
 	});
 });
