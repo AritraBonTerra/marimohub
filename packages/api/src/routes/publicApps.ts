@@ -3,7 +3,6 @@ import type { Context } from 'hono';
 import {
 	APP_HEARTBEAT_INTERVAL_MS,
 	AppPoolService,
-	createSlidingWindowBudget,
 	DEFAULT_SANDBOX_STARTUP_TIMEOUT_MS,
 	DeepLinkSlugSchema,
 	isPastAuthorizationDeadline,
@@ -32,6 +31,8 @@ import type {
 } from '@marimo-hub/core';
 import type { HonoEnv, PublicAppsConfig, ResolvedApiDeps } from '../context';
 import { createApp, jsonBody, jsonContent, resolvePublicBaseUrl } from '../shared';
+import { MAX_CONCURRENT_WAITERS, publicAppLimits, publicClientKey } from './publicAppLimits';
+import type { PublicAppRoute } from './publicAppLimits';
 import { resolveSandboxHostname, startNotebookSession } from './sessionStart';
 
 export const PUBLIC_VISIT_TOKEN_HEADER = 'x-mh-visit-token';
@@ -40,9 +41,7 @@ export const PUBLIC_VISIT_COOKIE_NAME = 'mh_public_visit';
 const PUBLIC_API_SECURITY: Record<string, string[]>[] = [];
 const WAIT_MIN_SECONDS = 0;
 const WAIT_MAX_SECONDS = 20;
-
-const resolveBudget = createSlidingWindowBudget<string>({ windowMs: 60_000, limit: 600 });
-const startBudget = createSlidingWindowBudget<string>({ windowMs: 60_000, limit: 120 });
+const WAIT_POLL_MS = 1_000;
 
 const PublicErrorSchema = z.object({
 	success: z.literal(false),
@@ -97,6 +96,15 @@ function publicError<S extends 400 | 404 | 429 | 500 | 503>(
 		c.header('Retry-After', String(retryAfterSeconds));
 	}
 	return c.json({ success: false as const, error: { code, message } }, status);
+}
+
+function throttleClient(c: Context<HonoEnv>, config: PublicAppsConfig, route: PublicAppRoute) {
+	const retryAfter = publicAppLimits(config).perClient.consume(
+		publicClientKey(c.req.header('x-forwarded-for')),
+		route,
+	);
+	if (retryAfter === undefined) return null;
+	return publicError(c, 429, 'RESOURCE_EXHAUSTED', 'Too many requests. Retry shortly.', retryAfter);
 }
 
 function mapPublicError(c: Context<HonoEnv>, err: unknown) {
@@ -323,6 +331,7 @@ const currentVisitRoute = createRoute({
 			'Current visit state',
 		),
 		404: jsonContent(PublicErrorSchema, 'Visit invalid or revoked'),
+		429: jsonContent(PublicErrorSchema, 'Rate limited'),
 		503: jsonContent(PublicErrorSchema, 'App temporarily unavailable'),
 	},
 });
@@ -340,6 +349,7 @@ const heartbeatVisitRoute = createRoute({
 			'Renewed visit token',
 		),
 		404: jsonContent(PublicErrorSchema, 'Visit invalid or revoked'),
+		429: jsonContent(PublicErrorSchema, 'Rate limited'),
 		503: jsonContent(PublicErrorSchema, 'App temporarily unavailable'),
 	},
 });
@@ -354,6 +364,7 @@ const leaveVisitRoute = createRoute({
 	responses: {
 		200: jsonContent(z.object({ success: z.literal(true), data: z.null() }), 'Visit released'),
 		404: jsonContent(PublicErrorSchema, 'Visit invalid'),
+		429: jsonContent(PublicErrorSchema, 'Rate limited'),
 	},
 });
 
@@ -370,7 +381,9 @@ app.use('*', async (c, next) => {
 app.openapi({ ...resolveRoute, path: '/apps/:slug{[\\s\\S]+}', hide: true }, async (c) => {
 	const deps = c.get('deps');
 	const config = deps.publicApps!;
-	if (!resolveBudget.consume('resolve')) {
+	const throttled = throttleClient(c, config, 'resolve');
+	if (throttled) return throttled;
+	if (!publicAppLimits(config).resolve.consume('resolve')) {
 		return publicError(c, 429, 'RESOURCE_EXHAUSTED', 'Too many requests. Retry shortly.', 10);
 	}
 	const parsedSlug = DeepLinkSlugSchema.safeParse(c.req.param('slug'));
@@ -395,7 +408,12 @@ app.openapi(startVisitRoute, async (c) => {
 	const deps = c.get('deps');
 	const config = deps.publicApps!;
 	const { slug } = c.req.valid('json');
-	if (!startBudget.consume(slug)) {
+	const throttled = throttleClient(c, config, 'start');
+	if (throttled) return throttled;
+	const resolved = await resolveLivePublicTarget(deps, slug);
+	if (!resolved) return publicError(c, 404, 'NOT_FOUND', 'App link not found');
+	// After resolving, so unknown slugs never take a per-slug key.
+	if (!publicAppLimits(config).startPerSlug.consume(resolved.link.slug)) {
 		return publicError(
 			c,
 			429,
@@ -404,8 +422,6 @@ app.openapi(startVisitRoute, async (c) => {
 			10,
 		);
 	}
-	const resolved = await resolveLivePublicTarget(deps, slug);
-	if (!resolved) return publicError(c, 404, 'NOT_FOUND', 'App link not found');
 
 	// Reuse the caller's own visit_id when retrying/reloading with a valid visit token for this grant.
 	let visitId: string = crypto.randomUUID();
@@ -504,6 +520,8 @@ app.openapi(startVisitRoute, async (c) => {
 app.openapi(currentVisitRoute, async (c) => {
 	const deps = c.get('deps');
 	const config = deps.publicApps!;
+	const throttled = throttleClient(c, config, 'current');
+	if (throttled) return throttled;
 	const verified = await openVerifiedVisit(c, deps);
 	if (!verified) return publicError(c, 404, 'NOT_FOUND', 'App link not found');
 	const { claims, resolved } = verified;
@@ -527,16 +545,24 @@ app.openapi(currentVisitRoute, async (c) => {
 	if (!allowed) return publicError(c, 404, 'NOT_FOUND', 'App link not found');
 
 	let session = await deps.services.sessions.getSession(claims.pid, claims.sid).catch(() => null);
+	const waiters = publicAppLimits(config).waiters;
+	// Over the waiter cap the poll answers at once, so long-polls cannot hold every request slot.
 	if (
 		waitSeconds > 0 &&
+		waiters.active < MAX_CONCURRENT_WAITERS &&
 		session?.status === 'starting' &&
 		!isPastAuthorizationDeadline(session, Date.now())
 	) {
-		const deadline = Date.now() + waitSeconds * 1000;
-		while (Date.now() < deadline && !c.req.raw.signal.aborted) {
-			await deps.sleep(Math.min(500, deadline - Date.now()), c.req.raw.signal);
-			session = await deps.services.sessions.getSession(claims.pid, claims.sid).catch(() => null);
-			if (session?.status !== 'starting') break;
+		waiters.active += 1;
+		try {
+			const deadline = Date.now() + waitSeconds * 1000;
+			while (Date.now() < deadline && !c.req.raw.signal.aborted) {
+				await deps.sleep(Math.min(WAIT_POLL_MS, deadline - Date.now()), c.req.raw.signal);
+				session = await deps.services.sessions.getSession(claims.pid, claims.sid).catch(() => null);
+				if (session?.status !== 'starting') break;
+			}
+		} finally {
+			waiters.active -= 1;
 		}
 	}
 	if (
@@ -584,6 +610,8 @@ app.openapi(currentVisitRoute, async (c) => {
 app.openapi(heartbeatVisitRoute, async (c) => {
 	const deps = c.get('deps');
 	const config = deps.publicApps!;
+	const throttled = throttleClient(c, config, 'heartbeat');
+	if (throttled) return throttled;
 	const verified = await openVerifiedVisit(c, deps);
 	if (!verified) return publicError(c, 404, 'NOT_FOUND', 'App link not found');
 	const { claims, resolved } = verified;
@@ -640,6 +668,8 @@ app.openapi(heartbeatVisitRoute, async (c) => {
 app.openapi(leaveVisitRoute, async (c) => {
 	const deps = c.get('deps');
 	const config = deps.publicApps!;
+	const throttled = throttleClient(c, config, 'leave');
+	if (throttled) return throttled;
 	const token = c.req.header(PUBLIC_VISIT_TOKEN_HEADER)?.trim();
 	if (!token) return publicError(c, 404, 'NOT_FOUND', 'App link not found');
 	// Allow a short grace period past token expiry so closing tabs can still release their slot.

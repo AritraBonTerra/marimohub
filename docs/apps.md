@@ -229,6 +229,18 @@ Key isolation guarantees:
   `MARIMOHUB_PUBLIC_APPS_MAX_VISITS_PER_SESSION`,
   `MARIMOHUB_PUBLIC_APPS_MAX_LIFETIME_SECONDS`, and
   `MARIMOHUB_PUBLIC_APPS_IDLE_TIMEOUT_SECONDS`).
+- **Rate limits.** Each client gets a budget on every public endpoint: 120
+  resolves, 30 visit starts, 240 status polls, 120 heartbeats, and 120 leaves.
+  Each budget allows that many requests at once and refills at that rate per
+  minute. Over budget, the hub answers 429 with `Retry-After`. These sit on
+  top of deployment-wide limits of 600 resolves and 120 starts per link each
+  minute. At most 16 status polls wait for a starting sandbox at once; further
+  polls return the current state immediately. The hub identifies a client by the
+  last `X-Forwarded-For` hop, which assumes exactly one trusted proxy in front of
+  it, such as Cloud Run. Behind a CDN or another load balancer, the last hop is
+  that proxy, so all of its visitors share one budget. Requests without the
+  header share a single budget. Limits are held in memory per hub instance and
+  track up to 4,096 clients.
 
 ## Link between apps
 

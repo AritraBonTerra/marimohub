@@ -11,6 +11,24 @@ import {
 
 type VisitEnd = 'revoked' | 'ended';
 
+// The hub answers a poll at once when its long-poll slots are full, so startup polls are spaced.
+const MIN_POLL_SPACING_MS = 1_000;
+
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+	if (ms <= 0) return Promise.resolve();
+	return new Promise((resolve) => {
+		const onAbort = () => {
+			window.clearTimeout(timer);
+			resolve();
+		};
+		const timer = window.setTimeout(() => {
+			signal.removeEventListener('abort', onAbort);
+			resolve();
+		}, ms);
+		signal.addEventListener('abort', onAbort, { once: true });
+	});
+}
+
 /** The API answers 404 for an expired session and a private link alike; the slug tells which. */
 async function explainVisitError(
 	error: unknown,
@@ -106,8 +124,23 @@ export function usePublicAppVisit(slug: string, defaultHeartbeatSeconds = 30): P
 				heartbeatIntervalRef.current = visit.heartbeat_interval_seconds;
 
 				const deadline = Date.now() + visit.startup_timeout_seconds * 1000;
+				let polledAt = Number.NEGATIVE_INFINITY;
 				while (visit.status === 'starting' && Date.now() < deadline) {
-					visit = await pollPublicAppVisit(visit.visit_token, 15, controller.signal);
+					await pause(polledAt + MIN_POLL_SPACING_MS - Date.now(), controller.signal);
+					if (!active) return;
+					polledAt = Date.now();
+					try {
+						visit = await pollPublicAppVisit(visit.visit_token, 15, controller.signal);
+					} catch (err) {
+						// Tabs sharing one address can exhaust its poll budget; wait it out while startup allows.
+						const waitMs =
+							err instanceof PublicAppApiError && err.status === 429 && err.retryAfterSeconds
+								? err.retryAfterSeconds * 1000
+								: undefined;
+						if (waitMs === undefined || Date.now() + waitMs >= deadline) throw err;
+						await pause(waitMs, controller.signal);
+						continue;
+					}
 					if (!active) return;
 					visitToken = visit.visit_token;
 					heartbeatIntervalRef.current = visit.heartbeat_interval_seconds;

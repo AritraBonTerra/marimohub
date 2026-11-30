@@ -27,9 +27,14 @@ import {
 	makeSubjectContext,
 	uid,
 } from '@marimo-hub/core/testing';
-import type { PublicAppsConfig } from '../context';
+import type { ApiDeps, PublicAppsConfig } from '../context';
 import { createInitializedBucket, createTestApi, expectError, expectOk } from '../testing';
 import { PUBLIC_VISIT_COOKIE_NAME, PUBLIC_VISIT_TOKEN_HEADER } from './publicApps';
+import {
+	CLIENT_REQUESTS_PER_MINUTE,
+	MAX_CONCURRENT_WAITERS,
+	publicAppLimits,
+} from './publicAppLimits';
 import { authorizeProxyRequest } from '../sandboxProxy';
 import { makeFakeSnapshotCompute } from '../testing/snapshotCompute';
 import { sweepAppPools } from '../appPools';
@@ -707,6 +712,44 @@ describe('Public app links', () => {
 		},
 	);
 
+	it('throttles a client by its rightmost X-Forwarded-For hop while other clients succeed', async () => {
+		const { bucket, project, notebook } = await setupProjectAndNotebook();
+		const client = createTestApi({ bucket, deps: { publicApps: makePublicConfig() } });
+		await publishLink(client, project.id, notebook.id, { slug: 'sales' });
+		const resolve = (forwardedFor: string) =>
+			client.app.request('/api/public/v1/apps/sales', {
+				headers: { 'X-Forwarded-For': forwardedFor },
+			});
+		vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+
+		// Rotating the client-controlled leftmost hops does not change the key.
+		for (let i = 0; i < CLIENT_REQUESTS_PER_MINUTE.resolve; i++) {
+			expect((await resolve(`10.0.${i}.1, 203.0.113.7`)).status).toBe(200);
+		}
+		const throttled = await resolve('198.51.100.1, 203.0.113.7');
+		expect(throttled.status).toBe(429);
+		expect(Number(throttled.headers.get('Retry-After'))).toBeGreaterThan(0);
+		expect(await throttled.json()).toMatchObject({
+			success: false,
+			error: { code: 'RESOURCE_EXHAUSTED' },
+		});
+		expect((await resolve('203.0.113.8')).status).toBe(200);
+	});
+
+	it('an unknown-slug flood takes no per-slug start budget keys', async () => {
+		const publicApps = makePublicConfig();
+		const client = createTestApi({ bucket: await createInitializedBucket(), deps: { publicApps } });
+		for (let i = 0; i < 20; i++) {
+			const res = await client.app.request('/api/public/v1/visits', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': `203.0.113.${i}` },
+				body: JSON.stringify({ slug: `missing-${i}` }),
+			});
+			expect(res.status).toBe(404);
+		}
+		expect(publicAppLimits(publicApps).startPerSlug.tracked()).toBe(0);
+	});
+
 	it('retires a dead public sandbox in its own pool', async () => {
 		const { bucket, services, project, notebook } = await setupProjectAndNotebook();
 		const client = createTestApi({
@@ -818,16 +861,18 @@ describe('Public access changes', () => {
 	async function setup({
 		allowProjectIntegrations = true,
 		links = [{ slug: 'one' }, { slug: 'two', allowProjectIntegrations: true }],
+		sleep,
 	}: {
 		allowProjectIntegrations?: boolean;
 		links?: { slug: string; allowProjectIntegrations?: boolean }[];
+		sleep?: ApiDeps['sleep'];
 	} = {}) {
 		const { bucket, services, project, notebook } = await setupProjectAndNotebook();
 		const tracked = trackedCompute();
 		const client = createTestApi({
 			bucket,
 			compute: tracked.compute,
-			deps: { publicApps: makePublicConfig({ allowProjectIntegrations }) },
+			deps: { publicApps: makePublicConfig({ allowProjectIntegrations }), sleep },
 		});
 		const base = `/projects/${project.id}/notebooks/${notebook.id}`;
 		const registered = new Map<string, string>();
@@ -1163,6 +1208,41 @@ describe('Public access changes', () => {
 		expect((await polling).status).toBe(404);
 		recheck.resolve();
 		expect((await starting).ok).toBe(false);
+	});
+
+	it('a poll over the waiter cap answers at once', async () => {
+		const sleep = vi.fn(
+			(_ms: number, signal?: AbortSignal) =>
+				new Promise<void>((resolve) => signal?.addEventListener('abort', () => resolve())),
+		);
+		const t = await setup({ sleep });
+		t.state.exposeGate = new Promise(() => {});
+		void t.client.app.request('/api/public/v1/visits', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ slug: 'one' }),
+		});
+		await vi.waitFor(async () => expect(await t.live()).toHaveLength(1));
+		const waiting = await openVisit(t.client, 'one');
+		expect(waiting.status).toBe('starting');
+		const poll = (signal?: AbortSignal) =>
+			t.client.app.request('/api/public/v1/visits/current?wait=20', {
+				headers: { [PUBLIC_VISIT_TOKEN_HEADER]: waiting.visit_token },
+				signal,
+			});
+
+		const controller = new AbortController();
+		const held = Array.from({ length: MAX_CONCURRENT_WAITERS }, async () =>
+			poll(controller.signal),
+		);
+		await vi.waitFor(() => expect(sleep).toHaveBeenCalledTimes(MAX_CONCURRENT_WAITERS));
+		const overflow = await expectOk<{ status: string }>(await poll());
+		expect(overflow.status).toBe('starting');
+		expect(sleep).toHaveBeenCalledTimes(MAX_CONCURRENT_WAITERS);
+
+		controller.abort();
+		await Promise.allSettled(held);
+		expect(publicAppLimits(t.client.deps.publicApps!).waiters.active).toBe(0);
 	});
 
 	it.each(['private', 'removed', 'other link private'] as const)(
