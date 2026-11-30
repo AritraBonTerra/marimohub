@@ -3525,7 +3525,7 @@ components:
                   - size_bytes
                   - sha256
                 additionalProperties: false
-              maxItems: 50
+              maxItems: 1000
             published_by:
               type: string
             published_at:
@@ -17088,7 +17088,7 @@ paths:
                             - size_bytes
                             - sha256
                           additionalProperties: false
-                        maxItems: 50
+                        maxItems: 1000
                       published_by:
                         type: string
                       published_at:
@@ -17218,7 +17218,7 @@ paths:
                       - path
                       - sha256
                     additionalProperties: false
-                  maxItems: 50
+                  maxItems: 1000
                   default: []
                   description: The extra workspace files to publish, exactly as reviewed. The
                     entry notebook and `pyproject.toml` are always published.
@@ -17269,7 +17269,7 @@ paths:
                             - size_bytes
                             - sha256
                           additionalProperties: false
-                        maxItems: 50
+                        maxItems: 1000
                       published_by:
                         type: string
                       published_at:

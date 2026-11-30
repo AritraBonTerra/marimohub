@@ -173,6 +173,15 @@ describe('PublicPublicationService', () => {
 		await expect(preview()).rejects.toBeInstanceOf(ConflictError);
 	});
 
+	it('publishes as many files as a workspace holds, not just 50', async () => {
+		for (let index = 0; index < 120; index++)
+			await writeWorkspace(`data/thumbs/${index}.jpg`, `image ${index}`);
+		const { files } = await preview();
+		const { publication } = await publish(files);
+		expect(publication.files).toHaveLength(files.length + 2);
+		expect(await stagedPaths(publication.publication_id)).toHaveLength(files.length + 2);
+	});
+
 	it('stages an approved file whose hash matches the review', async () => {
 		const reviewed = await preview();
 		const helpers = reviewed.files.find((file) => file.path === 'helpers.py')!;
@@ -249,6 +258,22 @@ describe('PublicPublicationService', () => {
 			(await bucket.list({ prefix: nb().publicPublicationsPrefix, delimiter: '/' }))
 				.delimitedPrefixes,
 		).toEqual([nb().publicPublicationRecord(publication.publication_id).base]);
+	});
+
+	it('waits for slower copies before cleaning up a failed publish', async () => {
+		const sales = await salesFile();
+		const put = bucket.put.bind(bucket);
+		vi.spyOn(bucket, 'put').mockImplementation(async (key, value, options) => {
+			if (key.endsWith('/files/pyproject.toml')) throw new Error('disk full');
+			if (key.endsWith('/files/data/sales.csv'))
+				await new Promise((resolve) => setTimeout(resolve, 50));
+			return put(key, value, options);
+		});
+		await expect(publish([sales])).rejects.toThrow('disk full');
+		// Let any copy still in flight land before looking.
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		vi.restoreAllMocks();
+		expect((await bucket.list({ prefix: nb().publicPublicationsPrefix })).objects).toEqual([]);
 	});
 
 	it('changes the public access state on every publish of a public notebook', async () => {
