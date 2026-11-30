@@ -213,7 +213,8 @@ Key isolation guarantees:
   after `MARIMOHUB_PUBLIC_APPS_MAX_LIFETIME_SECONDS` (30 minutes by default) even
   if the hub is down, and the sandbox gets none of
   `MARIMOHUB_COMPUTE_MODAL_SECRETS`. Other compute backends rely on the hub to
-  enforce the lifetime.
+  enforce the lifetime. A visitor who arrives in a sandbox's last 5 minutes starts
+  a new sandbox instead of joining one about to stop.
 - **Stopping a public sandbox.** Project editors can stop a public
   sandbox from the project page. Visitors can reopen the app while its link is
   public. Members cannot attach to a public sandbox, keep it alive, or restart it.

@@ -10,6 +10,7 @@ const DEFAULT_MAX_SESSIONS_PER_VERSION = 2;
 const DEFAULT_MAX_VISITS_PER_SESSION = 25;
 const DEFAULT_IDLE_TIMEOUT_SECONDS = 300;
 const DEFAULT_MAX_LIFETIME_SECONDS = 1800;
+const ADMISSION_MARGIN_MS = 5 * 60_000;
 const DEFAULT_VISIT_TOKEN_TTL_SECONDS = 600;
 
 function positiveCap(env: Env, key: string, fallback: number): number {
@@ -94,6 +95,8 @@ export function parsePublicAppsConfig(
 				DEFAULT_MAX_SESSIONS_PER_VERSION,
 			),
 			idleMs: idleTimeoutMs,
+			// Visitors arriving in a sandbox's last minutes start a fresh one instead.
+			admissionWindowMs: maxLifetimeMs - Math.min(ADMISSION_MARGIN_MS, maxLifetimeMs / 2),
 		},
 		idleTimeoutMs,
 		maxLifetimeMs,

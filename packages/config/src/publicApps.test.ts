@@ -33,6 +33,7 @@ describe('parsePublicAppsConfig', () => {
 		expect(cfg!.poolPolicy.maxVisitsPerSession).toBe(25);
 		expect(cfg!.idleTimeoutMs).toBe(300_000);
 		expect(cfg!.maxLifetimeMs).toBe(1_800_000);
+		expect(cfg!.poolPolicy.admissionWindowMs).toBe(1_500_000);
 		expect(cfg!.visitTokenTtlSeconds).toBe(600);
 	});
 
