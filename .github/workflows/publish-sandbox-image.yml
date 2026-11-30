@@ -92,6 +92,13 @@ jobs:
         env:
           SKIP_BUILD: '1'
 
+      # Offline, so the packages must already be in the project environment.
+      - name: Verify BigQuery packages import
+        if: matrix.variant.target == 'release'
+        run: |
+          docker run --rm --network none marimo-sandbox:ci sh -lc \
+            'cd /workspace && uv run --no-sync python -c "import google.cloud.bigquery, sqlalchemy_bigquery"'
+
       - name: Verify pre-installed bridge identity
         if: matrix.variant.target == 'release'
         run: |
