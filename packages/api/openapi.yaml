@@ -7218,6 +7218,36 @@ paths:
                 required:
                   - success
                   - error
+        '429':
+          description: Rate limited
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    enum:
+                      - false
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        type: string
+                        enum:
+                          - NOT_FOUND
+                          - BAD_REQUEST
+                          - RESOURCE_EXHAUSTED
+                          - SERVICE_UNAVAILABLE
+                          - START_FAILED
+                      message:
+                        type: string
+                    required:
+                      - code
+                      - message
+                required:
+                  - success
+                  - error
         '503':
           description: App temporarily unavailable
           content:
@@ -7302,6 +7332,36 @@ paths:
                 required:
                   - success
                   - error
+        '429':
+          description: Rate limited
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    enum:
+                      - false
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        type: string
+                        enum:
+                          - NOT_FOUND
+                          - BAD_REQUEST
+                          - RESOURCE_EXHAUSTED
+                          - SERVICE_UNAVAILABLE
+                          - START_FAILED
+                      message:
+                        type: string
+                    required:
+                      - code
+                      - message
+                required:
+                  - success
+                  - error
         '503':
           description: App temporarily unavailable
           content:
@@ -7358,6 +7418,36 @@ paths:
                   - data
         '404':
           description: Visit invalid
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    enum:
+                      - false
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        type: string
+                        enum:
+                          - NOT_FOUND
+                          - BAD_REQUEST
+                          - RESOURCE_EXHAUSTED
+                          - SERVICE_UNAVAILABLE
+                          - START_FAILED
+                      message:
+                        type: string
+                    required:
+                      - code
+                      - message
+                required:
+                  - success
+                  - error
+        '429':
+          description: Rate limited
           content:
             application/json:
               schema:

@@ -129,6 +129,23 @@ describe('usePublicAppVisit', () => {
 		});
 	});
 
+	it('spaces startup polls that return at once', async () => {
+		const calls = stubApi({
+			start: [visit('starting')],
+			poll: [visit('starting'), visit('starting'), visit('running')],
+		});
+		const { result } = await openApp();
+		const polls = () => calls.filter(({ call }) => call === 'poll').length;
+		expect(polls()).toBe(1);
+		await advance(999);
+		expect(polls()).toBe(1);
+		await advance(1);
+		expect(polls()).toBe(2);
+		await advance(1_000);
+		expect(polls()).toBe(3);
+		expect(result.current.sandboxUrl).toBe(SANDBOX_URL);
+	});
+
 	it('does not reuse a visit it is leaving', async () => {
 		const calls = stubApi({
 			start: [visit('starting'), visit('running', 'v1.second')],

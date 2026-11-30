@@ -11,6 +11,24 @@ import {
 
 type VisitEnd = 'revoked' | 'ended';
 
+// The hub answers a poll at once when its long-poll slots are full, so startup polls are spaced.
+const MIN_POLL_SPACING_MS = 1_000;
+
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+	if (ms <= 0) return Promise.resolve();
+	return new Promise((resolve) => {
+		const timer = window.setTimeout(resolve, ms);
+		signal.addEventListener(
+			'abort',
+			() => {
+				window.clearTimeout(timer);
+				resolve();
+			},
+			{ once: true },
+		);
+	});
+}
+
 /** The API answers 404 for an expired session and a private link alike; the slug tells which. */
 async function explainVisitError(
 	error: unknown,
@@ -106,7 +124,11 @@ export function usePublicAppVisit(slug: string, defaultHeartbeatSeconds = 30): P
 				heartbeatIntervalRef.current = visit.heartbeat_interval_seconds;
 
 				const deadline = Date.now() + visit.startup_timeout_seconds * 1000;
+				let polledAt = Number.NEGATIVE_INFINITY;
 				while (visit.status === 'starting' && Date.now() < deadline) {
+					await pause(polledAt + MIN_POLL_SPACING_MS - Date.now(), controller.signal);
+					if (!active) return;
+					polledAt = Date.now();
 					visit = await pollPublicAppVisit(visit.visit_token, 15, controller.signal);
 					if (!active) return;
 					visitToken = visit.visit_token;
