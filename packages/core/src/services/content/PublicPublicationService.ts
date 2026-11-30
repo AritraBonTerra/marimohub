@@ -119,7 +119,8 @@ export class PublicPublicationService {
 		const extras = await mapWithConcurrency(committed.extras, HASH_CONCURRENCY, async (source) => {
 			const { bytes, file } = await this.read(source);
 			if (!source.path.endsWith('.py')) return { file, text: null };
-			if (!scanned.has(source.path)) return { file, text: '' };
+			// A module that grew past its listed size would overrun the budget it was given.
+			if (!scanned.has(source.path) || bytes.byteLength > source.size) return { file, text: '' };
 			try {
 				return { file, text: decodeUtf8PreservingBom(bytes, { fatal: true }) };
 			} catch {
@@ -205,8 +206,15 @@ export class PublicPublicationService {
 					(candidate) => candidate.path === file.path && candidate.sha256 === file.sha256,
 				),
 			);
+		const assertVersion = async () => {
+			if ((await this.committed(projectId, notebookId, false)).versionId !== input.version_id)
+				throw drifted('The notebook');
+		};
 		const active = await this.current(projectId, notebookId);
-		if (active && equivalent(active)) return { publication: active, changed: false };
+		if (active && equivalent(active)) {
+			await assertVersion();
+			return { publication: active, changed: false };
+		}
 
 		const nb = paths.project(projectId).notebook(notebookId);
 		const publicationId = ulid(this.now());
@@ -239,13 +247,14 @@ export class PublicPublicationService {
 				const head = object
 					? await readStored(PublicPublicationHeadSchema, object, nb.publicPublication)
 					: null;
+				// An earlier attempt's write may have landed even though it reported a conflict.
+				if (head?.publication_id === publicationId) return null;
+				// Checked after reading the head, so a newer publication's ETag fails this write.
+				await assertVersion();
 				if (head) {
 					const current = await this.manifest(projectId, notebookId, head.publication_id);
 					if (equivalent(current)) return current;
 				}
-				// Checked after reading the head, so a newer publication's ETag fails this write.
-				if ((await this.committed(projectId, notebookId, false)).versionId !== input.version_id)
-					throw drifted('The notebook');
 				const next: PublicPublicationHead = {
 					schema_version: 1,
 					publication_id: publicationId,

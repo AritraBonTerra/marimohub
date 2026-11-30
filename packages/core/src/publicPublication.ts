@@ -92,7 +92,9 @@ const STRING_OR_COMMENT =
  * Strings and comments are blanked first, so example code in Markdown cells is not followed.
  */
 function scanImports(text: string): ImportStatement[] {
-	const source = text.replaceAll(STRING_OR_COMMENT, (match) => match.replaceAll(/[^\n]/g, ''));
+	const source = text
+		.replaceAll(/\r\n?/g, '\n')
+		.replaceAll(STRING_OR_COMMENT, (match) => match.replaceAll(/[^\n]/g, ''));
 	const statements: ImportStatement[] = [];
 	for (const [, list] of source.matchAll(IMPORT_STATEMENT)) {
 		for (const item of list.split(',')) {

@@ -2,7 +2,12 @@ import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryBucket } from '@marimo-hub/core/testing/memory-bucket';
 import { createServices } from '../index';
 import { ACTOR } from '../../testing';
-import { ConflictError, MoveInProgressError, ValidationError } from '../../errors';
+import {
+	ConflictError,
+	MoveInProgressError,
+	PreconditionFailedError,
+	ValidationError,
+} from '../../errors';
 import type { NotebookId, ProjectId } from '../../ids';
 import { paths } from '../../paths';
 import { sha256Hex } from '../../internal/sha256';
@@ -106,6 +111,27 @@ describe('PublicPublicationService', () => {
 		await publish([helpers]);
 		await writeWorkspace('helpers.py', 'from lib import util\nY = 2\n');
 		await expect(publish([helpers])).rejects.toBeInstanceOf(ConflictError);
+	});
+
+	it('keeps its publication when the head write lands but reports a conflict', async () => {
+		const put = bucket.put.bind(bucket);
+		let ambiguous = true;
+		vi.spyOn(bucket, 'put').mockImplementation(async (key, value, options) => {
+			const result = await put(key, value, options);
+			if (key === nb().publicPublication && ambiguous) {
+				ambiguous = false;
+				throw new PreconditionFailedError();
+			}
+			return result;
+		});
+		const { publication, changed } = await publish();
+		vi.restoreAllMocks();
+		expect(changed).toBe(true);
+		expect(await services.publicPublications.current(pid, nid)).toEqual(publication);
+		expect(await stagedPaths(publication.publication_id)).toEqual([
+			'notebook.py',
+			'pyproject.toml',
+		]);
 	});
 
 	it('refuses a hidden entry notebook', async () => {

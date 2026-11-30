@@ -42,7 +42,10 @@ describe('localImportClosure', () => {
 		expect(localImportClosure({ path: 'notebook.py', text }, modules)).toEqual([]);
 	});
 
-	it('keeps masking a string past escaped quotes and line continuations', () => {
+	it.each([
+		['LF', '\n'],
+		['CRLF', '\r\n'],
+	])('keeps masking a string past escaped quotes and %s line continuations', (_, eol) => {
 		const modules = new Map([
 			['helpers.py', ''],
 			['lib.py', ''],
@@ -52,9 +55,9 @@ describe('localImportClosure', () => {
 			'import helpers',
 			'"""',
 			"x = 'a \\",
-			"import lib'",
+			"import lib example'",
 			'',
-		].join('\n');
+		].join(eol);
 		expect(localImportClosure({ path: 'notebook.py', text }, modules)).toEqual([]);
 	});
 
