@@ -467,6 +467,7 @@ describe('AppLinksDialog publication review', () => {
 		drift = false,
 		publicationFails = false,
 		labeled = false,
+		notebookFails = false,
 	} = {}) {
 		let publicationLookups = 0;
 		const posts: unknown[] = [];
@@ -508,6 +509,8 @@ describe('AppLinksDialog publication review', () => {
 				if (pathname.endsWith('/deep-links')) return ok(links);
 				if (pathname.endsWith('/capabilities'))
 					return ok({ public_app_links: { available: true, allow_project_integrations: true } });
+				if (pathname.endsWith('/notebooks/nb-1') && notebookFails)
+					return jsonError('SERVICE_UNAVAILABLE', 'Unavailable', 503);
 				if (pathname.endsWith('/notebooks/nb-1'))
 					return ok({
 						meta: labeled ? { security_labels: ['restricted'] } : {},
@@ -577,6 +580,12 @@ describe('AppLinksDialog publication review', () => {
 		const user = setupUser();
 		setup({ publicationFails: true });
 		await user.click(await screen.findByRole('button', { name: 'Reload publication' }));
+		expect(screen.getByRole('button', { name: 'Make public' })).toBeDisabled();
+	});
+
+	it('explains and offers a reload when the notebook settings fail to load', async () => {
+		setup({ notebookFails: true });
+		expect(await screen.findByRole('button', { name: 'Reload settings' })).toBeInTheDocument();
 		expect(screen.getByRole('button', { name: 'Make public' })).toBeDisabled();
 	});
 

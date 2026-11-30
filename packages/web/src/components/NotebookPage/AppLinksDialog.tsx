@@ -466,6 +466,20 @@ export function AppLinksDialog({
 							)}
 						</div>
 					)}
+					{(projectQuery.isError || notebookQuery.isError) && (
+						<p role="alert" className="text-sm text-destructive">
+							Public access settings could not be loaded.{' '}
+							<Button
+								variant="ghost"
+								onPress={() => {
+									if (projectQuery.isError) void projectQuery.refetch();
+									if (notebookQuery.isError) void notebookQuery.refetch();
+								}}
+							>
+								Reload settings
+							</Button>
+						</p>
+					)}
 					{publicationQuery.isError && !hasSecurityLabels && (
 						<p role="alert" className="text-sm text-destructive">
 							The publication could not be loaded.{' '}
