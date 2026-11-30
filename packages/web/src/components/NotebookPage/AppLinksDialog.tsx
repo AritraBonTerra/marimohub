@@ -96,7 +96,7 @@ function PublishReviewDialog({
 	const chosen =
 		review && selection?.version_id === review.version_id
 			? selection.paths
-			: new Set(review?.files.filter((file) => file.preselected).map((file) => file.path));
+			: new Set(review?.files.flatMap((file) => (file.preselected ? [file.path] : [])));
 	const drifted = publish.error instanceof ApiRequestError && publish.error.status === 409;
 	const close = () => {
 		setSelection(null);
@@ -140,9 +140,9 @@ function PublishReviewDialog({
 				review &&
 				submit({
 					version_id: review.version_id,
-					files: review.files
-						.filter((file) => chosen.has(file.path))
-						.map(({ path, sha256 }) => ({ path, sha256 })),
+					files: review.files.flatMap(({ path, sha256 }) =>
+						chosen.has(path) ? [{ path, sha256 }] : [],
+					),
 				})
 			}
 		>
@@ -423,21 +423,33 @@ export function AppLinksDialog({
 										{publication.commit && <> at commit {shortCommit(publication.commit)}</>}, with{' '}
 										{publication.files.length} {publication.files.length === 1 ? 'file' : 'files'}.
 									</p>
-									{currentVersionId && currentVersionId !== publication.version_id && (
-										<div className="flex flex-wrap items-center gap-2">
-											<span className="text-muted-foreground">
-												The notebook has a newer version.
-											</span>
+									{/* Workspace files can change without a new notebook version, so review stays available. */}
+									<div className="flex flex-wrap items-center gap-2">
+										{currentVersionId && currentVersionId !== publication.version_id ? (
+											<>
+												<span className="text-muted-foreground">
+													The notebook has a newer version.
+												</span>
+												<Button
+													variant="default"
+													size="sm"
+													isDisabled={pending}
+													onPress={() => setReview({})}
+												>
+													Publish latest
+												</Button>
+											</>
+										) : (
 											<Button
-												variant="default"
+												variant="ghost"
 												size="sm"
 												isDisabled={pending}
 												onPress={() => setReview({})}
 											>
-												Publish latest
+												Review and republish
 											</Button>
-										</div>
-									)}
+										)}
+									</div>
 								</>
 							) : currentLinks?.some((link) => link.access?.mode === 'public') ? (
 								<div className="flex flex-wrap items-center gap-2">

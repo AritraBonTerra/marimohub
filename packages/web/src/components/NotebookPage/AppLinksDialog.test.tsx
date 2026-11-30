@@ -608,6 +608,17 @@ describe('AppLinksDialog publication review', () => {
 		expect(screen.queryByRole('button', { name: 'Reload publication' })).not.toBeInTheDocument();
 	});
 
+	it('offers a republish review when the published version is current', async () => {
+		const user = setupUser();
+		setup({
+			publication: { ...published, version_id: 'ver_2' },
+			links: [{ ...saved, access: { mode: 'public' } }],
+		});
+		await user.click(await screen.findByRole('button', { name: 'Review and republish' }));
+		expect(await screen.findByRole('checkbox', { name: 'helpers.py' })).toBeChecked();
+		expect(screen.queryByRole('button', { name: 'Publish latest' })).not.toBeInTheDocument();
+	});
+
 	it('offers to publish a newer version and warns about integrations and visitors', async () => {
 		const user = setupUser();
 		setup({
