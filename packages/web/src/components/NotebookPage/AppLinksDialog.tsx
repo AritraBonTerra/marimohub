@@ -94,10 +94,16 @@ function PublishReviewDialog({
 		null,
 	);
 	const review = preview.isFetching ? undefined : preview.data;
+	const published = new Set(review?.publication?.files.map((file) => file.path));
 	const chosen =
 		review && selection?.version_id === review.version_id
 			? selection.paths
-			: new Set(review?.files.flatMap((file) => (file.preselected ? [file.path] : [])));
+			: new Set(
+					review?.files.flatMap((file) =>
+						// Republishing starts from what the active publication already serves.
+						file.preselected || published.has(file.path) ? [file.path] : [],
+					),
+				);
 	const drifted = publish.error instanceof ApiRequestError && publish.error.status === 409;
 	const close = () => {
 		setSelection(null);
