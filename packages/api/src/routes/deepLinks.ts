@@ -117,7 +117,7 @@ const publish = createRoute({
 	tags: ['App links'],
 	summary: 'Publish the reviewed notebook version and files for public app links',
 	description:
-		'Copies the reviewed version and files into a new immutable publication that every public link of the notebook serves. A 409 means the version or a file changed since the review; the active publication is unchanged. Publishing stops every public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the publication is active but some sandboxes are still stopping. Repeat the request to retry.',
+		'Copies the reviewed version and files into a new immutable publication for the notebook’s public links. A 409 means the version or a file changed since the review; the active publication is unchanged. Publishing stops every public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the publication is active but some sandboxes are still stopping. Repeating the same request retries the teardown without publishing again.',
 	security: SESSION_ONLY_SECURITY,
 	request: { params: NotebookIdParam, body: jsonBody(PublishBodySchema) },
 	responses: {
@@ -441,23 +441,25 @@ app.openapi(publish, async (c) => {
 	const user = c.get('user');
 	const { pid, nid } = c.req.valid('param');
 	await authorizePublish(c, pid, nid, 'publish a notebook for public app links');
-	const { publication } = await deps.services.publicPublications.publish(
+	const { publication, changed } = await deps.services.publicPublications.publish(
 		pid,
 		nid,
 		c.req.valid('json'),
 		user.id,
 	);
-	await deps.services.events
-		.append({
-			event: 'deep_link.public.published',
-			actor: user.id,
-			project_id: pid,
-			notebook_id: nid,
-			publication_id: publication.publication_id,
-			version_id: publication.version_id,
-			file_count: publication.files.length,
-		})
-		.catch(() => {});
+	if (changed) {
+		await deps.services.events
+			.append({
+				event: 'deep_link.public.published',
+				actor: user.id,
+				project_id: pid,
+				notebook_id: nid,
+				publication_id: publication.publication_id,
+				version_id: publication.version_id,
+				file_count: publication.files.length,
+			})
+			.catch(() => {});
+	}
 	await deps.services.publicPublications.pruneSuperseded(pid, nid).catch((err: unknown) =>
 		logEvent({
 			level: 'warn',

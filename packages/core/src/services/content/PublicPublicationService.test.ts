@@ -6,6 +6,7 @@ import { ConflictError, MoveInProgressError, ValidationError } from '../../error
 import type { NotebookId, ProjectId } from '../../ids';
 import { paths } from '../../paths';
 import { sha256Hex } from '../../internal/sha256';
+import { SourceSchema, readStored } from '../../schema';
 import {
 	PUBLIC_PUBLICATION_RETENTION_MS,
 	PublicPublicationService,
@@ -50,6 +51,9 @@ beforeEach(async () => {
 afterEach(() => vi.restoreAllMocks());
 
 const preview = () => services.publicPublications.preview(pid, nid);
+/** The data file, approved so a publish differs from one that leaves it out. */
+const salesFile = async () =>
+	(await preview()).files.find((file) => file.path === 'data/sales.csv')!;
 const publish = async (files: { path: string; sha256: string }[] = [], versionId?: string) =>
 	services.publicPublications.publish(
 		pid,
@@ -78,13 +82,32 @@ describe('PublicPublicationService', () => {
 	});
 
 	it('stages only the entry notebook and pyproject.toml when no files are approved', async () => {
-		const { publication, previous } = await publish();
-		expect(previous).toBeNull();
+		const { publication, changed } = await publish();
+		expect(changed).toBe(true);
 		expect(await stagedPaths(publication.publication_id)).toEqual([
 			'notebook.py',
 			'pyproject.toml',
 		]);
 		expect(await services.publicPublications.current(pid, nid)).toEqual(publication);
+	});
+
+	it('repeating the active publication changes nothing', async () => {
+		const first = await publish();
+		const again = await publish();
+		expect(again).toEqual({ publication: first.publication, changed: false });
+		expect(
+			(await bucket.list({ prefix: nb().publicPublicationsPrefix, delimiter: '/' }))
+				.delimitedPrefixes,
+		).toHaveLength(1);
+	});
+
+	it('refuses a hidden entry notebook', async () => {
+		const source = await readStored(SourceSchema, (await bucket.get(nb().source))!, nb().source);
+		await bucket.put(
+			nb().source,
+			JSON.stringify({ ...source, entry_notebook: '.internal/app.py' }),
+		);
+		await expect(preview()).rejects.toBeInstanceOf(ConflictError);
 	});
 
 	it('stages an approved file whose hash matches the review', async () => {
@@ -156,7 +179,7 @@ describe('PublicPublicationService', () => {
 				? Promise.reject(new Error('disk full'))
 				: put(key, value, options),
 		);
-		await expect(publish()).rejects.toThrow('disk full');
+		await expect(publish([await salesFile()])).rejects.toThrow('disk full');
 		vi.restoreAllMocks();
 		expect(await services.publicPublications.current(pid, nid)).toEqual(publication);
 		expect(
@@ -179,7 +202,7 @@ describe('PublicPublicationService', () => {
 			ACTOR,
 		);
 		const first = await services.deepLinks.publicAccessState(pid, nid);
-		await publish();
+		await publish([await salesFile()]);
 		const second = await services.deepLinks.publicAccessState(pid, nid);
 		expect(first).not.toBeNull();
 		expect(second).not.toBeNull();
@@ -191,9 +214,10 @@ describe('PublicPublicationService', () => {
 		const service = new PublicPublicationService(bucket, () => now);
 		const ids: string[] = [];
 		for (let index = 0; index < 4; index++) {
-			const { version_id } = await service.preview(pid, nid);
+			const { version_id, files } = await service.preview(pid, nid);
+			const approved = index % 2 ? files.filter((file) => file.path === 'data/sales.csv') : [];
 			ids.push(
-				(await service.publish(pid, nid, { version_id, files: [] }, ACTOR)).publication
+				(await service.publish(pid, nid, { version_id, files: approved }, ACTOR)).publication
 					.publication_id,
 			);
 			now += 1000;

@@ -33,6 +33,15 @@ describe('publicPublicationPathProblem', () => {
 });
 
 describe('localImportClosure', () => {
+	it('ignores imports inside strings and comments', () => {
+		const modules = new Map([
+			['helpers.py', ''],
+			['lib.py', ''],
+		]);
+		const text = 'mo.md("""\nimport helpers\n""")\n# import lib\nx = "from lib import y"\n';
+		expect(localImportClosure({ path: 'notebook.py', text }, modules)).toEqual([]);
+	});
+
 	it('follows absolute, relative, package, and multi-line imports recursively', () => {
 		const entry = {
 			path: 'app.py',

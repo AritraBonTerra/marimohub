@@ -861,6 +861,25 @@ describe('Public access changes', () => {
 				ACTOR,
 			);
 		const live = () => services.sessions.listActivePublicApps();
+		let added = 0;
+		/** A publish request that differs from the active publication, so it is not a no-op. */
+		const changedPublication = async () => {
+			const path = `data/${++added}.csv`;
+			await bucket.put(
+				paths.project(project.id).notebook(notebook.id).workspaceFile(path),
+				new TextEncoder().encode('a,b\n'),
+			);
+			const preview = await expectOk<{
+				version_id: string;
+				files: { path: string; sha256: string }[];
+			}>(await client.request('GET', `${base}/deep-links/publish-preview`));
+			return {
+				version_id: preview.version_id,
+				files: preview.files
+					.filter((file) => file.path === path)
+					.map(({ sha256 }) => ({ path, sha256 })),
+			};
+		};
 		return {
 			...tracked,
 			bucket,
@@ -875,6 +894,7 @@ describe('Public access changes', () => {
 			heartbeat,
 			commitPrivate,
 			live,
+			changedPublication,
 		};
 	}
 
@@ -932,12 +952,13 @@ describe('Public access changes', () => {
 		const visits = [await openVisit(t.client, 'one'), await openVisit(t.client, 'two')];
 		const before = await t.live();
 		const state = await t.services.deepLinks.publicAccessState(t.project.id, t.notebook.id);
-		const { version_id } = await expectOk<{ version_id: string }>(
-			await t.client.request('GET', `${t.base}/deep-links/publish-preview`),
-		);
 
 		await expectOk(
-			await t.client.request('POST', `${t.base}/deep-links/publication`, { version_id }),
+			await t.client.request(
+				'POST',
+				`${t.base}/deep-links/publication`,
+				await t.changedPublication(),
+			),
 		);
 
 		expect(await t.services.deepLinks.publicAccessState(t.project.id, t.notebook.id)).not.toBe(
@@ -966,20 +987,17 @@ describe('Public access changes', () => {
 	it('reports a failed teardown after republishing, and repeating the request finishes it', async () => {
 		const t = await setup();
 		await openVisit(t.client, 'one');
-		const { version_id } = await expectOk<{ version_id: string }>(
-			await t.client.request('GET', `${t.base}/deep-links/publish-preview`),
-		);
+		const body = await t.changedPublication();
 		t.state.failDestroy = true;
-		const failed = await t.client.request('POST', `${t.base}/deep-links/publication`, {
-			version_id,
-		});
+		const failed = await t.client.request('POST', `${t.base}/deep-links/publication`, body);
 		expect(failed.status).toBe(503);
 		expect(await failed.json()).toMatchObject({ error: { code: 'TEARDOWN_INCOMPLETE' } });
+		const state = await t.services.deepLinks.publicAccessState(t.project.id, t.notebook.id);
 		t.state.failDestroy = false;
-		await expectOk(
-			await t.client.request('POST', `${t.base}/deep-links/publication`, { version_id }),
-		);
+		await expectOk(await t.client.request('POST', `${t.base}/deep-links/publication`, body));
 		expect(await t.live()).toEqual([]);
+		// The retry finished teardown without publishing again.
+		expect(await t.services.deepLinks.publicAccessState(t.project.id, t.notebook.id)).toBe(state);
 	});
 
 	it.each(['private', 'removed'] as const)(

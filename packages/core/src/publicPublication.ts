@@ -84,8 +84,15 @@ function importedNames(list: string): string[] {
 		.filter((name) => IDENTIFIER.test(name));
 }
 
-/** A line-based scan, not a parser: a miss only leaves a file unselected for the owner to tick. */
-function scanImports(source: string): ImportStatement[] {
+const STRING_OR_COMMENT =
+	/"""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|#[^\n]*/g;
+
+/**
+ * A line-based scan, not a parser: a miss only leaves a file unselected for the owner to tick.
+ * Strings and comments are blanked first, so example code in Markdown cells is not followed.
+ */
+function scanImports(text: string): ImportStatement[] {
+	const source = text.replaceAll(STRING_OR_COMMENT, (match) => match.replaceAll(/[^\n]/g, ''));
 	const statements: ImportStatement[] = [];
 	for (const [, list] of source.matchAll(IMPORT_STATEMENT)) {
 		for (const item of list.split(',')) {

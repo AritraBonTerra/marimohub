@@ -28,6 +28,8 @@ import { assertNotMoving } from './notebookMoveRecord';
 export const PUBLIC_PUBLICATION_RETENTION_MS = 60 * 60_000;
 
 const HASH_CONCURRENCY = 4;
+/** Total module text the preview holds for its import scan; modules past it are not followed. */
+const MAX_IMPORT_SCAN_BYTES = 8 * 1024 * 1024;
 
 export interface PublicPublicationPreview {
 	version_id: VersionId;
@@ -94,19 +96,21 @@ export class PublicPublicationService {
 			committed.pyproject ? this.read(committed.pyproject) : null,
 			this.current(projectId, notebookId),
 		]);
-		const extras = await mapWithConcurrency(committed.extras, HASH_CONCURRENCY, (file) =>
-			this.read(file),
-		);
+		// Keep only hashes, plus bounded module text for the import scan.
+		let scanBudget = MAX_IMPORT_SCAN_BYTES;
+		const extras = await mapWithConcurrency(committed.extras, HASH_CONCURRENCY, async (source) => {
+			const { bytes, file } = await this.read(source);
+			if (!source.path.endsWith('.py') || bytes.byteLength > scanBudget)
+				return { file, text: null };
+			scanBudget -= bytes.byteLength;
+			try {
+				return { file, text: decodeUtf8PreservingBom(bytes, { fatal: true }) };
+			} catch {
+				return { file, text: null };
+			}
+		});
 		const modules = new Map(
-			extras
-				.filter((file) => file.path.endsWith('.py'))
-				.flatMap((file) => {
-					try {
-						return [[file.path, decodeUtf8PreservingBom(file.bytes, { fatal: true })] as const];
-					} catch {
-						return [];
-					}
-				}),
+			extras.flatMap(({ file, text }) => (text === null ? [] : [[file.path, text] as const])),
 		);
 		const preselected = new Set(
 			localImportClosure({ path: entry.path, text: decodeUtf8PreservingBom(entry.bytes) }, modules),
@@ -117,7 +121,7 @@ export class PublicPublicationService {
 			saved_at: committed.savedAt,
 			entry_notebook: entry.file,
 			pyproject: pyproject?.file ?? null,
-			files: extras.map((file) => ({ ...file.file, preselected: preselected.has(file.path) })),
+			files: extras.map(({ file }) => ({ ...file, preselected: preselected.has(file.path) })),
 			publication,
 		};
 	}
@@ -132,7 +136,7 @@ export class PublicPublicationService {
 		notebookId: NotebookId,
 		input: PublishPublicationInput,
 		actor: UserId,
-	): Promise<{ publication: PublicPublicationManifest; previous: string | null }> {
+	): Promise<{ publication: PublicPublicationManifest; changed: boolean }> {
 		const committed = await this.committed(projectId, notebookId);
 		if (committed.versionId !== input.version_id) throw drifted('The notebook');
 		const expected = new Map<string, string>();
@@ -160,6 +164,18 @@ export class PublicPublicationService {
 			throw new ValidationError(
 				`A public publication holds at most ${PUBLIC_PUBLICATION_LIMITS.maxFiles} files`,
 			);
+		// Repeating the active publication only retries its teardown; it must not retire again.
+		const active = await this.current(projectId, notebookId);
+		if (
+			active?.version_id === committed.versionId &&
+			active.files.length === sources.length &&
+			sources.every((source) => {
+				const file = active.files.find((candidate) => candidate.path === source.path);
+				const want = expected.get(source.path);
+				return file !== undefined && (want === undefined || want === file.sha256);
+			})
+		)
+			return { publication: active, changed: false };
 
 		const nb = paths.project(projectId).notebook(notebookId);
 		const publicationId = ulid(this.now());
@@ -199,14 +215,14 @@ export class PublicPublicationService {
 			await this.bucket.put(record.manifest, JSON.stringify(publication), {
 				onlyIfNotExists: true,
 			});
-			const previous = await withCasRetry(this.bucket, async (cas) => {
-				// The version or move fence may have changed while the files were copied.
-				if ((await this.committed(projectId, notebookId, false)).versionId !== input.version_id)
-					throw drifted('The notebook');
+			await withCasRetry(this.bucket, async (cas) => {
 				const object = await this.bucket.get(nb.publicPublication);
 				const head = object
 					? await readStored(PublicPublicationHeadSchema, object, nb.publicPublication)
 					: null;
+				// Checked after reading the head, so a newer publication's ETag fails this write.
+				if ((await this.committed(projectId, notebookId, false)).versionId !== input.version_id)
+					throw drifted('The notebook');
 				const next: PublicPublicationHead = {
 					schema_version: 1,
 					publication_id: publicationId,
@@ -219,9 +235,8 @@ export class PublicPublicationService {
 					JSON.stringify(next),
 					object ? { onlyIfEtagMatches: object.etag } : { onlyIfNotExists: true },
 				);
-				return next.previous_publication_id;
 			});
-			return { publication, previous };
+			return { publication, changed: true };
 		} catch (error) {
 			// After a commit attempt the head may name this publication, so only age prunes it.
 			if (!committing) await deleteByPrefix(this.bucket, record.base).catch(() => {});
@@ -279,6 +294,11 @@ export class PublicPublicationService {
 			throw new ConflictError('Save or commit a notebook version before publishing it');
 		const version = nb.version(versionId);
 		const entryPath = workspaceSourcePolicy(source).entryNotebook;
+		const entryProblem = publicPublicationPathProblem(entryPath);
+		if (entryProblem)
+			throw new ConflictError(
+				`The entry notebook ${JSON.stringify(entryPath)} ${entryProblem} and cannot be made public`,
+			);
 		const prefix = source.type === 'local' ? nb.workspacePrefix : version.workspacePrefix;
 		const entry: CommittedFile = {
 			path: entryPath,

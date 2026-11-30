@@ -1387,7 +1387,7 @@ export interface paths {
 		put?: never;
 		/**
 		 * Publish the reviewed notebook version and files for public app links
-		 * @description Copies the reviewed version and files into a new immutable publication that every public link of the notebook serves. A 409 means the version or a file changed since the review; the active publication is unchanged. Publishing stops every public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the publication is active but some sandboxes are still stopping. Repeat the request to retry.
+		 * @description Copies the reviewed version and files into a new immutable publication for the notebook’s public links. A 409 means the version or a file changed since the review; the active publication is unchanged. Publishing stops every public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the publication is active but some sandboxes are still stopping. Repeating the same request retries the teardown without publishing again.
 		 */
 		post: operations['deep-links.publish'];
 		delete?: never;
