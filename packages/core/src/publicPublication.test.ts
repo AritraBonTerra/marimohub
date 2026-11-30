@@ -95,6 +95,21 @@ describe('localImportClosure', () => {
 		]);
 	});
 
+	it('follows imports into a src layout package', () => {
+		const modules = new Map([
+			['src/store_level/__init__.py', ''],
+			['src/store_level/bigquery.py', 'from .windows import AFTER\n'],
+			['src/store_level/windows.py', ''],
+			['src/store_level/unused.py', ''],
+		]);
+		const text = 'from store_level import bigquery\nfrom store_level.windows import AFTER\n';
+		expect(localImportClosure({ path: 'notebooks/app.py', text }, modules)).toEqual([
+			'src/store_level/__init__.py',
+			'src/store_level/bigquery.py',
+			'src/store_level/windows.py',
+		]);
+	});
+
 	it('resolves imports beside a nested entry notebook and stops at the depth bound', () => {
 		const modules = new Map(
 			Array.from({ length: 12 }, (_, index) => [`apps/m${index}.py`, `import m${index + 1}\n`]),

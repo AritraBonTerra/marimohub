@@ -510,7 +510,10 @@ describe('AppLinksDialog publication review', () => {
 						: ok(state.publication);
 				}
 				if (pathname.endsWith('/deep-links/publish-preview'))
-					return ok(previewFor(hash(++previews === 1 ? 'a' : 'b')));
+					return ok({
+						...previewFor(hash(++previews === 1 ? 'a' : 'b')),
+						publication: state.publication,
+					});
 				if (method === 'PATCH') {
 					patches.push(JSON.parse(String(init?.body)));
 					return ok({ ...saved, access: { mode: 'public' } });
@@ -677,6 +680,21 @@ describe('AppLinksDialog publication review', () => {
 			await waitFor(() =>
 				expect(screen.queryByText(/Some running sessions are still stopping/)).toBeNull(),
 			);
+	});
+
+	it('starts a republish from the files the active publication serves', async () => {
+		const user = setupUser();
+		setup({
+			publication: {
+				...published,
+				files: [...published.files, { path: 'data.csv', sha256: hash('d'), size_bytes: 4 }],
+			},
+			links: [{ ...saved, access: { mode: 'public' } }],
+		});
+		await user.click(await screen.findByRole('button', { name: 'Publish latest' }));
+		expect(await screen.findByRole('checkbox', { name: 'data.csv' })).toBeChecked();
+		expect(screen.getByRole('checkbox', { name: 'helpers.py' })).toBeChecked();
+		expect(screen.getByRole('checkbox', { name: 'other.csv' })).not.toBeChecked();
 	});
 
 	it('offers a republish review when the published version is current', async () => {

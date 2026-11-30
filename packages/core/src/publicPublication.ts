@@ -152,13 +152,14 @@ function candidatePaths(statement: ImportStatement, from: string, roots: string[
 /**
  * Local `.py` modules and packages the entry notebook imports, followed recursively. `modules`
  * maps each candidate workspace path to its text; absolute imports resolve against the entry
- * notebook's directory and the workspace root, as they do in the sandbox.
+ * notebook's directory, the workspace root and `src/`, as they do in the sandbox.
  */
 export function localImportClosure(
 	entry: { path: string; text: string },
 	modules: ReadonlyMap<string, string>,
 ): string[] {
-	const roots = [...new Set([directoryOf(entry.path), ''])];
+	// `src/` covers the common src layout, where the project installs its package from `src/`.
+	const roots = [...new Set([directoryOf(entry.path), '', 'src'])];
 	const selected = new Set<string>();
 	const queue = [{ ...entry, depth: 0 }];
 	for (let next = queue.shift(); next; next = queue.shift()) {
