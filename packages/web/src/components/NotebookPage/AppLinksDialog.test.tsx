@@ -470,6 +470,7 @@ describe('AppLinksDialog publication review', () => {
 		notebookFails = false,
 	} = {}) {
 		let publicationLookups = 0;
+		const failing = { notebook: notebookFails };
 		const posts: unknown[] = [];
 		const patches: unknown[] = [];
 		let previews = 0;
@@ -509,7 +510,7 @@ describe('AppLinksDialog publication review', () => {
 				if (pathname.endsWith('/deep-links')) return ok(links);
 				if (pathname.endsWith('/capabilities'))
 					return ok({ public_app_links: { available: true, allow_project_integrations: true } });
-				if (pathname.endsWith('/notebooks/nb-1') && notebookFails)
+				if (pathname.endsWith('/notebooks/nb-1') && failing.notebook)
 					return jsonError('SERVICE_UNAVAILABLE', 'Unavailable', 503);
 				if (pathname.endsWith('/notebooks/nb-1'))
 					return ok({
@@ -529,6 +530,7 @@ describe('AppLinksDialog publication review', () => {
 			patches,
 			previews: () => previews,
 			publicationLookups: () => publicationLookups,
+			failing,
 		};
 	}
 
@@ -584,9 +586,17 @@ describe('AppLinksDialog publication review', () => {
 	});
 
 	it('explains and offers a reload when the notebook settings fail to load', async () => {
-		setup({ notebookFails: true });
-		expect(await screen.findByRole('button', { name: 'Reload settings' })).toBeInTheDocument();
+		const user = setupUser();
+		const t = setup({ notebookFails: true });
+		await user.click(await screen.findByRole('button', { name: 'Reload settings' }));
 		expect(screen.getByRole('button', { name: 'Make public' })).toBeDisabled();
+		expect(t.publicationLookups()).toBe(0);
+
+		t.failing.notebook = false;
+		await user.click(screen.getByRole('button', { name: 'Reload settings' }));
+		await waitFor(() => expect(t.publicationLookups()).toBe(1));
+		expect(await screen.findByRole('button', { name: 'Make public' })).toBeEnabled();
+		expect(screen.queryByRole('button', { name: 'Reload settings' })).not.toBeInTheDocument();
 	});
 
 	it('does not look up a publication for a labeled notebook', async () => {

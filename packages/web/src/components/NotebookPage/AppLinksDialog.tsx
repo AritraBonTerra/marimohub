@@ -251,16 +251,11 @@ export function AppLinksDialog({
 	const hasSecurityLabels = Boolean(
 		projectQuery.data?.security_labels || notebookQuery.data?.meta.security_labels,
 	);
+	const managesPublicLinks = canManage && publicLinksAvailable;
 	// Labeled notebooks can never be published, so their publication is not looked up.
-	const publicationQuery = usePublicationQuery(
-		projectId,
-		notebookId,
-		canManage &&
-			publicLinksAvailable &&
-			projectQuery.isSuccess &&
-			notebookQuery.isSuccess &&
-			!hasSecurityLabels,
-	);
+	const publicationEligible =
+		managesPublicLinks && projectQuery.isSuccess && notebookQuery.isSuccess && !hasSecurityLabels;
+	const publicationQuery = usePublicationQuery(projectId, notebookId, publicationEligible);
 	const publication = publicationQuery.isSuccess ? publicationQuery.data : undefined;
 	const currentVersionId = notebookQuery.data?.source.current_version_id;
 	const integrationsQuery = useIntegrationsQuery(
@@ -466,7 +461,7 @@ export function AppLinksDialog({
 							)}
 						</div>
 					)}
-					{(projectQuery.isError || notebookQuery.isError) && (
+					{managesPublicLinks && (projectQuery.isError || notebookQuery.isError) && (
 						<p role="alert" className="text-sm text-destructive">
 							Public access settings could not be loaded.{' '}
 							<Button
@@ -480,7 +475,7 @@ export function AppLinksDialog({
 							</Button>
 						</p>
 					)}
-					{publicationQuery.isError && !hasSecurityLabels && (
+					{publicationEligible && publicationQuery.isError && (
 						<p role="alert" className="text-sm text-destructive">
 							The publication could not be loaded.{' '}
 							<Button variant="ghost" onPress={() => void publicationQuery.refetch()}>
