@@ -409,6 +409,52 @@ describe('Public app links', () => {
 	});
 
 	// Configuration refuses this pairing, but embedders can still compose it.
+	it('the proxy refuses a public session the access change has not fenced yet', async () => {
+		const { bucket, services, project, notebook } = await setupProjectAndNotebook();
+		const client = createTestApi({
+			bucket,
+			compute: makeFakeCompute(),
+			deps: {
+				publicApps: makePublicConfig(),
+				sandbox: {
+					...createTestApi({ bucket }).deps.sandbox,
+					exposure: new ProxyExposure(PROXY_SECRET),
+					appBaseUrl: 'https://hub.example.com',
+				},
+			},
+		});
+		await publishLink(client, project.id, notebook.id, { slug: 'one' });
+		const two = await publishLink(client, project.id, notebook.id, { slug: 'two' });
+		const { sandbox_url, visit_token } = await expectOk<{
+			sandbox_url: string;
+			visit_token: string;
+		}>(
+			await client.app.request('/api/public/v1/visits', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ slug: 'one' }),
+			}),
+		);
+		const request = () =>
+			new Request(`https://hub.example.com${new URL(sandbox_url).pathname}`, {
+				headers: { Cookie: `${PUBLIC_VISIT_COOKIE_NAME}=${visit_token}` },
+			});
+		expect((await authorizeProxyRequest(request(), client.deps)).kind).toBe('forward');
+
+		// The hub stops after committing the change, before teardown reaches the sandbox.
+		await services.deepLinks.setAccess(
+			'two',
+			{ kind: 'app', project_id: project.id, notebook_id: notebook.id },
+			two.registration_id,
+			{ mode: 'inherit' },
+			ACTOR,
+		);
+		expect(await authorizeProxyRequest(request(), client.deps)).toMatchObject({
+			kind: 'reject',
+			status: 410,
+		});
+	});
+
 	it('public proxy request carries no x-mhub-app-jobs-credential header', async () => {
 		const { bucket, project, notebook } = await setupProjectAndNotebook();
 		// A signed-in member with jobs enabled would receive a credential on a member app.
