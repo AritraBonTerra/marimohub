@@ -30,8 +30,9 @@ export function publicClientKey(forwardedFor: string | undefined): string {
 	return hop ? hop.slice(0, 64) : 'unknown';
 }
 
+/** Integer credits: a request costs WINDOW_MS, and each millisecond adds the route's limit. */
 interface Bucket {
-	tokens: number;
+	credits: number;
 	at: number;
 }
 
@@ -54,16 +55,18 @@ export function createClientLimiter(
 	return {
 		consume(client, route, now = Date.now()) {
 			const limit = limits[route];
-			const perMs = limit / WINDOW_MS;
+			const capacity = limit * WINDOW_MS;
 			const buckets = clients.get(client) ?? {};
 			clients.set(client, buckets);
 			const prior = buckets[route];
-			const tokens = prior ? Math.min(limit, prior.tokens + (now - prior.at) * perMs) : limit;
-			if (tokens < 1) {
-				buckets[route] = { tokens, at: now };
-				return Math.max(1, Math.ceil((1 - tokens) / perMs / 1000));
+			const credits = prior
+				? Math.min(capacity, prior.credits + (now - prior.at) * limit)
+				: capacity;
+			if (credits < WINDOW_MS) {
+				buckets[route] = { credits, at: now };
+				return Math.max(1, Math.ceil((WINDOW_MS - credits) / limit / 1000));
 			}
-			buckets[route] = { tokens: tokens - 1, at: now };
+			buckets[route] = { credits: credits - WINDOW_MS, at: now };
 			return;
 		},
 		tracked: () => clients.size,

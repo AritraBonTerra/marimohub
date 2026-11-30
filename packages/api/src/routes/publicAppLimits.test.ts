@@ -34,6 +34,14 @@ describe('createClientLimiter', () => {
 		expect(limiter.consume('a', 'resolve', T0)).toBeUndefined();
 	});
 
+	it('admits a request once a full token has refilled, despite denied requests in between', () => {
+		const limiter = createClientLimiter({ ...limits, start: 30 });
+		for (let i = 0; i < 30; i++) limiter.consume('a', 'start', T0);
+		expect(limiter.consume('a', 'start', T0 + 1)).toBe(2);
+		expect(limiter.consume('a', 'start', T0 + 1_026)).toBe(1);
+		expect(limiter.consume('a', 'start', T0 + 2_000)).toBeUndefined();
+	});
+
 	it('refills at the per-minute rate and never above the burst', () => {
 		const limiter = createClientLimiter(limits);
 		for (let i = 0; i < 4; i++) limiter.consume('a', 'current', T0);
