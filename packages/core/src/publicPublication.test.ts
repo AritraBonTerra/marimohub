@@ -42,6 +42,22 @@ describe('localImportClosure', () => {
 		expect(localImportClosure({ path: 'notebook.py', text }, modules)).toEqual([]);
 	});
 
+	it('keeps masking a string past escaped quotes and line continuations', () => {
+		const modules = new Map([
+			['helpers.py', ''],
+			['lib.py', ''],
+		]);
+		const text = [
+			String.raw`"""Doc with \""" inside`,
+			'import helpers',
+			'"""',
+			"x = 'a \\",
+			"import lib'",
+			'',
+		].join('\n');
+		expect(localImportClosure({ path: 'notebook.py', text }, modules)).toEqual([]);
+	});
+
 	it('follows absolute, relative, package, and multi-line imports recursively', () => {
 		const entry = {
 			path: 'app.py',

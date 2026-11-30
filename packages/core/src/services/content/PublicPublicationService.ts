@@ -79,11 +79,18 @@ export class PublicPublicationService {
 		notebookId: NotebookId,
 	): Promise<PublicPublicationManifest | null> {
 		const head = await readPublicPublicationHead(this.bucket, projectId, notebookId);
-		if (!head) return null;
+		return head ? this.manifest(projectId, notebookId, head.publication_id) : null;
+	}
+
+	private async manifest(
+		projectId: ProjectId,
+		notebookId: NotebookId,
+		publicationId: string,
+	): Promise<PublicPublicationManifest> {
 		const key = paths
 			.project(projectId)
 			.notebook(notebookId)
-			.publicPublicationRecord(head.publication_id).manifest;
+			.publicPublicationRecord(publicationId).manifest;
 		const object = await this.bucket.get(key);
 		if (!object) throw new Error(`Public publication manifest ${key} is missing`);
 		return readStored(PublicPublicationManifestSchema, object, key);
@@ -96,17 +103,27 @@ export class PublicPublicationService {
 			committed.pyproject ? this.read(committed.pyproject) : null,
 			this.current(projectId, notebookId),
 		]);
-		// Keep only hashes, plus bounded module text for the import scan.
+		// Keep only hashes, plus module text within a budget spent in path order so every preview
+		// agrees. A module past the budget can still be preselected; its own imports are not followed.
 		let scanBudget = MAX_IMPORT_SCAN_BYTES;
+		const scanned = new Set(
+			committed.extras
+				.filter((file) => file.path.endsWith('.py'))
+				.filter((file) => {
+					if (file.size > scanBudget) return false;
+					scanBudget -= file.size;
+					return true;
+				})
+				.map((file) => file.path),
+		);
 		const extras = await mapWithConcurrency(committed.extras, HASH_CONCURRENCY, async (source) => {
 			const { bytes, file } = await this.read(source);
-			if (!source.path.endsWith('.py') || bytes.byteLength > scanBudget)
-				return { file, text: null };
-			scanBudget -= bytes.byteLength;
+			if (!source.path.endsWith('.py')) return { file, text: null };
+			if (!scanned.has(source.path)) return { file, text: '' };
 			try {
 				return { file, text: decodeUtf8PreservingBom(bytes, { fatal: true }) };
 			} catch {
-				return { file, text: null };
+				return { file, text: '' };
 			}
 		});
 		const modules = new Map(
@@ -164,38 +181,40 @@ export class PublicPublicationService {
 			throw new ValidationError(
 				`A public publication holds at most ${PUBLIC_PUBLICATION_LIMITS.maxFiles} files`,
 			);
-		// Repeating the active publication only retries its teardown; it must not retire again.
+		// Hash everything before comparing, so a changed file is a 409 even on a repeated request.
+		const read: { bytes: Uint8Array; file: PublicPublicationFile }[] = [];
+		let totalBytes = 0;
+		for (const source of sources) {
+			const { bytes, file } = await this.read(source);
+			totalBytes += bytes.byteLength;
+			if (totalBytes > PUBLIC_PUBLICATION_LIMITS.maxTotalBytes)
+				throw new ValidationError(
+					`A public publication holds at most ${PUBLIC_PUBLICATION_LIMITS.maxTotalBytes} bytes`,
+				);
+			const want = expected.get(source.path);
+			if (want !== undefined && want !== file.sha256) throw drifted(source.path);
+			read.push({ bytes, file });
+		}
+		const files = read.map(({ file }) => file);
+		// An equivalent active publication makes this a retry of its teardown, not a new publish.
+		const equivalent = (manifest: PublicPublicationManifest) =>
+			manifest.version_id === committed.versionId &&
+			manifest.files.length === files.length &&
+			files.every((file) =>
+				manifest.files.some(
+					(candidate) => candidate.path === file.path && candidate.sha256 === file.sha256,
+				),
+			);
 		const active = await this.current(projectId, notebookId);
-		if (
-			active?.version_id === committed.versionId &&
-			active.files.length === sources.length &&
-			sources.every((source) => {
-				const file = active.files.find((candidate) => candidate.path === source.path);
-				const want = expected.get(source.path);
-				return file !== undefined && (want === undefined || want === file.sha256);
-			})
-		)
-			return { publication: active, changed: false };
+		if (active && equivalent(active)) return { publication: active, changed: false };
 
 		const nb = paths.project(projectId).notebook(notebookId);
 		const publicationId = ulid(this.now());
 		const record = nb.publicPublicationRecord(publicationId);
 		let committing = false;
 		try {
-			const files: PublicPublicationFile[] = [];
-			let totalBytes = 0;
-			for (const source of sources) {
-				const { bytes, file } = await this.read(source);
-				totalBytes += bytes.byteLength;
-				if (totalBytes > PUBLIC_PUBLICATION_LIMITS.maxTotalBytes)
-					throw new ValidationError(
-						`A public publication holds at most ${PUBLIC_PUBLICATION_LIMITS.maxTotalBytes} bytes`,
-					);
-				const want = expected.get(source.path);
-				if (want !== undefined && want !== file.sha256) throw drifted(source.path);
-				await this.bucket.put(record.file(source.path), bytes, { onlyIfNotExists: true });
-				files.push(file);
-			}
+			for (const { bytes, file } of read)
+				await this.bucket.put(record.file(file.path), bytes, { onlyIfNotExists: true });
 			for (const file of files) {
 				const staged = await this.bucket.get(record.file(file.path));
 				if (!staged || (await sha256Hex(await staged.bytes())) !== file.sha256)
@@ -215,11 +234,15 @@ export class PublicPublicationService {
 			await this.bucket.put(record.manifest, JSON.stringify(publication), {
 				onlyIfNotExists: true,
 			});
-			await withCasRetry(this.bucket, async (cas) => {
+			const concurrent = await withCasRetry(this.bucket, async (cas) => {
 				const object = await this.bucket.get(nb.publicPublication);
 				const head = object
 					? await readStored(PublicPublicationHeadSchema, object, nb.publicPublication)
 					: null;
+				if (head) {
+					const current = await this.manifest(projectId, notebookId, head.publication_id);
+					if (equivalent(current)) return current;
+				}
 				// Checked after reading the head, so a newer publication's ETag fails this write.
 				if ((await this.committed(projectId, notebookId, false)).versionId !== input.version_id)
 					throw drifted('The notebook');
@@ -235,7 +258,12 @@ export class PublicPublicationService {
 					JSON.stringify(next),
 					object ? { onlyIfEtagMatches: object.etag } : { onlyIfNotExists: true },
 				);
+				return null;
 			});
+			if (concurrent) {
+				await deleteByPrefix(this.bucket, record.base).catch(() => {});
+				return { publication: concurrent, changed: false };
+			}
 			return { publication, changed: true };
 		} catch (error) {
 			// After a commit attempt the head may name this publication, so only age prunes it.
@@ -321,7 +349,7 @@ export class PublicPublicationService {
 					object.size <= PUBLIC_PUBLICATION_LIMITS.maxFileBytes &&
 					publicPublicationPathProblem(path) === null,
 			)
-			.map(({ path, key }) => ({ path, key }))
+			.map(({ path, key, object }) => ({ path, key, size: object.size }))
 			.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 		return {
 			versionId,

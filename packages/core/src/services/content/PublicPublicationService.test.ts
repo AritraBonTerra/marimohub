@@ -101,6 +101,13 @@ describe('PublicPublicationService', () => {
 		).toHaveLength(1);
 	});
 
+	it('repeating a publication after an approved file changed is a 409', async () => {
+		const helpers = (await preview()).files.find((file) => file.path === 'helpers.py')!;
+		await publish([helpers]);
+		await writeWorkspace('helpers.py', 'from lib import util\nY = 2\n');
+		await expect(publish([helpers])).rejects.toBeInstanceOf(ConflictError);
+	});
+
 	it('refuses a hidden entry notebook', async () => {
 		const source = await readStored(SourceSchema, (await bucket.get(nb().source))!, nb().source);
 		await bucket.put(

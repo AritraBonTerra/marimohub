@@ -85,7 +85,7 @@ function importedNames(list: string): string[] {
 }
 
 const STRING_OR_COMMENT =
-	/"""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|#[^\n]*/g;
+	/"""(?:\\[\s\S]|[^\\])*?"""|'''(?:\\[\s\S]|[^\\])*?'''|"(?:\\[\s\S]|[^"\\\n])*"|'(?:\\[\s\S]|[^'\\\n])*'|#[^\n]*/g;
 
 /**
  * A line-based scan, not a parser: a miss only leaves a file unselected for the owner to tick.
