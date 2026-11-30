@@ -263,12 +263,20 @@ export class PublicPublicationService {
 		const record = nb.publicPublicationRecord(publicationId);
 		let committing = false;
 		try {
-			await mapWithConcurrency(read, COPY_CONCURRENCY, async ({ bytes, file }) => {
-				await this.bucket.put(record.file(file.path), bytes, { onlyIfNotExists: true });
-				const staged = await this.bucket.get(record.file(file.path));
-				if (!staged || (await sha256Hex(await staged.bytes())) !== file.sha256)
-					throw new Error(`Staged public publication file ${file.path} did not verify`);
+			// Every copy settles before a failure surfaces, so cleanup never races a pending write.
+			const copies = await mapWithConcurrency(read, COPY_CONCURRENCY, async ({ bytes, file }) => {
+				try {
+					await this.bucket.put(record.file(file.path), bytes, { onlyIfNotExists: true });
+					const staged = await this.bucket.get(record.file(file.path));
+					if (!staged || (await sha256Hex(await staged.bytes())) !== file.sha256)
+						throw new Error(`Staged public publication file ${file.path} did not verify`);
+					return null;
+				} catch (error) {
+					return { error };
+				}
 			});
+			const failed = copies.find((copy) => copy !== null);
+			if (failed) throw failed.error;
 			const publication: PublicPublicationManifest = {
 				schema_version: 1,
 				publication_id: publicationId,

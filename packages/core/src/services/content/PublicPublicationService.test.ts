@@ -260,6 +260,22 @@ describe('PublicPublicationService', () => {
 		).toEqual([nb().publicPublicationRecord(publication.publication_id).base]);
 	});
 
+	it('waits for slower copies before cleaning up a failed publish', async () => {
+		const sales = await salesFile();
+		const put = bucket.put.bind(bucket);
+		vi.spyOn(bucket, 'put').mockImplementation(async (key, value, options) => {
+			if (key.endsWith('/files/pyproject.toml')) throw new Error('disk full');
+			if (key.endsWith('/files/data/sales.csv'))
+				await new Promise((resolve) => setTimeout(resolve, 50));
+			return put(key, value, options);
+		});
+		await expect(publish([sales])).rejects.toThrow('disk full');
+		// Let any copy still in flight land before looking.
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		vi.restoreAllMocks();
+		expect((await bucket.list({ prefix: nb().publicPublicationsPrefix })).objects).toEqual([]);
+	});
+
 	it('changes the public access state on every publish of a public notebook', async () => {
 		const target = { kind: 'app' as const, project_id: pid, notebook_id: nid };
 		const link = await services.deepLinks.register('sales', target, ACTOR);
