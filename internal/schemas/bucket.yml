@@ -5165,7 +5165,7 @@ components:
         entry_notebook:
           type: string
         files:
-          maxItems: 50
+          maxItems: 1000
           type: array
           items:
             type: object

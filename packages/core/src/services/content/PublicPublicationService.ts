@@ -35,6 +35,8 @@ import { assertNotMoving } from './notebookMoveRecord';
 export const PUBLIC_PUBLICATION_RETENTION_MS = 60 * 60_000;
 
 const HASH_CONCURRENCY = 4;
+/** Publishing reads, writes and verifies this many files at once. */
+const COPY_CONCURRENCY = 16;
 /** Total module text the preview holds for its import scan; modules past it are not followed. */
 const MAX_IMPORT_SCAN_BYTES = 8 * 1024 * 1024;
 
@@ -224,19 +226,18 @@ export class PublicPublicationService {
 				`A public publication holds at most ${PUBLIC_PUBLICATION_LIMITS.maxFiles} files`,
 			);
 		// Hash everything before comparing, so a changed file is a 409 even on a repeated request.
-		const read: { bytes: Uint8Array; file: PublicPublicationFile }[] = [];
-		let totalBytes = 0;
-		for (const source of sources) {
+		// Workspace limits already bound what these reads can hold at once.
+		const read = await mapWithConcurrency(sources, COPY_CONCURRENCY, async (source) => {
 			const { bytes, file } = await this.read(source);
-			totalBytes += bytes.byteLength;
-			if (totalBytes > PUBLIC_PUBLICATION_LIMITS.maxTotalBytes)
-				throw new ValidationError(
-					`A public publication holds at most ${PUBLIC_PUBLICATION_LIMITS.maxTotalBytes} bytes`,
-				);
 			const want = expected.get(source.path);
 			if (want !== undefined && want !== file.sha256) throw drifted(source.path);
-			read.push({ bytes, file });
-		}
+			return { bytes, file };
+		});
+		const totalBytes = read.reduce((sum, { bytes }) => sum + bytes.byteLength, 0);
+		if (totalBytes > PUBLIC_PUBLICATION_LIMITS.maxTotalBytes)
+			throw new ValidationError(
+				`A public publication holds at most ${PUBLIC_PUBLICATION_LIMITS.maxTotalBytes} bytes`,
+			);
 		const files = read.map(({ file }) => file);
 		// An equivalent active publication makes this a retry of its teardown, not a new publish.
 		const equivalent = (manifest: PublicPublicationManifest) =>
@@ -262,13 +263,12 @@ export class PublicPublicationService {
 		const record = nb.publicPublicationRecord(publicationId);
 		let committing = false;
 		try {
-			for (const { bytes, file } of read)
+			await mapWithConcurrency(read, COPY_CONCURRENCY, async ({ bytes, file }) => {
 				await this.bucket.put(record.file(file.path), bytes, { onlyIfNotExists: true });
-			for (const file of files) {
 				const staged = await this.bucket.get(record.file(file.path));
 				if (!staged || (await sha256Hex(await staged.bytes())) !== file.sha256)
 					throw new Error(`Staged public publication file ${file.path} did not verify`);
-			}
+			});
 			const publication: PublicPublicationManifest = {
 				schema_version: 1,
 				publication_id: publicationId,

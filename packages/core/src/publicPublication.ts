@@ -1,14 +1,18 @@
 import { decodeTime } from 'ulidx';
 import { z } from 'zod';
+import { MAX_WORKSPACE_BYTES, MAX_WORKSPACE_FILE_BYTES, MAX_WORKSPACE_FILES } from './constants';
 import { isSafeWorkspacePath, isWorkspaceInternalPath } from './integrations/remoteWorkspace';
 import { NotebookIdSchema, UserIdSchema, VersionIdSchema } from './schema';
 import { ulidString, utcTimestamp } from './stringFormats';
 
-/** Bounds on one public publication, counting the entry notebook and `pyproject.toml`. */
+/**
+ * Bounds on one public publication, counting the entry notebook and `pyproject.toml`: the same as
+ * a notebook workspace, so a publication can hold everything the workspace can.
+ */
 export const PUBLIC_PUBLICATION_LIMITS = {
-	maxFiles: 50,
-	maxFileBytes: 25 * 1024 * 1024,
-	maxTotalBytes: 50 * 1024 * 1024,
+	maxFiles: MAX_WORKSPACE_FILES,
+	maxFileBytes: MAX_WORKSPACE_FILE_BYTES,
+	maxTotalBytes: MAX_WORKSPACE_BYTES,
 } as const;
 
 const MAX_PATH_BYTES = 512;

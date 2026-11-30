@@ -173,6 +173,15 @@ describe('PublicPublicationService', () => {
 		await expect(preview()).rejects.toBeInstanceOf(ConflictError);
 	});
 
+	it('publishes as many files as a workspace holds, not just 50', async () => {
+		for (let index = 0; index < 120; index++)
+			await writeWorkspace(`data/thumbs/${index}.jpg`, `image ${index}`);
+		const { files } = await preview();
+		const { publication } = await publish(files);
+		expect(publication.files).toHaveLength(files.length + 2);
+		expect(await stagedPaths(publication.publication_id)).toHaveLength(files.length + 2);
+	});
+
 	it('stages an approved file whose hash matches the review', async () => {
 		const reviewed = await preview();
 		const helpers = reviewed.files.find((file) => file.path === 'helpers.py')!;
