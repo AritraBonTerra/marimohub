@@ -8214,6 +8214,8 @@ components:
             - public
         allow_project_integrations:
           type: boolean
+        public_access_state:
+          type: string
         source_version_id:
           type: string
         working_branch_version_id:

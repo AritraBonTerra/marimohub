@@ -326,14 +326,18 @@ export class AppPoolStore {
 		);
 	}
 
-	async invalidateAll(projectId: ProjectId, notebookId: NotebookId): Promise<SessionId[]> {
-		const existing = await this.read(projectId, notebookId);
-		if (!existing) return [];
-		return this.mutate(projectId, notebookId, (pool) => {
-			const sessionIds = pool.members.map((member) => member.session_id);
-			for (const member of pool.members) member.state = 'retiring';
-			pool.assignments = [];
-			return { pool, value: sessionIds };
+	/** Members stay until their sandboxes are reclaimed, but no visit can reach them. */
+	async invalidateMembers(
+		projectId: ProjectId,
+		notebookId: NotebookId,
+		sessionIds: ReadonlySet<SessionId>,
+	): Promise<void> {
+		await this.mutate(projectId, notebookId, (pool) => {
+			for (const member of pool.members) {
+				if (sessionIds.has(member.session_id)) member.state = 'retiring';
+			}
+			pool.assignments = pool.assignments.filter((item) => !sessionIds.has(item.session_id));
+			return { pool, value: undefined };
 		});
 	}
 

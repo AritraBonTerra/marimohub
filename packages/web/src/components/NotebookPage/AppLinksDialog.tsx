@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { DeepLinkSlugSchema } from '@marimo-hub/core/deep-link-slug';
 import { Copy, Globe, Lock, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
+import { ApiRequestError } from '@/api/client';
 import {
 	useDeepLinksQuery,
 	useRegisterDeepLink,
@@ -30,6 +31,20 @@ interface AppLinksDialogProps {
 	canManage: boolean;
 	search?: string;
 	onClose: () => void;
+}
+
+/** Retry is offered when the change is saved but running sessions are still stopping. */
+function ChangeError({ error, onRetry }: { error: Error; onRetry: () => void }) {
+	return (
+		<div role="alert" className="text-sm text-destructive">
+			{error.message}{' '}
+			{error instanceof ApiRequestError && error.code === 'TEARDOWN_INCOMPLETE' && (
+				<Button variant="ghost" onPress={onRetry}>
+					Try again
+				</Button>
+			)}
+		</div>
+	);
 }
 
 type PendingToggle =
@@ -80,6 +95,8 @@ export function AppLinksDialog({
 	const [includeProjectIntegrations, setIncludeProjectIntegrations] = useState(false);
 	const canonicalSlug = slug.trim().toLowerCase();
 	const valid = DeepLinkSlugSchema.safeParse(canonicalSlug).success;
+	const removeLink = (link: { slug: string; registration_id: string }) =>
+		release.mutate(link, { onSuccess: () => toast.success('App link removed') });
 	const pending = register.isPending || release.isPending || updateAccess.isPending;
 
 	return (
@@ -154,6 +171,7 @@ export function AppLinksDialog({
 												isDisabled={pending || (!isPublic && hasSecurityLabels)}
 												onPress={() => {
 													updateAccess.reset();
+													release.reset();
 													setIncludeProjectIntegrations(false);
 													setPendingToggle({
 														kind: isPublic ? 'disable' : 'enable',
@@ -179,11 +197,10 @@ export function AppLinksDialog({
 											<IconButton
 												label={`Remove ${link.slug}`}
 												isDisabled={pending}
-												onPress={() =>
-													release.mutate(link, {
-														onSuccess: () => toast.success('App link removed'),
-													})
-												}
+												onPress={() => {
+													updateAccess.reset();
+													removeLink(link);
+												}}
 											>
 												<Trash2 className="size-4" />
 											</IconButton>
@@ -199,9 +216,17 @@ export function AppLinksDialog({
 						</p>
 					)}
 					{updateAccess.isError && (
-						<p role="alert" className="text-sm text-destructive">
-							{updateAccess.error.message}
-						</p>
+						<ChangeError
+							error={updateAccess.error}
+							onRetry={() =>
+								updateAccess.mutate(updateAccess.variables, {
+									onSuccess: () => toast.success('Running sessions stopped'),
+								})
+							}
+						/>
+					)}
+					{release.isError && (
+						<ChangeError error={release.error} onRetry={() => removeLink(release.variables)} />
 					)}
 					{canManage && (
 						<>
@@ -268,6 +293,7 @@ export function AppLinksDialog({
 						Anyone with <strong>{pendingToggle ? urlFor(pendingToggle.slug) : ''}</strong> will be
 						able to open and interact with this app without signing in. Source code, edit mode,
 						cloud WIF credentials, org integrations, and the rest of marimohub stay inaccessible.
+						Visitors of this notebook’s other public links must reopen the app.
 					</>
 				}
 				onConfirm={() => {
@@ -345,7 +371,7 @@ export function AppLinksDialog({
 				confirmLabel="Make private"
 				pendingLabel="Revoking…"
 				isPending={updateAccess.isPending}
-				description="Active public visitors will be disconnected immediately and public app sandboxes will be stopped. Signed-in members are unaffected."
+				description="Visitors of all this notebook’s public links are disconnected and its public sandboxes are stopped. Other public links can be reopened. Signed-in members are unaffected."
 				onConfirm={() => {
 					if (!pendingToggle || pendingToggle.kind !== 'disable') return;
 					updateAccess.mutate(

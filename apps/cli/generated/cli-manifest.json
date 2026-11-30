@@ -899,7 +899,7 @@
 			"method": "DELETE",
 			"path": "/api/v1/projects/{pid}/notebooks/{nid}/deep-links/{slug}",
 			"summary": "Release an app slug for immediate reuse",
-			"description": "Releases the slug only when the notebook and registration ID match. The slug is immediately available for reuse. Old shared URLs can then open another notebook. Authenticated app sessions and notebook permissions stay unchanged; public app sessions are retired when no public link remains.",
+			"description": "Releases the slug only when the notebook and registration ID match. The slug is immediately available for reuse. Old shared URLs can then open another notebook. Authenticated app sessions and notebook permissions stay unchanged. Removing a public link disconnects the visitors of all the notebook’s public links and stops its public sandboxes. A 503 `TEARDOWN_INCOMPLETE` means the link is removed but some sandboxes are still stopping. Repeat the request to retry.",
 			"parameters": [
 				{
 					"name": "nid",

@@ -10,7 +10,13 @@ import {
 	sessionAudience,
 	SubdomainExposure,
 } from '@marimo-hub/core';
-import type { DeepLink, NotebookId, ProjectId, ProjectIntegrationsService } from '@marimo-hub/core';
+import type {
+	DeepLink,
+	NotebookId,
+	ProjectId,
+	ProjectIntegrationsService,
+	Session,
+} from '@marimo-hub/core';
 import {
 	ACTOR,
 	localResourceSecurity,
@@ -82,6 +88,7 @@ async function publishLink(
 			access: { mode: 'public', allow_project_integrations: allowProjectIntegrations },
 		}),
 	);
+	return link;
 }
 
 async function openVisit(client: ReturnType<typeof createTestApi>, slug: string) {
@@ -485,10 +492,11 @@ describe('Public app links', () => {
 		}));
 		const integrations = { resolveForSession } as unknown as ProjectIntegrationsService;
 		const publicApps = makePublicConfig({ allowProjectIntegrations: true });
-		const manager = createTestApi({ bucket, deps: { publicApps, integrations } });
+		const compute = makeFakeCompute();
+		const manager = createTestApi({ bucket, compute, deps: { publicApps, integrations } });
 		const anon = createTestApi({
 			bucket,
-			compute: makeFakeCompute(),
+			compute,
 			deps: {
 				authenticator: { authenticate: async () => null },
 				publicApps,
@@ -723,5 +731,345 @@ describe('Public app links', () => {
 		expect((await anon.app.request('/api/public/v1/apps/kpi')).status).toBe(404);
 		await sweepAppPools(anon.deps);
 		expect(await services.sessions.listActivePublicApps()).toHaveLength(0);
+	});
+});
+
+/** One recorded sandbox per id, whose destruction can be made to fail or whose start to wait. */
+function trackedCompute() {
+	const destroyed = new Set<string>();
+	const state = { failDestroy: false, exposeGate: undefined as Promise<void> | undefined };
+	const attach = (id: string) => {
+		const { instance } = makeFakeSandbox();
+		return {
+			...instance,
+			exposePort: async (...args: Parameters<typeof instance.exposePort>) => {
+				await state.exposeGate;
+				return instance.exposePort(...args);
+			},
+			destroy: async () => {
+				if (state.failDestroy) throw new Error('provider unavailable');
+				destroyed.add(id);
+			},
+		};
+	};
+	return {
+		destroyed,
+		state,
+		compute: { ...makeFakeCompute(), create: attach, connectExisting: attach },
+	};
+}
+
+describe('Public access changes', () => {
+	async function setup({
+		allowProjectIntegrations = true,
+		links = [{ slug: 'one' }, { slug: 'two', allowProjectIntegrations: true }],
+	}: {
+		allowProjectIntegrations?: boolean;
+		links?: { slug: string; allowProjectIntegrations?: boolean }[];
+	} = {}) {
+		const { bucket, services, project, notebook } = await setupProjectAndNotebook();
+		const tracked = trackedCompute();
+		const client = createTestApi({
+			bucket,
+			compute: tracked.compute,
+			deps: { publicApps: makePublicConfig({ allowProjectIntegrations }) },
+		});
+		const base = `/projects/${project.id}/notebooks/${notebook.id}`;
+		const registered = new Map<string, string>();
+		for (const link of links)
+			registered.set(
+				link.slug,
+				(await publishLink(client, project.id, notebook.id, link)).registration_id,
+			);
+		const setAccess = (slug: string, access: object) =>
+			client.request('PATCH', `${base}/deep-links/${slug}`, {
+				registration_id: registered.get(slug),
+				access,
+			});
+		const remove = (slug: string) =>
+			client.request(
+				'DELETE',
+				`${base}/deep-links/${slug}?registration_id=${registered.get(slug)}`,
+			);
+		const heartbeat = async (token: string) =>
+			(
+				await client.app.request('/api/public/v1/visits/heartbeat', {
+					method: 'POST',
+					headers: { [PUBLIC_VISIT_TOKEN_HEADER]: token },
+				})
+			).status;
+		const commitPrivate = (slug: string) =>
+			services.deepLinks.setAccess(
+				slug,
+				{ kind: 'app', project_id: project.id, notebook_id: notebook.id },
+				registered.get(slug)!,
+				{ mode: 'inherit' },
+				ACTOR,
+			);
+		const live = () => services.sessions.listActivePublicApps();
+		return {
+			...tracked,
+			bucket,
+			services,
+			project,
+			notebook,
+			client,
+			base,
+			registered,
+			setAccess,
+			remove,
+			heartbeat,
+			commitPrivate,
+			live,
+		};
+	}
+
+	it('turning one of two links off stops every public sandbox and the other link reopens', async () => {
+		const t = await setup();
+		const member = await expectOk<SessionView>(
+			await t.client.request('POST', `${t.base}/sessions`, { mode: 'app', app_visit_id: 'm' }),
+		);
+		const visits = [await openVisit(t.client, 'one'), await openVisit(t.client, 'two')];
+		const before = await t.live();
+		expect(before.map(sessionAppPoolNamespace).sort()).toEqual(['public', 'public-integrations']);
+
+		await expectOk(await t.setAccess('one', { mode: 'inherit' }));
+
+		expect(t.destroyed).toEqual(new Set(before.map((session) => session.sandbox_id)));
+		expect(await t.live()).toEqual([]);
+		for (const visit of visits) expect(await t.heartbeat(visit.visit_token)).toBe(404);
+
+		const reopened = await openVisit(t.client, 'two');
+		expect(reopened.status).toBe('running');
+		const [session] = await t.live();
+		expect(before.map(({ session_id }) => session_id)).not.toContain(session.session_id);
+
+		// Repeating the request leaves visitors who reopened alone.
+		await expectOk(await t.setAccess('one', { mode: 'inherit' }));
+		expect(await t.heartbeat(reopened.visit_token)).toBe(200);
+
+		expect(
+			await t.services.sessions.getSession(
+				t.project.id,
+				member.session_id as Session['session_id'],
+			),
+		).toMatchObject({ status: 'running' });
+		expect(
+			(await new AppPoolStore(t.bucket).read(t.project.id, t.notebook.id))?.members,
+		).toMatchObject([{ session_id: member.session_id, state: 'ready' }]);
+	});
+
+	it.each(['make public', 'toggle integrations'] as const)(
+		'stops sandboxes of the other links on %s',
+		async (change) => {
+			const t = await setup();
+			const visit = await openVisit(t.client, 'one');
+			if (change === 'make public')
+				await publishLink(t.client, t.project.id, t.notebook.id, { slug: 'three' });
+			else await expectOk(await t.setAccess('two', { mode: 'public' }));
+			expect(await t.live()).toEqual([]);
+			expect(await t.heartbeat(visit.visit_token)).toBe(404);
+			expect((await openVisit(t.client, 'one')).status).toBe('running');
+		},
+	);
+
+	it.each(['private', 'removed'] as const)(
+		'reports a failed teardown of a link made %s, and repeating the request finishes it',
+		async (change) => {
+			const t = await setup();
+			const { visit_token } = await openVisit(t.client, 'one');
+			const [{ sandbox_id }] = await t.live();
+			const request = () =>
+				change === 'private' ? t.setAccess('one', { mode: 'inherit' }) : t.remove('one');
+
+			t.state.failDestroy = true;
+			for (let attempt = 0; attempt < 2; attempt++) {
+				const failed = await request();
+				expect(failed.status).toBe(503);
+				expect(await failed.json()).toMatchObject({
+					error: {
+						code: 'TEARDOWN_INCOMPLETE',
+						message: expect.stringContaining('Some running sessions are still stopping.'),
+					},
+				});
+			}
+			if (change === 'private')
+				expect((await t.services.deepLinks.resolve('one')).access).toEqual({ mode: 'inherit' });
+			else await expect(t.services.deepLinks.resolve('one')).rejects.toThrow('not found');
+			expect(await t.heartbeat(visit_token)).toBe(404);
+			expect(
+				await new AppPoolStore(t.bucket, undefined, 'public').read(t.project.id, t.notebook.id),
+			).toMatchObject({ members: [{ sandbox_id, state: 'retiring' }], assignments: [] });
+
+			t.state.failDestroy = false;
+			await expectOk(await request());
+			expect(t.destroyed).toEqual(new Set([sandbox_id]));
+			expect(await t.live()).toEqual([]);
+		},
+	);
+
+	it('keeps retrying a failed teardown in the sweep', async () => {
+		const t = await setup();
+		await openVisit(t.client, 'one');
+		t.state.failDestroy = true;
+		await expectError(await t.setAccess('one', { mode: 'inherit' }), 503);
+		await sweepAppPools(t.client.deps);
+		expect(await t.live()).toHaveLength(1);
+
+		t.state.failDestroy = false;
+		await sweepAppPools(t.client.deps);
+		expect(await t.live()).toEqual([]);
+		expect(
+			await new AppPoolStore(t.bucket, undefined, 'public').read(t.project.id, t.notebook.id),
+		).toMatchObject({ members: [], assignments: [] });
+	});
+
+	it('a session starting during the change never becomes usable', async () => {
+		const t = await setup();
+		const gate = Promise.withResolvers<void>();
+		t.state.exposeGate = gate.promise;
+		const starting = t.client.app.request('/api/public/v1/visits', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ slug: 'one' }),
+		});
+		await vi.waitFor(async () => expect(await t.live()).toHaveLength(1));
+		const [{ session_id, sandbox_id }] = await t.live();
+		const waiting = await openVisit(t.client, 'one');
+		expect(waiting.status).toBe('starting');
+
+		// The start may still create its sandbox, so the change cannot confirm it stopped.
+		await expectError(await t.setAccess('two', { mode: 'inherit' }), 503);
+		await expectError(await t.setAccess('two', { mode: 'inherit' }), 503);
+
+		t.state.exposeGate = undefined;
+		const reopened = await openVisit(t.client, 'one');
+		expect(reopened.status).toBe('running');
+
+		gate.resolve();
+		expect((await starting).ok).toBe(false);
+		const poll = await t.client.app.request('/api/public/v1/visits/current', {
+			headers: { [PUBLIC_VISIT_TOKEN_HEADER]: waiting.visit_token },
+		});
+		expect(poll.status).toBe(404);
+		expect(t.destroyed).toEqual(new Set([sandbox_id]));
+		await expectOk(await t.setAccess('two', { mode: 'inherit' }));
+		expect(await t.services.sessions.getSession(t.project.id, session_id)).toMatchObject({
+			status: 'terminated',
+			sandbox_reclaimed_at: expect.any(String),
+		});
+		expect(await t.heartbeat(reopened.visit_token)).toBe(200);
+	});
+
+	it('a poll that outlasts the change does not hand out the session', async () => {
+		const t = await setup();
+		const gate = Promise.withResolvers<void>();
+		t.state.exposeGate = gate.promise;
+		const starting = t.client.app.request('/api/public/v1/visits', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ slug: 'one' }),
+		});
+		await vi.waitFor(async () => expect(await t.live()).toHaveLength(1));
+		const waiting = await openVisit(t.client, 'one');
+		const recheck = Promise.withResolvers<void>();
+		const getProject = t.client.deps.services.projects.getProject.bind(
+			t.client.deps.services.projects,
+		);
+		const polling = t.client.app.request('/api/public/v1/visits/current?wait=20', {
+			headers: { [PUBLIC_VISIT_TOKEN_HEADER]: waiting.visit_token },
+		});
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		// The hub stops after committing the change, with the start past its running mark.
+		vi.spyOn(t.client.deps.services.projects, 'getProject').mockImplementation(async (...args) => {
+			await recheck.promise;
+			return getProject(...args);
+		});
+		await t.commitPrivate('one');
+		gate.resolve();
+		expect((await polling).status).toBe(404);
+		recheck.resolve();
+		expect((await starting).ok).toBe(false);
+	});
+
+	it.each(['private', 'removed', 'other link private'] as const)(
+		'the sweep retires a superseded session when the hub stopped after committing: %s',
+		async (change) => {
+			const t = await setup();
+			await openVisit(t.client, 'one');
+			const [{ sandbox_id }] = await t.live();
+			if (change === 'removed')
+				await t.services.deepLinks.release(
+					'one',
+					{ kind: 'app', project_id: t.project.id, notebook_id: t.notebook.id },
+					t.registered.get('one')!,
+				);
+			else await t.commitPrivate(change === 'private' ? 'one' : 'two');
+
+			await sweepAppPools(
+				createTestApi({
+					bucket: t.bucket,
+					compute: t.compute,
+					deps: { publicApps: t.client.deps.publicApps },
+				}).deps,
+			);
+			expect(t.destroyed).toEqual(new Set([sandbox_id]));
+			expect(await t.live()).toEqual([]);
+		},
+	);
+
+	it('the sweep retires a superseded session whose start never finished, and keeps current ones', async () => {
+		const t = await setup();
+		await openVisit(t.client, 'one');
+		const [old] = await t.live();
+		const store = new AppPoolStore(t.bucket, undefined, 'public');
+		await store.mutate(t.project.id, t.notebook.id, (pool) => {
+			pool.members[0].state = 'starting';
+			return { pool, value: undefined };
+		});
+		await sweepAppPools(t.client.deps);
+		expect(t.destroyed.size).toBe(0);
+
+		await t.commitPrivate('two');
+		await sweepAppPools(t.client.deps);
+		expect(t.destroyed).toEqual(new Set([old.sandbox_id]));
+
+		const reopened = await openVisit(t.client, 'one');
+		await sweepAppPools(t.client.deps);
+		expect(await t.heartbeat(reopened.visit_token)).toBe(200);
+	});
+
+	it('does not reopen on a superseded session before the sweep reaches it', async () => {
+		const t = await setup();
+		await openVisit(t.client, 'one');
+		const [old] = await t.live();
+		await t.commitPrivate('two');
+		const refused = await t.client.app.request('/api/public/v1/visits', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ slug: 'one' }),
+		});
+		expect(refused.status).toBe(503);
+		expect((await openVisit(t.client, 'one')).status).toBe('running');
+		const pool = await new AppPoolStore(t.bucket, undefined, 'public').read(
+			t.project.id,
+			t.notebook.id,
+		);
+		expect(pool?.assignments.map((item) => item.session_id)).not.toContain(old.session_id);
+	});
+
+	it('removing an opted-in link stops its sandbox in the default pool once the gate is off', async () => {
+		const t = await setup({ links: [{ slug: 'opted', allowProjectIntegrations: true }] });
+		const gateOff = createTestApi({
+			bucket: t.bucket,
+			compute: t.compute,
+			deps: { publicApps: makePublicConfig({ allowProjectIntegrations: false }) },
+		});
+		await openVisit(gateOff, 'opted');
+		const [session] = await t.live();
+		expect(sessionAppPoolNamespace(session)).toBe('public');
+		await expectOk(await t.remove('opted'));
+		expect(t.destroyed).toEqual(new Set([session.sandbox_id]));
+		expect(await t.live()).toEqual([]);
 	});
 });

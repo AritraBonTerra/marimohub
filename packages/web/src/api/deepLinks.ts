@@ -104,19 +104,21 @@ export function useUpdateDeepLinkAccess(pid: string, nid: string) {
 					body: { registration_id, access },
 				}),
 			),
-		onSuccess: () => client.invalidateQueries({ queryKey: ['deep-links'] }),
+		// A failed request may have saved the change; see TEARDOWN_INCOMPLETE.
+		onSettled: () => client.invalidateQueries({ queryKey: ['deep-links'] }),
 	});
 }
 
 export function useReleaseDeepLink(pid: string, nid: string) {
 	const client = useQueryClient();
 	return useMutation({
+		meta: { suppressErrorToast: true },
 		mutationFn: ({ slug, registration_id }: { slug: string; registration_id: string }) =>
 			apiData(
 				apiClient.DELETE('/api/v1/projects/{pid}/notebooks/{nid}/deep-links/{slug}', {
 					params: { path: { pid, nid, slug }, query: { registration_id } },
 				}),
 			),
-		onSuccess: () => client.invalidateQueries({ queryKey: ['deep-links'] }),
+		onSettled: () => client.invalidateQueries({ queryKey: ['deep-links'] }),
 	});
 }

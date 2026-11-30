@@ -491,6 +491,7 @@ export {
 export { captureThumbnail } from './runtime/captureThumbnail';
 export {
 	RECLAIM_BLOCKED_REASONS,
+	RECLAIM_PROVISION_GRACE_MS,
 	SessionRetirer,
 	TakeoverRetirementError,
 } from './runtime/SessionRetirer';

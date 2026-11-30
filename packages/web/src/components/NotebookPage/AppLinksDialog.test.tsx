@@ -236,6 +236,56 @@ describe('AppLinksDialog', () => {
 		);
 		expect(fetch.mock.calls.filter(([, init]) => init?.method === 'DELETE')).toHaveLength(2);
 	});
+	it.each([
+		{
+			action: 'make private',
+			message: 'Public access is off. Some running sessions are still stopping.',
+		},
+		{
+			action: 'remove',
+			message: 'The app link is removed. Some running sessions are still stopping.',
+		},
+	])('retries stopping sessions after $action', async ({ action, message }) => {
+		const user = setupUser();
+		const requests: [string, unknown][] = [];
+		let failing = true;
+		let links = [{ ...saved, access: { mode: 'public' } }];
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				const method = init?.method ?? 'GET';
+				if (method === 'PATCH' || method === 'DELETE') {
+					requests.push([String(input), init?.body]);
+					links = method === 'PATCH' ? [{ ...saved, access: { mode: 'inherit' } }] : [];
+					return failing ? jsonError('TEARDOWN_INCOMPLETE', message, 503) : ok(links[0] ?? null);
+				}
+				return ok(String(input).includes('/deep-links') ? links : []);
+			}),
+		);
+		renderWithClient(
+			<AppLinksDialog projectId="proj-1" notebookId="nb-1" canManage onClose={() => {}} />,
+			{ toaster: true },
+		);
+		if (action === 'remove')
+			await user.click(await screen.findByRole('button', { name: 'Remove sales' }));
+		else {
+			await user.click(await screen.findByRole('button', { name: 'Make private' }));
+			await user.click(await screen.findByRole('button', { name: 'Make private' }));
+		}
+
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent(message);
+		if (action === 'remove')
+			expect(await screen.findByText('No app links yet.')).toBeInTheDocument();
+		else expect(await screen.findByText('Private')).toBeInTheDocument();
+
+		failing = false;
+		await user.click(screen.getByRole('button', { name: 'Try again' }));
+		await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+		expect(requests).toHaveLength(2);
+		expect(requests[1]).toEqual(requests[0]);
+	});
+
 	it('clears a failed create message when the slug changes', async () => {
 		const user = setupUser();
 		setup(true, true);

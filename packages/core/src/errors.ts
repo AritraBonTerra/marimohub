@@ -23,6 +23,7 @@ export const DOMAIN_ERROR_CODES = [
 	'NOT_INITIALIZED',
 	'SERVICE_UNAVAILABLE',
 	'SESSION_PERSISTENCE_REQUIRED',
+	'TEARDOWN_INCOMPLETE',
 	'PYTHON_ENV_SETUP_FAILED',
 	'RUNTIME_CAPTURE_SETUP_FAILED',
 	'RESOURCE_EXHAUSTED',
@@ -234,6 +235,16 @@ export class UnavailableError extends DomainError {
 	constructor(message = 'Service unavailable', options?: ErrorOptions) {
 		super(message, options);
 		this.name = 'UnavailableError';
+	}
+}
+
+/** The change is committed, but some sandboxes it retires are not confirmed stopped. */
+export class TeardownIncompleteError extends DomainError {
+	readonly code = 'TEARDOWN_INCOMPLETE';
+	readonly status = 503;
+	constructor(message = 'Some running sessions are still stopping.') {
+		super(message);
+		this.name = 'TeardownIncompleteError';
 	}
 }
 

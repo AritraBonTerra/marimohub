@@ -171,6 +171,7 @@ export interface CreateSessionInput {
 	mode?: SessionMode;
 	audience?: SessionAudience;
 	allow_project_integrations?: boolean;
+	public_access_state?: string;
 	/** Immutable notebook version used to start this session. */
 	source_version_id?: VersionId;
 	editor_sandbox_sharing?: EditorSandboxSharing;
@@ -551,6 +552,7 @@ export class SessionService {
 			...(input.mode && input.mode !== 'edit' ? { mode: input.mode } : {}),
 			...(input.audience === 'public' ? { audience: 'public' as const } : {}),
 			...(input.allow_project_integrations ? { allow_project_integrations: true } : {}),
+			...(input.public_access_state ? { public_access_state: input.public_access_state } : {}),
 			...(input.source_version_id ? { source_version_id: input.source_version_id } : {}),
 			...(input.editor_sandbox_sharing
 				? { editor_sandbox_sharing: input.editor_sandbox_sharing }

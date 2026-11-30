@@ -2,6 +2,7 @@ import { BoundedLruMap, weakMemo } from '@marimo-hub/core/cache';
 import {
 	AppPoolService,
 	AppPoolStore,
+	BUCKET_SCAN_CONCURRENCY,
 	DEFAULT_APP_POOL_POLICY,
 	mapWithConcurrency,
 	routeAppRetirement,
@@ -16,12 +17,13 @@ import {
 	paths,
 	NotFoundError,
 	ProjectId,
+	RECLAIM_PROVISION_GRACE_MS,
 	SessionRetirer,
 	sessionAudience,
 	sessionSandbox,
 	sessionMode,
 } from '@marimo-hub/core';
-import type { AppPoolNamespace, Bucket, Metrics } from '@marimo-hub/core';
+import type { AppPoolNamespace, Bucket, Metrics, Session } from '@marimo-hub/core';
 import type { ApiDeps } from './context';
 import { previewAppPoolPolicy } from './previewPolicy';
 
@@ -242,6 +244,72 @@ export async function sweepAppPools(
 	await sweepPublicAppPools(deps, readSessions, sweepSessions, retirer);
 }
 
+/**
+ * Retire a public session and report whether its sandbox is confirmed stopped. Safe to repeat:
+ * public sessions save nothing, so a second teardown only destroys again.
+ */
+export async function retirePublicSession(
+	sessions: ApiDeps['services']['sessions'],
+	retirer: SessionRetirer,
+	{ project_id: pid, session_id: sid, started_at }: Session,
+): Promise<boolean> {
+	const { session } = await sessions.beginTerminating(pid, sid);
+	if (session.sandbox_reclaimed_at) {
+		if (session.status === 'terminating') await sessions.markTerminated(pid, sid);
+		return true;
+	}
+	// A start that never reached running may still create its sandbox, so destroying it now
+	// proves nothing. The start cannot finish, and removes the sandbox itself.
+	if (
+		session.status === 'terminating' &&
+		!session.sandbox_url &&
+		Date.now() - Date.parse(started_at) < RECLAIM_PROVISION_GRACE_MS
+	) {
+		return false;
+	}
+	await retirer.retire(session, { captureBeforeDestroy: false });
+	const after = await sessions.getSession(pid, sid);
+	return !after.sandbox_id || !!after.sandbox_reclaimed_at;
+}
+
+/**
+ * Close a public pool to members started under another access state, so no visit reaches them.
+ * `reservations` also closes members whose start has not written its session yet.
+ * Returns false when the notebook never had this pool, so it has no sandboxes in it either.
+ */
+export async function fenceSupersededPublicApps(
+	deps: Pick<ApiDeps, 'bucket' | 'services' | 'metrics'>,
+	namespace: AppPoolNamespace,
+	pid: ProjectId,
+	nid: NotebookId,
+	readState: () => Promise<string | null>,
+	{ reservations }: { reservations: boolean },
+): Promise<boolean> {
+	const store = new AppPoolStore(deps.bucket, deps.metrics, namespace);
+	const pool = await store.read(pid, nid);
+	if (!pool) return false;
+	const open = pool.members.filter((member) => member.state !== 'retiring');
+	if (open.length === 0) return true;
+	const members = await mapWithConcurrency(open, BUCKET_SCAN_CONCURRENCY, async (member) => ({
+		id: member.session_id,
+		session: await deps.services.sessions.getSession(pid, member.session_id).catch((error) => {
+			if (error instanceof NotFoundError) return null;
+			throw error;
+		}),
+	}));
+	// Read after the sessions, so none is judged by access older than its own.
+	const state = await readState();
+	const superseded = new Set(
+		members
+			.filter(({ session }) =>
+				session ? session.public_access_state !== state : reservations || state === null,
+			)
+			.map(({ id }) => id),
+	);
+	if (superseded.size > 0) await store.invalidateMembers(pid, nid, superseded);
+	return true;
+}
+
 async function sweepPublicAppPools(
 	deps: Pick<
 		ApiDeps,
@@ -285,36 +353,32 @@ async function sweepPublicAppPools(
 				) {
 					return;
 				}
-				// Straggler check: if the gate is off, labels were added, or no live public link
-				// remains for this variant, invalidate all members so reconcile destroys them.
-				// With the deployment gate off, opted-in links run in the default pool too.
-				const linkVariant = isIntegrations
-					? 'integrations'
-					: deps.publicApps?.allowProjectIntegrations
-						? 'default'
-						: 'any';
-				const stillPublic =
-					Boolean(deps.publicApps) &&
-					(!isIntegrations || deps.publicApps!.allowProjectIntegrations) &&
-					(await deepLinks.hasPublicLinks(pid, nid, linkVariant).catch(() => false));
-				let unlabeled = false;
-				if (stillPublic) {
-					const [project, meta] = await Promise.all([
-						projects.getProject(pid, { consistency: 'validated' }).catch(() => null),
-						notebooks.getNotebookMeta(pid, nid).catch(() => null),
-					]);
-					unlabeled =
-						!!project &&
-						project.status !== 'deleted' &&
-						project.security_labels === undefined &&
-						!!meta &&
-						meta.status !== 'deleted' &&
-						!meta.preview &&
-						meta.security_labels === undefined;
-				}
-				if (!stillPublic || !unlabeled) {
-					await store.invalidateAll(pid, nid);
-				}
+				// Retire members whose access is gone: superseded, withdrawn, gated off, or labeled.
+				await fenceSupersededPublicApps(
+					deps,
+					namespace,
+					pid,
+					nid,
+					async () => {
+						if (!deps.publicApps) return null;
+						if (isIntegrations && !deps.publicApps.allowProjectIntegrations) return null;
+						const [project, meta] = await Promise.all([
+							projects.getProject(pid, { consistency: 'validated' }).catch(() => null),
+							notebooks.getNotebookMeta(pid, nid).catch(() => null),
+						]);
+						if (!project || project.status === 'deleted' || project.security_labels !== undefined)
+							return null;
+						if (
+							!meta ||
+							meta.status === 'deleted' ||
+							meta.preview ||
+							meta.security_labels !== undefined
+						)
+							return null;
+						return deepLinks.publicAccessState(pid, nid);
+					},
+					{ reservations: false },
+				);
 				const pool = new AppPoolService(
 					deps.bucket,
 					sweepSessions,
@@ -363,12 +427,7 @@ async function sweepPublicAppPools(
 							}
 							return true;
 						}
-						if (session.sandbox_reclaimed_at) return true;
-						const result = await sessions.beginTerminating(pid, session.session_id);
-						if (!result.transitioned && result.session.status === 'terminating') return false;
-						if (result.session.sandbox_reclaimed_at) return true;
-						await retirer.retire(result.session, { captureBeforeDestroy: false });
-						return !!(await sessions.getSession(pid, session.session_id)).sandbox_reclaimed_at;
+						return retirePublicSession(sessions, retirer, session);
 					},
 				});
 			} catch (error) {

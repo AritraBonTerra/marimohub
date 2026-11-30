@@ -7,7 +7,6 @@ import type { Context, MiddlewareHandler, TypedResponse } from 'hono';
 import { all } from 'better-all';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import {
-	AppPoolStore,
 	deferOrAwait,
 	previewAvailable,
 	PUBLIC_APP_POOL_NAMESPACES,
@@ -35,6 +34,7 @@ import {
 	SESSION_MODES,
 	SESSION_STATUSES,
 	PreviewSessionOriginSchema,
+	isTerminal,
 	sessionAudience,
 	sessionResourceNotebookId,
 	SessionId,
@@ -50,6 +50,7 @@ import {
 	GitSourceSchema,
 } from '@marimo-hub/core';
 import { appendJobRunFinishEvent, isTerminalRunStatus } from '@marimo-hub/core/jobs';
+import { fenceSupersededPublicApps, retirePublicSession } from './appPools';
 import type {
 	AuthorizationDecision,
 	AuthorizationPolicy,
@@ -622,13 +623,13 @@ export function sessionRetirer(deps: ApiDeps): SessionRetirer {
  * Best-effort, but every failure is logged: the lifecycle sweep reaps by
  * idle/expiry only — it has no deleted-content check, and an actively-viewed app
  * keeps extending its own deadline — so a stranded app can serve deleted content
- * indefinitely.
+ * indefinitely. Returns whether every public sandbox is confirmed stopped.
  */
 export async function retireLiveApps(
 	deps: ApiDeps,
 	pid: ProjectId,
 	scope?: (session: Session) => boolean,
-): Promise<void> {
+): Promise<boolean> {
 	let apps: Session[];
 	try {
 		apps = (await deps.services.sessions.listActiveByProject(pid)).filter(
@@ -644,76 +645,106 @@ export async function retireLiveApps(
 			project_id: pid,
 			error: describeError(err),
 		});
-		return;
+		return false;
 	}
+	return retireApps(deps, apps);
+}
+
+async function retireApps(deps: ApiDeps, apps: Session[]): Promise<boolean> {
+	const { sessions } = deps.services;
 	// Per-app, so one failure cannot strand the apps behind it.
-	await mapWithConcurrency(apps, BUCKET_SCAN_CONCURRENCY, async (s) => {
+	const stopped = await mapWithConcurrency(apps, BUCKET_SCAN_CONCURRENCY, async (s) => {
 		try {
-			const { session, transitioned } = await deps.services.sessions.beginTerminating(
-				pid,
-				s.session_id,
-			);
+			if (sessionAudience(s) === 'public')
+				return await retirePublicSession(sessions, sessionRetirer(deps), s);
+			const { session, transitioned } = await sessions.beginTerminating(s.project_id, s.session_id);
 			await sessionRetirer(deps).retire(session, { teardown: transitioned });
+			return true;
 		} catch (err) {
 			logEvent({
 				level: 'error',
 				event: 'app_retire_failed',
-				project_id: pid,
+				project_id: s.project_id,
 				session_id: s.session_id,
 				error: describeError(err),
 			});
+			return sessionAudience(s) !== 'public';
 		}
 	});
+	return stopped.every(Boolean);
 }
 
 /**
- * Invalidate public app pool assignments and destroy live public sandboxes for a
- * notebook (or whole project) without disrupting authenticated member sessions.
+ * Retire the public sandboxes of a notebook (or whole project) that its current
+ * public access does not cover, without disrupting authenticated member sessions.
+ * Returns whether all of them are confirmed stopped; repeat to retry the rest.
  */
 export async function retirePublicApps(
 	deps: ApiDeps,
 	pid: ProjectId,
 	nid?: NotebookId,
-	namespaces = PUBLIC_APP_POOL_NAMESPACES,
-): Promise<void> {
-	const notebookIds: NotebookId[] = [];
-	if (nid) {
-		notebookIds.push(nid);
-	} else {
-		const active = await deps.services.sessions.listActiveByProject(pid).catch(() => []);
-		for (const s of active) {
-			if (sessionAudience(s) === 'public' && !notebookIds.includes(s.notebook_id)) {
-				notebookIds.push(s.notebook_id);
-			}
-		}
-	}
-	await mapWithConcurrency(notebookIds, BUCKET_SCAN_CONCURRENCY, async (notebookId) => {
-		for (const namespace of namespaces) {
-			await new AppPoolStore(deps.bucket, deps.metrics, namespace)
-				.invalidateAll(pid, notebookId)
-				.catch((err) => {
-					logEvent({
-						level: 'error',
-						event: 'public_app_pool_invalidate_failed',
-						project_id: pid,
-						notebook_id: notebookId,
-						namespace,
-						error: describeError(err),
-					});
-				});
-		}
-	});
-	const matchIntegrations =
-		namespaces.length === 1 ? namespaces[0] === 'public-integrations' : undefined;
-	await retireLiveApps(
+): Promise<boolean> {
+	const notebookIds = nid
+		? [nid]
+		: await listUnstoppedPublicApps(deps, pid).then(
+				(sessions) => [...new Set(sessions.map((s) => s.notebook_id))],
+				(err) => {
+					logPublicRetireFailure(pid, null, err);
+					return null;
+				},
+			);
+	if (!notebookIds) return false;
+	const stopped = await mapWithConcurrency(notebookIds, BUCKET_SCAN_CONCURRENCY, (notebookId) =>
+		retireNotebookPublicApps(deps, pid, notebookId).catch((err) => {
+			logPublicRetireFailure(pid, notebookId, err);
+			return false;
+		}),
+	);
+	return stopped.every(Boolean);
+}
+
+async function retireNotebookPublicApps(
+	deps: ApiDeps,
+	pid: ProjectId,
+	nid: NotebookId,
+): Promise<boolean> {
+	const readState = () => deps.services.deepLinks.publicAccessState(pid, nid);
+	const fences = await Promise.allSettled(
+		PUBLIC_APP_POOL_NAMESPACES.map((namespace) =>
+			fenceSupersededPublicApps(deps, namespace, pid, nid, readState, { reservations: true }),
+		),
+	);
+	if (fences.every((fence) => fence.status === 'fulfilled' && !fence.value)) return true;
+	const sessions = await listUnstoppedPublicApps(deps, pid, nid);
+	const state = await readState();
+	const stopped = await retireApps(
 		deps,
-		pid,
+		sessions.filter(
+			(s) => (s.status !== 'running' && s.status !== 'starting') || s.public_access_state !== state,
+		),
+	);
+	const failed = fences.find((fence) => fence.status === 'rejected');
+	if (failed) throw failed.reason;
+	return stopped;
+}
+
+async function listUnstoppedPublicApps(deps: ApiDeps, pid: ProjectId, nid?: NotebookId) {
+	const sessions = await deps.services.sessions.listByProject(pid, nid);
+	return sessions.filter(
 		(s) =>
 			sessionAudience(s) === 'public' &&
-			(!nid || s.notebook_id === nid) &&
-			(matchIntegrations === undefined ||
-				Boolean(s.allow_project_integrations) === matchIntegrations),
+			(!isTerminal(s.status) || (!!s.sandbox_id && !s.sandbox_reclaimed_at)),
 	);
+}
+
+function logPublicRetireFailure(pid: ProjectId, nid: NotebookId | null, err: unknown): void {
+	logEvent({
+		level: 'error',
+		event: 'public_app_retire_failed',
+		project_id: pid,
+		notebook_id: nid,
+		error: describeError(err),
+	});
 }
 
 /**

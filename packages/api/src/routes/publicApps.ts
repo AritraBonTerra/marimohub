@@ -526,6 +526,16 @@ app.openapi(currentVisitRoute, async (c) => {
 	) {
 		return publicError(c, 404, 'NOT_FOUND', 'App link not found');
 	}
+	// A session can finish starting after its access changed, and the poll may have waited that long.
+	if (
+		session.status === 'running' &&
+		session.public_access_state !==
+			(await deps.services.deepLinks
+				.publicAccessState(claims.pid, claims.nid)
+				.catch(nullIfNotFound))
+	) {
+		return publicError(c, 404, 'NOT_FOUND', 'App link not found');
+	}
 	const status =
 		session.status === 'running'
 			? ('running' as const)
