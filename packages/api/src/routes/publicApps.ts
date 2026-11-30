@@ -261,6 +261,7 @@ const resolveRoute = createRoute({
 		),
 		404: jsonContent(PublicErrorSchema, 'App link unavailable'),
 		429: jsonContent(PublicErrorSchema, 'Rate limited'),
+		503: jsonContent(PublicErrorSchema, 'App temporarily unavailable'),
 	},
 });
 
@@ -303,6 +304,7 @@ const currentVisitRoute = createRoute({
 			'Current visit state',
 		),
 		404: jsonContent(PublicErrorSchema, 'Visit invalid or revoked'),
+		503: jsonContent(PublicErrorSchema, 'App temporarily unavailable'),
 	},
 });
 
@@ -319,6 +321,7 @@ const heartbeatVisitRoute = createRoute({
 			'Renewed visit token',
 		),
 		404: jsonContent(PublicErrorSchema, 'Visit invalid or revoked'),
+		503: jsonContent(PublicErrorSchema, 'App temporarily unavailable'),
 	},
 });
 
