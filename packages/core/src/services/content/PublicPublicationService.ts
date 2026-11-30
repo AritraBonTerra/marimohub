@@ -225,6 +225,15 @@ export class PublicPublicationService {
 			throw new ValidationError(
 				`A public publication holds at most ${PUBLIC_PUBLICATION_LIMITS.maxFiles} files`,
 			);
+		// Listed sizes refuse an oversized selection before any bytes are held in memory.
+		const listedBytes = [...expected.keys()].reduce(
+			(sum, path) => sum + (extras.get(path)?.size ?? 0),
+			0,
+		);
+		if (listedBytes > PUBLIC_PUBLICATION_LIMITS.maxTotalBytes)
+			throw new ValidationError(
+				`A public publication holds at most ${PUBLIC_PUBLICATION_LIMITS.maxTotalBytes} bytes`,
+			);
 		// Hash everything before comparing, so a changed file is a 409 even on a repeated request.
 		// Workspace limits already bound what these reads can hold at once.
 		const read = await mapWithConcurrency(sources, COPY_CONCURRENCY, async (source) => {
