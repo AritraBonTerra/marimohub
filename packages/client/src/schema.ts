@@ -1333,7 +1333,7 @@ export interface paths {
 		head?: never;
 		/**
 		 * Enable or disable public access for an app link
-		 * @description Enabling public access requires a browser session, the `deep-link.publish` permission, and a committed notebook without security labels. Every change stops the public sandboxes the notebook’s new public access does not cover, which disconnects their visitors on any of its links. A 503 `TEARDOWN_INCOMPLETE` means the change is saved but some sandboxes are still stopping. Repeat the request to retry.
+		 * @description Enabling public access requires a browser session, the `deep-link.publish` permission, a notebook without security labels, and a publication (`POST …/deep-links/publication`); a 409 means there is none yet. Every change stops the public sandboxes the notebook’s new public access does not cover, which disconnects their visitors on any of its links. A 503 `TEARDOWN_INCOMPLETE` means the change is saved but some sandboxes are still stopping. Repeat the request to retry.
 		 */
 		patch: operations['deep-links.updateAccess'];
 		trace?: never;
@@ -1350,6 +1350,46 @@ export interface paths {
 		put?: never;
 		/** Register a globally unique app slug */
 		post: operations['deep-links.register'];
+		delete?: never;
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
+	'/api/v1/projects/{pid}/notebooks/{nid}/deep-links/publish-preview': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		/**
+		 * Review what a public publication of the notebook would contain
+		 * @description Returns the committed version, its entry notebook and `pyproject.toml`, and the workspace files that may be published, with sizes and SHA-256 digests. Hidden, cache, and generated paths are never listed. Requires a browser session and the `deep-link.publish` permission.
+		 */
+		get: operations['deep-links.publishPreview'];
+		put?: never;
+		post?: never;
+		delete?: never;
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
+	'/api/v1/projects/{pid}/notebooks/{nid}/deep-links/publication': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		get?: never;
+		put?: never;
+		/**
+		 * Publish the reviewed notebook version and files for public app links
+		 * @description Copies the reviewed version and files into a new immutable publication for the notebook’s public links. A 409 means the version or a file changed since the review; the active publication is unchanged. Publishing stops every public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the publication is active but some sandboxes are still stopping. Repeating the same request retries the teardown without publishing again.
+		 */
+		post: operations['deep-links.publish'];
 		delete?: never;
 		options?: never;
 		head?: never;
@@ -4510,6 +4550,51 @@ export interface components {
 			created_by: string;
 			/** Format: date-time */
 			created_at: string;
+		};
+		PublicPublishPreview: {
+			version_id: string;
+			/** @description The Git commit of the version, for synced notebooks. */
+			commit: string | null;
+			saved_at: string;
+			entry_notebook: {
+				path: string;
+				size_bytes: number;
+				sha256: string;
+			};
+			pyproject: {
+				path: string;
+				size_bytes: number;
+				sha256: string;
+			} | null;
+			/** @description Workspace files that may be published. Local modules the entry notebook imports are preselected. */
+			files: {
+				path: string;
+				size_bytes: number;
+				sha256: string;
+				preselected: boolean;
+			}[];
+			/** @description The active publication, if any. */
+			publication: {
+				/** Format: ulid */
+				publication_id: string;
+				notebook_id: string;
+				version_id: string;
+				commit?: string;
+				entry_notebook: string;
+				files: {
+					path: string;
+					size_bytes: number;
+					sha256: string;
+				}[];
+				published_by: string;
+				/** Format: date-time */
+				published_at: string;
+			} | null;
+			limits: {
+				max_files: number;
+				max_file_bytes: number;
+				max_total_bytes: number;
+			};
 		};
 		SearchResponse: {
 			items: {
@@ -15305,6 +15390,237 @@ export interface operations {
 						/** @enum {boolean} */
 						success: true;
 						data: components['schemas']['DeepLink'];
+					};
+				};
+			};
+			/** @description Authentication required */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Access forbidden */
+			403: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Not found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Request body too large */
+			413: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Validation error */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Internal server error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Service unavailable */
+			503: {
+				headers: {
+					/** @description Seconds to wait before retrying. */
+					'Retry-After': string;
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+		};
+	};
+	'deep-links.publishPreview': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path: {
+				pid: string;
+				nid: string;
+			};
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description Publication preview */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: true;
+						data: components['schemas']['PublicPublishPreview'];
+					};
+				};
+			};
+			/** @description Authentication required */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Access forbidden */
+			403: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Not found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Request body too large */
+			413: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Validation error */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Internal server error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Service unavailable */
+			503: {
+				headers: {
+					/** @description Seconds to wait before retrying. */
+					'Retry-After': string;
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+		};
+	};
+	'deep-links.publish': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path: {
+				pid: string;
+				nid: string;
+			};
+			cookie?: never;
+		};
+		requestBody: {
+			content: {
+				'application/json': {
+					version_id: string;
+					/**
+					 * @description The extra workspace files to publish, exactly as reviewed. The entry notebook and `pyproject.toml` are always published.
+					 * @default []
+					 */
+					files?: {
+						path: string;
+						sha256: string;
+					}[];
+				};
+			};
+		};
+		responses: {
+			/** @description Active publication */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: true;
+						data: {
+							/** Format: ulid */
+							publication_id: string;
+							notebook_id: string;
+							version_id: string;
+							commit?: string;
+							entry_notebook: string;
+							files: {
+								path: string;
+								size_bytes: number;
+								sha256: string;
+							}[];
+							published_by: string;
+							/** Format: date-time */
+							published_at: string;
+						};
 					};
 				};
 			};

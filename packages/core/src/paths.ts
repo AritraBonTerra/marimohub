@@ -43,6 +43,11 @@ export interface NotebookPaths {
 	thumbnailImage: (id: string) => string;
 	deepLinksPrefix: string;
 	deepLinkIndex: (slug: string) => string;
+	/** CAS head naming the notebook's one approved public publication. */
+	publicPublication: string;
+	publicPublicationsPrefix: string;
+	/** An immutable approved publication: its manifest and staged copies of its files. */
+	publicPublicationRecord: (publicationId: string) => PublicPublicationPaths;
 	/** Base directory: `projects/{pid}/notebooks/{nid}` */
 	base: string;
 	meta: string;
@@ -76,6 +81,13 @@ export interface NotebookPaths {
 	jobIndexPrefix: string;
 	jobIndex: (createdAt: string, jobId: JobId) => string;
 	job: (jobId: JobId) => JobPaths;
+}
+
+export interface PublicPublicationPaths {
+	base: string;
+	manifest: string;
+	filesPrefix: string;
+	file: (rel: string) => string;
 }
 
 export interface JobRunPaths {
@@ -248,6 +260,17 @@ function notebookPaths(projectBase: string, nid: NotebookId): NotebookPaths {
 		jobsPrefix: `${base}/jobs/`,
 		deepLinksPrefix: `${base}/deep-links/`,
 		deepLinkIndex: (slug: string) => `${base}/deep-links/${slug}.json`,
+		publicPublication: `${base}/public-publication.json`,
+		publicPublicationsPrefix: `${base}/public-publications/`,
+		publicPublicationRecord: (publicationId: string) => {
+			const publicationBase = `${base}/public-publications/${publicationId}`;
+			return {
+				base: `${publicationBase}/`,
+				manifest: `${publicationBase}/manifest.json`,
+				filesPrefix: `${publicationBase}/files/`,
+				file: (rel: string) => `${publicationBase}/files/${rel}`,
+			};
+		},
 		jobIndexPrefix: `${base}/job-index/`,
 		jobIndex: (createdAt: string, jobId: JobId) => `${base}/job-index/${createdAt}_${jobId}.json`,
 		job: (jobId: JobId) => jobPaths(base, jobId),

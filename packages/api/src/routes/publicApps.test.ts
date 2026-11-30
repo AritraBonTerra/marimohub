@@ -3,6 +3,7 @@ import {
 	ALL_APP_POOL_NAMESPACES,
 	AppPoolStore,
 	createServices,
+	paths,
 	DEFAULT_APP_POOL_POLICY,
 	Millis,
 	ProxyExposure,
@@ -63,6 +64,13 @@ async function setupProjectAndNotebook() {
 	const notebook = await services.notebooks.createNotebook(
 		project.id,
 		{ title: 'Sales Dashboard', description: '', code: 'import marimo' },
+		ACTOR,
+	);
+	const { version_id } = await services.publicPublications.preview(project.id, notebook.id);
+	await services.publicPublications.publish(
+		project.id,
+		notebook.id,
+		{ version_id, files: [] },
 		ACTOR,
 	);
 	return { bucket, services, project, notebook };
@@ -853,6 +861,25 @@ describe('Public access changes', () => {
 				ACTOR,
 			);
 		const live = () => services.sessions.listActivePublicApps();
+		let added = 0;
+		/** A publish request that differs from the active publication, so it is not a no-op. */
+		const changedPublication = async () => {
+			const path = `data/${++added}.csv`;
+			await bucket.put(
+				paths.project(project.id).notebook(notebook.id).workspaceFile(path),
+				new TextEncoder().encode('a,b\n'),
+			);
+			const preview = await expectOk<{
+				version_id: string;
+				files: { path: string; sha256: string }[];
+			}>(await client.request('GET', `${base}/deep-links/publish-preview`));
+			return {
+				version_id: preview.version_id,
+				files: preview.files
+					.filter((file) => file.path === path)
+					.map(({ sha256 }) => ({ path, sha256 })),
+			};
+		};
 		return {
 			...tracked,
 			bucket,
@@ -867,6 +894,7 @@ describe('Public access changes', () => {
 			heartbeat,
 			commitPrivate,
 			live,
+			changedPublication,
 		};
 	}
 
@@ -918,6 +946,59 @@ describe('Public access changes', () => {
 			expect((await openVisit(t.client, 'one')).status).toBe('running');
 		},
 	);
+
+	it('republishing stops every public sandbox and keeps integrations in their own pool', async () => {
+		const t = await setup();
+		const visits = [await openVisit(t.client, 'one'), await openVisit(t.client, 'two')];
+		const before = await t.live();
+		const state = await t.services.deepLinks.publicAccessState(t.project.id, t.notebook.id);
+
+		await expectOk(
+			await t.client.request(
+				'POST',
+				`${t.base}/deep-links/publication`,
+				await t.changedPublication(),
+			),
+		);
+
+		expect(await t.services.deepLinks.publicAccessState(t.project.id, t.notebook.id)).not.toBe(
+			state,
+		);
+		expect(t.destroyed).toEqual(new Set(before.map((session) => session.sandbox_id)));
+		expect(await t.live()).toEqual([]);
+		for (const visit of visits) expect(await t.heartbeat(visit.visit_token)).toBe(404);
+		await openVisit(t.client, 'one');
+		await openVisit(t.client, 'two');
+		const reopened = await t.live();
+		expect(
+			reopened.map((session) => [
+				sessionAppPoolNamespace(session),
+				Boolean(session.allow_project_integrations),
+			]),
+		).toEqual(
+			expect.arrayContaining([
+				['public', false],
+				['public-integrations', true],
+			]),
+		);
+		expect(reopened).toHaveLength(2);
+	});
+
+	it('reports a failed teardown after republishing, and repeating the request finishes it', async () => {
+		const t = await setup();
+		await openVisit(t.client, 'one');
+		const body = await t.changedPublication();
+		t.state.failDestroy = true;
+		const failed = await t.client.request('POST', `${t.base}/deep-links/publication`, body);
+		expect(failed.status).toBe(503);
+		expect(await failed.json()).toMatchObject({ error: { code: 'TEARDOWN_INCOMPLETE' } });
+		const state = await t.services.deepLinks.publicAccessState(t.project.id, t.notebook.id);
+		t.state.failDestroy = false;
+		await expectOk(await t.client.request('POST', `${t.base}/deep-links/publication`, body));
+		expect(await t.live()).toEqual([]);
+		// The retry finished teardown without publishing again.
+		expect(await t.services.deepLinks.publicAccessState(t.project.id, t.notebook.id)).toBe(state);
+	});
 
 	it.each(['private', 'removed'] as const)(
 		'reports a failed teardown of a link made %s, and repeating the request finishes it',
@@ -1162,5 +1243,150 @@ describe('Public access changes', () => {
 		await expectOk(await t.remove('opted'));
 		expect(t.destroyed).toEqual(new Set([session.sandbox_id]));
 		expect(await t.live()).toEqual([]);
+	});
+});
+
+describe('Public publications', () => {
+	async function setup() {
+		const bucket = await createInitializedBucket();
+		const services = createServices(bucket);
+		const project = await services.projects.createProject({ name: 'Pub', description: '' }, ACTOR);
+		const notebook = await services.notebooks.createNotebook(
+			project.id,
+			{ title: 'Dash', description: '', code: 'import marimo\nimport helpers\n' },
+			ACTOR,
+		);
+		const nb = paths.project(project.id).notebook(notebook.id);
+		const encoder = new TextEncoder();
+		await bucket.put(nb.workspaceFile('helpers.py'), encoder.encode('from lib import util\n'));
+		await bucket.put(nb.workspaceFile('lib/util.py'), encoder.encode('X = 1\n'));
+		await bucket.put(nb.workspaceFile('data.csv'), encoder.encode('a,b\n'));
+		await bucket.put(nb.workspaceFile('.env'), encoder.encode('SECRET=1\n'));
+		await bucket.put(nb.workspaceFile('__pycache__/helpers.pyc'), encoder.encode('x'));
+		const client = createTestApi({ bucket, deps: { publicApps: makePublicConfig() } });
+		const base = `/projects/${project.id}/notebooks/${notebook.id}/deep-links`;
+		return { bucket, services, project, notebook, nb, client, base };
+	}
+
+	type Preview = {
+		version_id: string;
+		files: { path: string; sha256: string; size_bytes: number; preselected: boolean }[];
+	};
+
+	it('publishes the reviewed preselection and serves it in later previews', async () => {
+		const { client, base } = await setup();
+		const preview = await expectOk<Preview>(await client.request('GET', `${base}/publish-preview`));
+		expect(preview.files.map(({ path, preselected }) => [path, preselected])).toEqual([
+			['data.csv', false],
+			['helpers.py', true],
+			['lib/util.py', true],
+		]);
+		const files = preview.files
+			.filter((file) => file.preselected)
+			.map(({ path, sha256 }) => ({ path, sha256 }));
+		const publication = await expectOk<{ publication_id: string; files: { path: string }[] }>(
+			await client.request('POST', `${base}/publication`, {
+				version_id: preview.version_id,
+				files,
+			}),
+		);
+		expect(publication.files.map((file) => file.path).sort()).toEqual([
+			'helpers.py',
+			'lib/util.py',
+			'notebook.py',
+			'pyproject.toml',
+		]);
+		expect(
+			await expectOk<{ publication: { publication_id: string } }>(
+				await client.request('GET', `${base}/publish-preview`),
+			),
+		).toMatchObject({ publication: { publication_id: publication.publication_id } });
+	});
+
+	it('refuses to make a link public before the notebook is published', async () => {
+		const { client, base } = await setup();
+		const link = await expectOk<DeepLink>(await client.request('POST', base, { slug: 'dash' }));
+		const refused = await client.request('PATCH', `${base}/dash`, {
+			registration_id: link.registration_id,
+			access: { mode: 'public' },
+		});
+		expect(refused.status).toBe(409);
+		expect(await refused.json()).toMatchObject({
+			error: { message: expect.stringContaining('Publish the notebook') },
+		});
+	});
+
+	it.each([
+		['a hidden file', { path: '.env' }, 422],
+		['a cache file', { path: '__pycache__/helpers.pyc' }, 422],
+		['a traversal path', { path: '../helpers.py' }, 422],
+		['a drifted hash', { path: 'helpers.py', sha256: '0'.repeat(64) }, 409],
+	] as const)('refuses %s', async (_, file, status) => {
+		const { client, base, services, project, notebook } = await setup();
+		const { version_id } = await expectOk<Preview>(
+			await client.request('GET', `${base}/publish-preview`),
+		);
+		await expectError(
+			await client.request('POST', `${base}/publication`, {
+				version_id,
+				files: [{ sha256: 'a'.repeat(64), ...file }],
+			}),
+			status,
+		);
+		expect(await services.publicPublications.current(project.id, notebook.id)).toBeNull();
+	});
+
+	it('refuses over a token, with the gate off, while moving, or with security labels', async () => {
+		const { bucket, client, base, services, project, notebook, nb } = await setup();
+		const { version_id } = await expectOk<Preview>(
+			await client.request('GET', `${base}/publish-preview`),
+		);
+		const publish = (api = client) =>
+			api.request('POST', `${base}/publication`, { version_id, files: [] });
+
+		const gateOff = createTestApi({ bucket });
+		await expectError(await publish(gateOff), 422);
+		const token = createTestApi({
+			bucket,
+			deps: {
+				publicApps: makePublicConfig(),
+				authenticator: {
+					authenticate: async () => ({
+						id: ACTOR,
+						email: 'actor@test.local',
+						credential: { kind: 'personal-access-token' },
+					}),
+				},
+			},
+		});
+		await expectError(await publish(token), 403);
+
+		const meta = await (await bucket.get(nb.meta))!.json<Record<string, unknown>>();
+		await bucket.put(nb.meta, JSON.stringify({ ...meta, move_id: 'move-1' }));
+		const moving = await publish();
+		expect(moving.status).toBe(409);
+		expect(await moving.json()).toMatchObject({ error: { code: 'MOVE_IN_PROGRESS' } });
+		await bucket.put(nb.meta, JSON.stringify(meta));
+
+		const labeled = createTestApi({
+			bucket,
+			deps: {
+				publicApps: makePublicConfig(),
+				resourceSecurity: localResourceSecurity(
+					['public', 'internal', 'restricted'],
+					makeSubjectContext({ classification: 'restricted', compartments: ['finance'] }),
+				),
+				policy: { superAdmins: [`${ACTOR}@example.com`] },
+			},
+		});
+		await expectOk(
+			await labeled.request(
+				'PUT',
+				`/projects/${project.id}/notebooks/${notebook.id}/security-labels`,
+				{ classification: 'restricted', compartments: ['finance'] },
+			),
+		);
+		await expectError(await publish(labeled), 409);
+		expect(await services.publicPublications.current(project.id, notebook.id)).toBeNull();
 	});
 });

@@ -157,8 +157,17 @@ individual app links publicly accessible without sign-in.
    to allow managers to opt individual public links into **project-scoped**
    integrations (such as read-only database connections or custom environment
    variables).
-3. Open **Share notebook → App links**, create a link, and select **Make public**
-   from an interactive browser session.
+3. Publish the notebook for public links from an interactive browser session
+   (`GET …/deep-links/publish-preview`, then `POST …/deep-links/publication`).
+   Review the committed version and choose the workspace files to include. The
+   entry notebook and `pyproject.toml` are always included. Local modules the
+   notebook imports are preselected; other files are not. Hidden files (such as
+   `.env` and `.git`), caches, and generated files can never be published.
+4. Open **Share notebook → App links**, create a link, and select **Make public**.
+
+All public links of a notebook share one publication. Publishing again replaces
+it and stops the notebook's public sandboxes, so visitors reopen the app. Making
+the last link private keeps the publication.
 
 Key isolation guarantees:
 

@@ -26,7 +26,8 @@ const systemRecords = [
 ];
 
 const notebookRecords = [
-	/^(meta|preview-runtime|source|fs_snapshot|integration_sync_token|workspace_mutation_claim|thumbnail)\.json$/,
+	/^(meta|preview-runtime|source|fs_snapshot|integration_sync_token|workspace_mutation_claim|thumbnail|public-publication)\.json$/,
+	/^public-publications\/[^/]+\/manifest\.json$/,
 	/^(thumbnail-attempts|deep-links|job-index)\/[^/]+\.json$/,
 	/^versions\/[^/]+\/(version|workspace-manifest)\.json$/,
 	/^proposals\/[^/]+\/(proposal|publication)\.json$/,
@@ -40,6 +41,7 @@ const notebookRecords = [
 const notebookArtifacts = [
 	/^README\.md$/,
 	/^workspace\/.+$/,
+	/^public-publications\/[^/]+\/files\/.+$/,
 	/^thumbnails\/[^/]+\.png$/,
 	/^proposals\/[^/]+\/changes\/[^/]+$/,
 	/^versions\/[^/]+\/(notebook\.py|pyproject\.toml|workspace\.zip|notebook\.html|session\.json)$/,
