@@ -286,6 +286,39 @@ describe('AppLinksDialog', () => {
 		expect(requests[1]).toEqual(requests[0]);
 	});
 
+	it('does not retry over a later change by another manager', async () => {
+		const user = setupUser();
+		const requests: string[] = [];
+		let links = [{ ...saved, access: { mode: 'public' } }];
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				if (init?.method === 'PATCH') {
+					requests.push(String(input));
+					links = [{ ...saved, access: { mode: 'inherit' } }];
+					return jsonError(
+						'TEARDOWN_INCOMPLETE',
+						'Public access is off. Some running sessions are still stopping.',
+						503,
+					);
+				}
+				return ok(String(input).includes('/deep-links') ? links : []);
+			}),
+		);
+		renderWithClient(
+			<AppLinksDialog projectId="proj-1" notebookId="nb-1" canManage onClose={() => {}} />,
+			{ toaster: true },
+		);
+		await user.click(await screen.findByRole('button', { name: 'Make private' }));
+		await user.click(await screen.findByRole('button', { name: 'Make private' }));
+		await screen.findByRole('alert');
+
+		links = [{ ...saved, access: { mode: 'public' } }];
+		await user.click(screen.getByRole('button', { name: 'Try again' }));
+		await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+		expect(requests).toHaveLength(1);
+	});
+
 	it('clears a failed create message when the slug changes', async () => {
 		const user = setupUser();
 		setup(true, true);

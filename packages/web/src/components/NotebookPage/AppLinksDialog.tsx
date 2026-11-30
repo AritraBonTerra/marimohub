@@ -97,6 +97,25 @@ export function AppLinksDialog({
 	const valid = DeepLinkSlugSchema.safeParse(canonicalSlug).success;
 	const removeLink = (link: { slug: string; registration_id: string }) =>
 		release.mutate(link, { onSuccess: () => toast.success('App link removed') });
+	const retryAccessChange = async () => {
+		const request = updateAccess.variables;
+		if (!request) return;
+		// Another manager may have changed the link since; retrying must not undo that.
+		const current = (await links.refetch()).data?.find((link) => link.slug === request.slug);
+		const unchanged =
+			current?.registration_id === request.registration_id &&
+			current.access.mode === request.access.mode &&
+			(request.access.mode === 'inherit' ||
+				(current.access.allow_project_integrations === true) ===
+					(request.access.allow_project_integrations === true));
+		if (!unchanged) {
+			updateAccess.reset();
+			return;
+		}
+		updateAccess.mutate(request, {
+			onSuccess: () => toast.success('Running sessions stopped'),
+		});
+	};
 	const pending = register.isPending || release.isPending || updateAccess.isPending;
 
 	return (
@@ -216,14 +235,7 @@ export function AppLinksDialog({
 						</p>
 					)}
 					{updateAccess.isError && (
-						<ChangeError
-							error={updateAccess.error}
-							onRetry={() =>
-								updateAccess.mutate(updateAccess.variables, {
-									onSuccess: () => toast.success('Running sessions stopped'),
-								})
-							}
-						/>
+						<ChangeError error={updateAccess.error} onRetry={() => void retryAccessChange()} />
 					)}
 					{release.isError && (
 						<ChangeError error={release.error} onRetry={() => removeLink(release.variables)} />

@@ -2768,6 +2768,10 @@ async function startNotebookSessionOnce(
 							)
 						: await create();
 				observer.tag('session_id', session.session_id);
+				// Revocation lists session records, so one that ran before this record existed missed
+				// it. Rechecking after publishing means either revocation sees this start or it sees
+				// the new access and unwinds.
+				if (publicAccess) await assertPublicAccessCurrent();
 				prefetchWorkspace();
 			})
 			.step('admission', {

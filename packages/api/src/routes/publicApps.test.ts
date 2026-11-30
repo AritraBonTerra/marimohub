@@ -961,6 +961,25 @@ describe('Public access changes', () => {
 		expect(await t.heartbeat(reopened.visit_token)).toBe(200);
 	});
 
+	it('a start whose record follows the change unwinds before provisioning', async () => {
+		const t = await setup();
+		t.state.exposeGate = new Promise(() => {});
+		const sessions = t.client.deps.services.sessions;
+		const create = sessions.createSessionWithEtag.bind(sessions);
+		vi.spyOn(sessions, 'createSessionWithEtag').mockImplementationOnce(async (...args) => {
+			// No record exists yet, so this change finds nothing to wait for.
+			await expectOk(await t.setAccess('two', { mode: 'inherit' }));
+			return create(...args);
+		});
+		const started = await t.client.app.request('/api/public/v1/visits', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ slug: 'one' }),
+		});
+		expect(started.ok).toBe(false);
+		expect(await t.live()).toEqual([]);
+	});
+
 	it('a poll that outlasts the change does not hand out the session', async () => {
 		const t = await setup();
 		const gate = Promise.withResolvers<void>();
