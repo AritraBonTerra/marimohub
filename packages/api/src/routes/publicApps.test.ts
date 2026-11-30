@@ -988,6 +988,24 @@ describe('Public access changes', () => {
 		expect(await t.heartbeat(visit.visit_token)).toBe(404);
 	});
 
+	it('a poll does not keep a visitor waiting on a start the change has not fenced yet', async () => {
+		const t = await setup();
+		t.state.exposeGate = new Promise(() => {});
+		void t.client.app.request('/api/public/v1/visits', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ slug: 'one' }),
+		});
+		await vi.waitFor(async () => expect(await t.live()).toHaveLength(1));
+		const waiting = await openVisit(t.client, 'one');
+		expect(waiting.status).toBe('starting');
+		await t.commitPrivate('two');
+		const poll = await t.client.app.request('/api/public/v1/visits/current', {
+			headers: { [PUBLIC_VISIT_TOKEN_HEADER]: waiting.visit_token },
+		});
+		expect(poll.status).toBe(404);
+	});
+
 	it('a poll that outlasts the change does not hand out the session', async () => {
 		const t = await setup();
 		const gate = Promise.withResolvers<void>();

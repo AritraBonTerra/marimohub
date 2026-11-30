@@ -174,9 +174,10 @@ Key isolation guarantees:
   project until its public sandboxes have stopped and their pools are cleaned up.
   The move then makes its public links private.
 - **Revocation and removal.** Making a link public or private, changing its
-  integrations, or removing it takes effect at once. It also stops every public
-  sandbox of the notebook. Visitors of the notebook's other public links see that
-  their session ended and can reopen the app. If a sandbox is not confirmed stopped,
+  integrations, or removing it takes effect at once. It also stops the notebook's
+  public sandboxes that the new public access does not cover, which is normally all
+  of them: each change mints or removes a grant. Visitors of the notebook's other
+  public links see that their session ended and can reopen the app. If a sandbox is not confirmed stopped,
   the change is still saved and the request fails with `503 TEARDOWN_INCOMPLETE`.
   Repeat the request to retry. The hub also keeps retrying.
   Disabling public access works even if `MARIMOHUB_PUBLIC_APP_LINKS` is turned

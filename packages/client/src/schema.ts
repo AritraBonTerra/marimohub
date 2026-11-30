@@ -1326,14 +1326,14 @@ export interface paths {
 		post?: never;
 		/**
 		 * Release an app slug for immediate reuse
-		 * @description Releases the slug only when the notebook and registration ID match. The slug is immediately available for reuse. Old shared URLs can then open another notebook. Authenticated app sessions and notebook permissions stay unchanged. Removing a public link disconnects the visitors of all the notebook’s public links and stops its public sandboxes. A 503 `TEARDOWN_INCOMPLETE` means the link is removed but some sandboxes are still stopping. Repeat the request to retry.
+		 * @description Releases the slug only when the notebook and registration ID match. The slug is immediately available for reuse. Old shared URLs can then open another notebook. Authenticated app sessions and notebook permissions stay unchanged. Removing a public link stops the public sandboxes the notebook’s remaining public access does not cover, which disconnects their visitors on any of its links. A 503 `TEARDOWN_INCOMPLETE` means the link is removed but some sandboxes are still stopping. Repeat the request to retry.
 		 */
 		delete: operations['deep-links.release'];
 		options?: never;
 		head?: never;
 		/**
 		 * Enable or disable public access for an app link
-		 * @description Enabling public access requires a browser session, the `deep-link.publish` permission, and a committed notebook without security labels. Every change disconnects the visitors of all the notebook’s public links and stops its public sandboxes. A 503 `TEARDOWN_INCOMPLETE` means the change is saved but some sandboxes are still stopping. Repeat the request to retry.
+		 * @description Enabling public access requires a browser session, the `deep-link.publish` permission, and a committed notebook without security labels. Every change stops the public sandboxes the notebook’s new public access does not cover, which disconnects their visitors on any of its links. A 503 `TEARDOWN_INCOMPLETE` means the change is saved but some sandboxes are still stopping. Repeat the request to retry.
 		 */
 		patch: operations['deep-links.updateAccess'];
 		trace?: never;

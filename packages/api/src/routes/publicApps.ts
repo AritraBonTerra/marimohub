@@ -538,8 +538,12 @@ app.openapi(currentVisitRoute, async (c) => {
 	) {
 		return publicError(c, 404, 'NOT_FOUND', 'App link not found');
 	}
-	// A session can finish starting after its access changed, and the poll may have waited that long.
-	if (session.status === 'running' && (await startedUnderOtherAccess(deps, claims, session))) {
+	// Teardown may not have reached a session started under earlier access, and a poll can outlast
+	// the change.
+	if (
+		(session.status === 'running' || session.status === 'starting') &&
+		(await startedUnderOtherAccess(deps, claims, session))
+	) {
 		return publicError(c, 404, 'NOT_FOUND', 'App link not found');
 	}
 	const status =
