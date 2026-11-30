@@ -112,9 +112,15 @@ export class PublicPublicationService {
 			PublicPublicationManifestSchema,
 			nb.publicPublicationRecord(head.publication_id).manifest,
 		);
-		return manifest?.publication_id === head.publication_id && manifest.notebook_id === notebookId
-			? manifest
-			: null;
+		if (manifest?.publication_id !== head.publication_id || manifest.notebook_id !== notebookId)
+			return null;
+		// Only this service writes manifests, but a launch must not trust one it could not have written.
+		const listed = manifest.files.map((file) => file.path);
+		const wellFormed =
+			new Set(listed).size === listed.length &&
+			listed.includes(manifest.entry_notebook) &&
+			listed.every((path) => publicPublicationPathProblem(path) === null);
+		return wellFormed ? manifest : null;
 	}
 
 	private async manifest(

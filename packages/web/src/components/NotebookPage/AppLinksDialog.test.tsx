@@ -465,6 +465,7 @@ describe('AppLinksDialog publication review', () => {
 		publication = null as typeof published | null,
 		links = [saved] as { slug: string; registration_id: string; access?: object }[],
 		drift = false,
+		publicationFails = false,
 	} = {}) {
 		const posts: unknown[] = [];
 		const patches: unknown[] = [];
@@ -490,7 +491,10 @@ describe('AppLinksDialog publication review', () => {
 					}
 					return ok(published);
 				}
-				if (pathname.endsWith('/deep-links/publication')) return ok(publication);
+				if (pathname.endsWith('/deep-links/publication'))
+					return publicationFails
+						? jsonError('SERVICE_UNAVAILABLE', 'Unavailable', 503)
+						: ok(publication);
 				if (pathname.endsWith('/deep-links/publish-preview'))
 					return ok(previewFor(hash(++previews === 1 ? 'a' : 'b')));
 				if (method === 'PATCH') {
@@ -548,6 +552,20 @@ describe('AppLinksDialog publication review', () => {
 				},
 			]),
 		);
+	});
+
+	it('offers to publish when a link is public but nothing is published', async () => {
+		const user = setupUser();
+		setup({ links: [{ ...saved, access: { mode: 'public' } }] });
+		await user.click(await screen.findByRole('button', { name: 'Publish' }));
+		expect(await screen.findByRole('checkbox', { name: 'helpers.py' })).toBeChecked();
+	});
+
+	it('keeps Make public unavailable until the publication is known', async () => {
+		const user = setupUser();
+		setup({ publicationFails: true });
+		await user.click(await screen.findByRole('button', { name: 'Reload publication' }));
+		expect(screen.getByRole('button', { name: 'Make public' })).toBeDisabled();
 	});
 
 	it('offers to publish a newer version and warns about integrations and visitors', async () => {

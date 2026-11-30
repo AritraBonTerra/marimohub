@@ -2242,6 +2242,8 @@ async function startNotebookSessionOnce(
 			reusable = await finalizeSurfaces(reusable, { includeEager: recoveredStartup });
 			// Probing and surface startup can overlap a stop or an authorization update.
 			if (mode === 'edit') reusable = await revalidateEditorReuse(reusable);
+			// A republish during the probe must not hand out the superseded sandbox.
+			if (publicAccess) await assertPublicAccessCurrent();
 			const response = toSessionResponse(reusable, reusableGrants, deps.theme?.session_links);
 			return {
 				...(body?.replace_app_session_id ? withoutConnectionUrls(response) : response),

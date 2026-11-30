@@ -7,6 +7,7 @@ import {
 	DEFAULT_APP_POOL_POLICY,
 	Millis,
 	ProxyExposure,
+	PublicPublicationManifestSchema,
 	sessionAppPoolNamespace,
 	sessionAudience,
 	SubdomainExposure,
@@ -1653,24 +1654,37 @@ describe('Public launches', () => {
 		expect(next.files.has('data/approved.csv')).toBe(false);
 	});
 
-	it.each(['missing', 'corrupt'] as const)('fails closed when the manifest is %s', async (kind) => {
-		const t = await setup();
-		const head = await readHead(t);
-		const manifest = t.nb.publicPublicationRecord(head.publication_id).manifest;
-		if (kind === 'missing') await t.bucket.delete(manifest);
-		else await t.bucket.put(manifest, '{"schema_version":1}');
+	it.each(['missing', 'corrupt', 'without its entry', 'listing a hidden file'] as const)(
+		'fails closed when the manifest is %s',
+		async (kind) => {
+			const t = await setup();
+			const head = await readHead(t);
+			const manifest = t.nb.publicPublicationRecord(head.publication_id).manifest;
+			if (kind === 'missing') await t.bucket.delete(manifest);
+			else if (kind === 'corrupt') await t.bucket.put(manifest, '{"schema_version":1}');
+			else {
+				const stored = PublicPublicationManifestSchema.parse(
+					JSON.parse(await (await t.bucket.get(manifest))!.text()),
+				);
+				const files =
+					kind === 'without its entry'
+						? []
+						: [...stored.files, { path: '.env', size_bytes: 1, sha256: '0'.repeat(64) }];
+				await t.bucket.put(manifest, JSON.stringify({ ...stored, files }));
+			}
 
-		expect((await t.client.app.request('/api/public/v1/apps/dash')).status).toBe(404);
-		await expectError(
-			await t.client.app.request('/api/public/v1/visits', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ slug: 'dash' }),
-			}),
-			404,
-		);
-		expect(await t.live()).toEqual([]);
-	});
+			expect((await t.client.app.request('/api/public/v1/apps/dash')).status).toBe(404);
+			await expectError(
+				await t.client.app.request('/api/public/v1/visits', {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ slug: 'dash' }),
+				}),
+				404,
+			);
+			expect(await t.live()).toEqual([]);
+		},
+	);
 
 	it('leaves member app launches on the current version and workspace', async () => {
 		const t = await setup();

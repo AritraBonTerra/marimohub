@@ -365,7 +365,10 @@ export function AppLinksDialog({
 											<Button
 												variant="ghost"
 												size="sm"
-												isDisabled={pending || (!isPublic && hasSecurityLabels)}
+												// Making a link public depends on whether a publication exists.
+												isDisabled={
+													pending || (!isPublic && (hasSecurityLabels || publication === undefined))
+												}
 												onPress={() => {
 													updateAccess.reset();
 													release.reset();
@@ -436,6 +439,20 @@ export function AppLinksDialog({
 										</div>
 									)}
 								</>
+							) : currentLinks?.some((link) => link.access?.mode === 'public') ? (
+								<div className="flex flex-wrap items-center gap-2">
+									<span className="text-muted-foreground">
+										Public links stay unavailable until you publish a reviewed version.
+									</span>
+									<Button
+										variant="default"
+										size="sm"
+										isDisabled={pending}
+										onPress={() => setReview({})}
+									>
+										Publish
+									</Button>
+								</div>
 							) : (
 								<p className="text-muted-foreground">
 									Not published yet. Making a link public first asks you to review exactly which
@@ -443,6 +460,14 @@ export function AppLinksDialog({
 								</p>
 							)}
 						</div>
+					)}
+					{publicationQuery.isError && (
+						<p role="alert" className="text-sm text-destructive">
+							The publication could not be loaded.{' '}
+							<Button variant="ghost" onPress={() => void publicationQuery.refetch()}>
+								Reload publication
+							</Button>
+						</p>
 					)}
 					{canManage && publicLinksAvailable && hasSecurityLabels && (
 						<p className="text-xs text-muted-foreground">
