@@ -294,7 +294,10 @@ anything else — clearing labels, changing the classification, dropping a
 compartment — is a **lower**, a separately audited action. A notebook override
 is evaluated in addition to the project labels, so it can only add
 restrictions. The responses carry an `ETag`; send it back as `If-Match` to
-reject a concurrent change with `412`.
+reject a concurrent change with `412`. Setting labels makes the resource's public app
+links private and stops their sandboxes. A `503 TEARDOWN_INCOMPLETE` means the
+labels are saved but some sandboxes are still stopping; maintenance keeps
+retrying, so the request does not need to be repeated.
 
 Notebook duplication preserves the source notebook's security labels in the initial metadata and catalog entry.
 The copy requires the same resource clearance as the original.

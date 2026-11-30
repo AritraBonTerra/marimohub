@@ -10,6 +10,12 @@ export interface AppPoolPolicy {
 	idleMs: number;
 	/** Window for coalescing durable heartbeat renewals into one pool write. Default: one second. */
 	heartbeatBatchMs?: number;
+	/**
+	 * New visits join a member only this long after it was created, so nobody arrives just before a
+	 * fixed lifetime ends it. Its existing visits continue, and it no longer counts toward
+	 * `maxSessionsPerVersion`.
+	 */
+	admissionWindowMs?: number;
 }
 
 export const DEFAULT_APP_POOL_POLICY: AppPoolPolicy = {
@@ -187,7 +193,11 @@ export function routeApp(
 	}
 	const counts = appOccupancyBySession(next);
 	const occupancy = (member: AppPoolMember) => counts.get(member.session_id) ?? 0;
-	const eligible = currentVersionMembers(next, input.versionId, input.now);
+	const eligible = currentVersionMembers(next, input.versionId, input.now).filter(
+		(member) =>
+			policy.admissionWindowMs === undefined ||
+			input.now < member.created_at + policy.admissionWindowMs,
+	);
 	const available = eligible
 		.filter(
 			(member) =>

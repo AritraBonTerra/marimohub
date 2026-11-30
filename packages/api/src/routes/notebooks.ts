@@ -4,6 +4,7 @@ import { createRoute, z } from '@hono/zod-openapi';
 import type { Context } from 'hono';
 import { zipSync } from 'fflate';
 import {
+	TeardownIncompleteError,
 	applyGitSourceUpdate,
 	assertSyncedSource,
 	BadRequestError,
@@ -1651,7 +1652,12 @@ async function mutateNotebookSecurityLabels(
 	);
 	if (labels !== undefined) {
 		await deps.services.deepLinks.downgradeNotebookPublicLinks(pid, nid);
-		await retirePublicApps(deps, pid, nid);
+		// The labels are saved and the maintenance sweep keeps retiring their public sandboxes.
+		if (!(await retirePublicApps(deps, pid, nid))) {
+			throw new TeardownIncompleteError(
+				'The labels are saved. Some running public sessions are still stopping.',
+			);
+		}
 	}
 	c.header('ETag', etagFor(meta.updated_at));
 	return c.json({ success: true, data: toPublicNotebookMeta(meta) }, 200);

@@ -29,6 +29,7 @@ import {
 } from '@marimo-hub/core/testing';
 import type { ApiDeps, PublicAppsConfig } from '../context';
 import { createInitializedBucket, createTestApi, expectError, expectOk } from '../testing';
+import type { TestApiOptions } from '../testing';
 import { PUBLIC_VISIT_COOKIE_NAME, PUBLIC_VISIT_TOKEN_HEADER } from './publicApps';
 import {
 	CLIENT_REQUESTS_PER_MINUTE,
@@ -862,17 +863,19 @@ describe('Public access changes', () => {
 		allowProjectIntegrations = true,
 		links = [{ slug: 'one' }, { slug: 'two', allowProjectIntegrations: true }],
 		sleep,
+		deps = {},
 	}: {
 		allowProjectIntegrations?: boolean;
 		links?: { slug: string; allowProjectIntegrations?: boolean }[];
 		sleep?: ApiDeps['sleep'];
+		deps?: TestApiOptions['deps'];
 	} = {}) {
 		const { bucket, services, project, notebook } = await setupProjectAndNotebook();
 		const tracked = trackedCompute();
 		const client = createTestApi({
 			bucket,
 			compute: tracked.compute,
-			deps: { publicApps: makePublicConfig({ allowProjectIntegrations }), sleep },
+			deps: { publicApps: makePublicConfig({ allowProjectIntegrations }), sleep, ...deps },
 		});
 		const base = `/projects/${project.id}/notebooks/${notebook.id}`;
 		const registered = new Map<string, string>();
@@ -1096,6 +1099,43 @@ describe('Public access changes', () => {
 			await new AppPoolStore(t.bucket, undefined, 'public').read(t.project.id, t.notebook.id),
 		).toMatchObject({ members: [], assignments: [] });
 	});
+
+	it.each(['notebook', 'project'] as const)(
+		'reports a failed teardown after %s labels are saved, and the sweep finishes it',
+		async (scope) => {
+			const t = await setup({
+				deps: {
+					resourceSecurity: localResourceSecurity(
+						['public', 'internal', 'restricted'],
+						makeSubjectContext({ classification: 'restricted', compartments: ['finance'] }),
+					),
+					policy: { superAdmins: [`${ACTOR}@example.com`] },
+				},
+			});
+			await openVisit(t.client, 'one');
+			t.state.failDestroy = true;
+			const path =
+				scope === 'notebook'
+					? `${t.base}/security-labels`
+					: `/projects/${t.project.id}/security-labels`;
+			const failed = await t.client.request('PUT', path, {
+				classification: 'restricted',
+				compartments: ['finance'],
+			});
+			expect(failed.status).toBe(503);
+			expect(await failed.json()).toMatchObject({ error: { code: 'TEARDOWN_INCOMPLETE' } });
+			const labels =
+				scope === 'notebook'
+					? (await t.services.notebooks.getNotebookMeta(t.project.id, t.notebook.id))
+							.security_labels
+					: (await t.services.projects.getProject(t.project.id)).security_labels;
+			expect(labels).toBeDefined();
+
+			t.state.failDestroy = false;
+			await sweepAppPools(t.client.deps);
+			expect(await t.live()).toEqual([]);
+		},
+	);
 
 	it('a session starting during the change never becomes usable', async () => {
 		const t = await setup();

@@ -2,6 +2,7 @@ import { retireNotebookPreviews } from '../previews';
 import { TagsBodySchema } from '../tagNamespace';
 import { createRoute, z } from '@hono/zod-openapi';
 import {
+	TeardownIncompleteError,
 	ASSIGNABLE_ROLES,
 	MemberGroupSchema,
 	withMemberIdentityRules,
@@ -572,7 +573,12 @@ async function mutateSecurityLabels(
 	);
 	if (labels !== undefined) {
 		await deps.services.deepLinks.downgradeProjectPublicLinks(pid);
-		await retirePublicApps(deps, pid);
+		// The labels are saved and the maintenance sweep keeps retiring their public sandboxes.
+		if (!(await retirePublicApps(deps, pid))) {
+			throw new TeardownIncompleteError(
+				'The labels are saved. Some running public sessions are still stopping.',
+			);
+		}
 	}
 	c.header('ETag', etagFor(updated.updated_at));
 	return c.json({ success: true, data: projectResponse(updated, user, deps) }, 200);

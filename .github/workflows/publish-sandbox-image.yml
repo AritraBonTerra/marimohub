@@ -92,6 +92,13 @@ jobs:
         env:
           SKIP_BUILD: '1'
 
+      # Offline, so the packages must already be in the project environment.
+      - name: Verify BigQuery packages import
+        if: matrix.variant.target == 'release'
+        run: |
+          docker run --rm --network none marimo-sandbox:ci sh -lc \
+            'cd /workspace && uv run --no-sync python -c "import google.cloud.bigquery, sqlalchemy_bigquery"'
+
       - name: Verify pre-installed bridge identity
         if: matrix.variant.target == 'release'
         run: |
@@ -149,6 +156,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Registry names must be lowercase; repository owners need not be.
+      - name: Image name
+        id: image
+        if: github.event_name == 'push'
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/marimo-sandbox" >> "$GITHUB_OUTPUT"
+
       - name: Publish
         id: publish
         if: github.event_name == 'push'
@@ -161,7 +174,7 @@ jobs:
           target: ${{ matrix.variant.target }}
           platforms: linux/${{ matrix.platform.arch }}
           push: true
-          tags: ghcr.io/${{ github.repository_owner }}/marimo-sandbox:sha-${{ github.sha }}${{ matrix.variant.suffix }}-${{ matrix.platform.arch }}
+          tags: ${{ steps.image.outputs.name }}:sha-${{ github.sha }}${{ matrix.variant.suffix }}-${{ matrix.platform.arch }}
 
       - name: Record digest
         if: github.event_name == 'push'
@@ -218,10 +231,10 @@ jobs:
 
       - name: Publish manifests
         env:
-          IMAGE: ghcr.io/${{ github.repository_owner }}/marimo-sandbox
           REVISION: ${{ github.sha }}
           MARIMO_VERSION: ${{ steps.version.outputs.marimo }}
         run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/marimo-sandbox"
           for target in release vscode opencode tools; do
             variant="-$target"
             [[ "$target" != release ]] || variant=''

@@ -56,6 +56,8 @@ RUN cd /tmp \
       connectorx \
       pyiceberg \
       sqlalchemy \
+      "google-cloud-bigquery>=3.25" \
+      "sqlalchemy-bigquery>=1.11" \
       boto3 \
       obstore \
       fsspec \
