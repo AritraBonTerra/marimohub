@@ -248,10 +248,18 @@ export function AppLinksDialog({
 	const notebookQuery = useNotebookQuery(projectId, notebookId, {
 		enabled: canManage && publicLinksAvailable,
 	});
+	const hasSecurityLabels = Boolean(
+		projectQuery.data?.security_labels || notebookQuery.data?.meta.security_labels,
+	);
+	// Labeled notebooks can never be published, so their publication is not looked up.
 	const publicationQuery = usePublicationQuery(
 		projectId,
 		notebookId,
-		canManage && publicLinksAvailable,
+		canManage &&
+			publicLinksAvailable &&
+			projectQuery.isSuccess &&
+			notebookQuery.isSuccess &&
+			!hasSecurityLabels,
 	);
 	const publication = publicationQuery.isSuccess ? publicationQuery.data : undefined;
 	const currentVersionId = notebookQuery.data?.source.current_version_id;
@@ -261,9 +269,6 @@ export function AppLinksDialog({
 	);
 	const projectIntegrations = (integrationsQuery.data ?? []).filter(
 		(entry) => entry.scope === 'project' && entry.enabled,
-	);
-	const hasSecurityLabels = Boolean(
-		projectQuery.data?.security_labels || notebookQuery.data?.meta.security_labels,
 	);
 
 	const { copy } = useCopyToClipboard();
@@ -461,7 +466,7 @@ export function AppLinksDialog({
 							)}
 						</div>
 					)}
-					{publicationQuery.isError && (
+					{publicationQuery.isError && !hasSecurityLabels && (
 						<p role="alert" className="text-sm text-destructive">
 							The publication could not be loaded.{' '}
 							<Button variant="ghost" onPress={() => void publicationQuery.refetch()}>

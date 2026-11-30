@@ -466,7 +466,9 @@ describe('AppLinksDialog publication review', () => {
 		links = [saved] as { slug: string; registration_id: string; access?: object }[],
 		drift = false,
 		publicationFails = false,
+		labeled = false,
 	} = {}) {
+		let publicationLookups = 0;
 		const posts: unknown[] = [];
 		const patches: unknown[] = [];
 		let previews = 0;
@@ -491,10 +493,12 @@ describe('AppLinksDialog publication review', () => {
 					}
 					return ok(published);
 				}
-				if (pathname.endsWith('/deep-links/publication'))
+				if (pathname.endsWith('/deep-links/publication')) {
+					publicationLookups += 1;
 					return publicationFails
 						? jsonError('SERVICE_UNAVAILABLE', 'Unavailable', 503)
 						: ok(publication);
+				}
 				if (pathname.endsWith('/deep-links/publish-preview'))
 					return ok(previewFor(hash(++previews === 1 ? 'a' : 'b')));
 				if (method === 'PATCH') {
@@ -505,7 +509,10 @@ describe('AppLinksDialog publication review', () => {
 				if (pathname.endsWith('/capabilities'))
 					return ok({ public_app_links: { available: true, allow_project_integrations: true } });
 				if (pathname.endsWith('/notebooks/nb-1'))
-					return ok({ meta: {}, source: { current_version_id: 'ver_2' } });
+					return ok({
+						meta: labeled ? { security_labels: ['restricted'] } : {},
+						source: { current_version_id: 'ver_2' },
+					});
 				if (pathname.endsWith('/projects/proj-1')) return ok({ id: 'proj-1' });
 				return ok([]);
 			}),
@@ -514,7 +521,12 @@ describe('AppLinksDialog publication review', () => {
 			<AppLinksDialog projectId="proj-1" notebookId="nb-1" canManage onClose={() => {}} />,
 			{ toaster: true },
 		);
-		return { posts, patches, previews: () => previews };
+		return {
+			posts,
+			patches,
+			previews: () => previews,
+			publicationLookups: () => publicationLookups,
+		};
 	}
 
 	it('publishes exactly the checked files before making the first link public', async () => {
@@ -566,6 +578,15 @@ describe('AppLinksDialog publication review', () => {
 		setup({ publicationFails: true });
 		await user.click(await screen.findByRole('button', { name: 'Reload publication' }));
 		expect(screen.getByRole('button', { name: 'Make public' })).toBeDisabled();
+	});
+
+	it('does not look up a publication for a labeled notebook', async () => {
+		const t = setup({ labeled: true, publicationFails: true });
+		expect(
+			await screen.findByText(/Public access is unavailable while this project or notebook/),
+		).toBeInTheDocument();
+		expect(t.publicationLookups()).toBe(0);
+		expect(screen.queryByRole('button', { name: 'Reload publication' })).not.toBeInTheDocument();
 	});
 
 	it('offers to publish a newer version and warns about integrations and visitors', async () => {
