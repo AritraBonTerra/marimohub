@@ -319,6 +319,47 @@ describe('AppLinksDialog', () => {
 		expect(requests).toHaveLength(1);
 	});
 
+	it('keeps the retry when the links cannot be reloaded', async () => {
+		const user = setupUser();
+		let patches = 0;
+		let listFails = false;
+		const links = [{ ...saved, access: { mode: 'public' } }];
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				if (init?.method === 'PATCH') {
+					patches += 1;
+					return jsonError(
+						'TEARDOWN_INCOMPLETE',
+						'Public access is off. Some running sessions are still stopping.',
+						503,
+					);
+				}
+				if (listFails && String(input).includes('/deep-links'))
+					return jsonError('SERVICE_UNAVAILABLE', 'Unavailable', 503);
+				return ok(String(input).includes('/deep-links') ? links : []);
+			}),
+		);
+		renderWithClient(
+			<AppLinksDialog projectId="proj-1" notebookId="nb-1" canManage onClose={() => {}} />,
+			{ toaster: true },
+		);
+		await user.click(await screen.findByRole('button', { name: 'Make private' }));
+		await user.click(await screen.findByRole('button', { name: 'Make private' }));
+		await screen.findByText('Public access is off. Some running sessions are still stopping.');
+
+		listFails = true;
+		await user.click(screen.getByRole('button', { name: 'Try again' }));
+		// The list's own error offers a reload next to the change's retry.
+		await waitFor(() =>
+			expect(screen.getAllByRole('button', { name: 'Try again' })).toHaveLength(2),
+		);
+		expect(patches).toBe(1);
+		expect(
+			screen.getByText('Public access is off. Some running sessions are still stopping.'),
+		).toBeInTheDocument();
+	});
+
 	it('clears a failed create message when the slug changes', async () => {
 		const user = setupUser();
 		setup(true, true);

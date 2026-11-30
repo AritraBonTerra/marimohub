@@ -215,6 +215,18 @@ function mintVisitExpiry(
 	return Math.min(desired, hardSec);
 }
 
+/** Such a session is retired, but its URL must not be handed out before teardown reaches it. */
+async function startedUnderOtherAccess(
+	deps: ResolvedApiDeps,
+	claims: PublicAppVisitTokenClaims,
+	session: Session,
+): Promise<boolean> {
+	const state = await deps.services.deepLinks
+		.publicAccessState(claims.pid, claims.nid)
+		.catch(nullIfNotFound);
+	return session.public_access_state !== state;
+}
+
 async function openVerifiedVisit(
 	c: Context<HonoEnv>,
 	deps: ResolvedApiDeps,
@@ -527,13 +539,7 @@ app.openapi(currentVisitRoute, async (c) => {
 		return publicError(c, 404, 'NOT_FOUND', 'App link not found');
 	}
 	// A session can finish starting after its access changed, and the poll may have waited that long.
-	if (
-		session.status === 'running' &&
-		session.public_access_state !==
-			(await deps.services.deepLinks
-				.publicAccessState(claims.pid, claims.nid)
-				.catch(nullIfNotFound))
-	) {
+	if (session.status === 'running' && (await startedUnderOtherAccess(deps, claims, session))) {
 		return publicError(c, 404, 'NOT_FOUND', 'App link not found');
 	}
 	const status =
@@ -575,7 +581,8 @@ app.openapi(heartbeatVisitRoute, async (c) => {
 		!session ||
 		sessionAudience(session) !== 'public' ||
 		(session.status !== 'running' && session.status !== 'starting') ||
-		isPastAuthorizationDeadline(session, Date.now())
+		isPastAuthorizationDeadline(session, Date.now()) ||
+		(await startedUnderOtherAccess(deps, claims, session))
 	) {
 		return publicError(c, 404, 'NOT_FOUND', 'App link not found');
 	}

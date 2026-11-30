@@ -980,6 +980,14 @@ describe('Public access changes', () => {
 		expect(await t.live()).toEqual([]);
 	});
 
+	it('a heartbeat does not renew a session the change has not fenced yet', async () => {
+		const t = await setup();
+		const visit = await openVisit(t.client, 'one');
+		expect(visit.status).toBe('running');
+		await t.commitPrivate('two');
+		expect(await t.heartbeat(visit.visit_token)).toBe(404);
+	});
+
 	it('a poll that outlasts the change does not hand out the session', async () => {
 		const t = await setup();
 		const gate = Promise.withResolvers<void>();

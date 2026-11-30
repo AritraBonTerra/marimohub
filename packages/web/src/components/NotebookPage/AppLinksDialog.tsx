@@ -33,12 +33,15 @@ interface AppLinksDialogProps {
 	onClose: () => void;
 }
 
-/** Retry is offered when the change is saved but running sessions are still stopping. */
-function ChangeError({ error, onRetry }: { error: Error; onRetry: () => void }) {
+/**
+ * Retry is offered when a revocation is saved but running sessions are still stopping. Replaying
+ * a revocation can only close access; earlier sessions of a newly public link stop on their own.
+ */
+function ChangeError({ error, onRetry }: { error: Error; onRetry?: () => void }) {
 	return (
 		<div role="alert" className="text-sm text-destructive">
 			{error.message}{' '}
-			{error instanceof ApiRequestError && error.code === 'TEARDOWN_INCOMPLETE' && (
+			{onRetry && error instanceof ApiRequestError && error.code === 'TEARDOWN_INCOMPLETE' && (
 				<Button variant="ghost" onPress={onRetry}>
 					Try again
 				</Button>
@@ -100,15 +103,14 @@ export function AppLinksDialog({
 	const retryAccessChange = async () => {
 		const request = updateAccess.variables;
 		if (!request) return;
-		// Another manager may have changed the link since; retrying must not undo that.
-		const current = (await links.refetch()).data?.find((link) => link.slug === request.slug);
-		const unchanged =
-			current?.registration_id === request.registration_id &&
-			current.access.mode === request.access.mode &&
-			(request.access.mode === 'inherit' ||
-				(current.access.allow_project_integrations === true) ===
-					(request.access.allow_project_integrations === true));
-		if (!unchanged) {
+		// Another manager may have made the link public again since; retrying must not undo that.
+		const refreshed = await links.refetch();
+		if (refreshed.isError) return;
+		const current = refreshed.data?.find((link) => link.slug === request.slug);
+		if (
+			current?.registration_id !== request.registration_id ||
+			current.access.mode !== request.access.mode
+		) {
 			updateAccess.reset();
 			return;
 		}
@@ -235,7 +237,14 @@ export function AppLinksDialog({
 						</p>
 					)}
 					{updateAccess.isError && (
-						<ChangeError error={updateAccess.error} onRetry={() => void retryAccessChange()} />
+						<ChangeError
+							error={updateAccess.error}
+							onRetry={
+								updateAccess.variables.access.mode === 'inherit'
+									? () => void retryAccessChange()
+									: undefined
+							}
+						/>
 					)}
 					{release.isError && (
 						<ChangeError error={release.error} onRetry={() => removeLink(release.variables)} />
