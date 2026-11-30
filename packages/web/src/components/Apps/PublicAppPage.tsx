@@ -17,7 +17,7 @@ import { useNotebookFrameLocation } from '@/hooks/useNotebookFrameLocation';
 import { usePublicAppVisit } from '@/hooks/usePublicAppVisit';
 import { appBasePath } from '@/lib/basePath';
 
-export function extractAppLinkSlug(pathname: string): string {
+function extractAppLinkSlug(pathname: string): string {
 	const base = appBasePath();
 	const relative =
 		base !== '/' && pathname.startsWith(base) ? pathname.slice(base.length) : pathname;
