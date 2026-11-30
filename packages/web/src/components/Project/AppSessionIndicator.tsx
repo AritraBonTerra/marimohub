@@ -5,7 +5,7 @@ import { Button, Popover } from '@/components/ui';
 import { SessionDetails } from '@/components/ui/SessionDetails';
 import { sessionStatusPresentation } from '@/components/ui/sessionStatus';
 import { cn } from '@/lib/utils';
-import { isSessionStale } from '@/lib/sessions';
+import { isPublicAppUser, isSessionStale } from '@/lib/sessions';
 import { effectiveComputeProfile, modeComputeProfile } from '@/components/Notebook/computeProfiles';
 import type { ComputeProfile } from '@/components/Notebook/computeProfiles';
 
@@ -116,10 +116,12 @@ function AppSessionDetails({
 			)}
 			{canControl && (
 				<div className="flex gap-1.5 pt-0.5">
-					<Button variant="default" size="sm" onPress={onRestart}>
-						<RefreshCw className="size-3.5" />
-						Restart
-					</Button>
+					{!isPublicAppUser(session.user_id) && (
+						<Button variant="default" size="sm" onPress={onRestart}>
+							<RefreshCw className="size-3.5" />
+							Restart
+						</Button>
+					)}
 					<Button
 						variant="unstyled"
 						className="flex items-center gap-1.5 rounded-md border border-input px-2.5 text-xs text-muted-foreground transition-colors hover:border-destructive hover:bg-destructive/10 hover:text-destructive"

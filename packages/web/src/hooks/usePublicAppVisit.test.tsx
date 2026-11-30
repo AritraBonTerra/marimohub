@@ -1,0 +1,146 @@
+import { act, renderHook } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { usePublicAppVisit } from './usePublicAppVisit';
+
+const SLUG = 'team/sales';
+const HEARTBEAT_MS = 30_000;
+const SANDBOX_URL = 'https://sb-1.sandbox.example.net/';
+
+type Reply = { status: number; data?: object } | 'offline';
+type Call = 'start' | 'poll' | 'heartbeat' | 'leave' | 'resolve';
+
+const visit = (status: 'starting' | 'running' | 'ended', token = 'v1.first'): Reply => ({
+	status: 200,
+	data: {
+		slug: SLUG,
+		status,
+		sandbox_url: status === 'running' ? SANDBOX_URL : null,
+		visit_token: token,
+		heartbeat_interval_seconds: HEARTBEAT_MS / 1000,
+		startup_timeout_seconds: 60,
+	},
+});
+const NOT_FOUND: Reply = { status: 404 };
+const PUBLIC: Reply = { status: 200, data: { slug: SLUG } };
+
+/** Each call takes its next scripted reply; the last one repeats. */
+function stubApi(script: Partial<Record<Call, Reply[]>>) {
+	const calls: { call: Call; token: string | null }[] = [];
+	const classify = (url: string): Call => {
+		if (url.includes('/apps/')) return 'resolve';
+		if (url.includes('/visits/current')) return 'poll';
+		if (url.includes('/visits/heartbeat')) return 'heartbeat';
+		return url.includes('/visits/leave') ? 'leave' : 'start';
+	};
+	vi.stubGlobal(
+		'fetch',
+		vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const call = classify(String(input));
+			calls.push({ call, token: new Headers(init?.headers).get('X-MH-Visit-Token') });
+			const replies = script[call] ?? [];
+			const reply = replies.length > 1 ? replies.shift()! : (replies[0] ?? visit('running'));
+			if (reply === 'offline') throw new TypeError('Failed to fetch');
+			return Response.json(
+				reply.status === 200
+					? { success: true, data: reply.data }
+					: { success: false, error: { code: 'ERROR', message: 'Request failed' } },
+				{ status: reply.status },
+			);
+		}),
+	);
+	return calls;
+}
+
+const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+
+async function openApp() {
+	const view = renderHook(() => usePublicAppVisit(SLUG));
+	await advance(0);
+	return view;
+}
+
+beforeEach(() => vi.useFakeTimers());
+afterEach(() => {
+	vi.useRealTimers();
+	vi.unstubAllGlobals();
+});
+
+describe('usePublicAppVisit', () => {
+	it('ends an expired session without restarting it, and reopens on request', async () => {
+		const calls = stubApi({
+			start: [visit('running'), visit('running', 'v1.second')],
+			heartbeat: [NOT_FOUND, visit('running', 'v1.second')],
+			resolve: [PUBLIC],
+		});
+		const { result } = await openApp();
+		expect(result.current.sandboxUrl).toBe(SANDBOX_URL);
+
+		await advance(HEARTBEAT_MS);
+		expect(result.current).toMatchObject({ ended: 'ended', sandboxUrl: null, error: null });
+		await advance(10 * HEARTBEAT_MS);
+		expect(calls.map(({ call }) => call)).toEqual(['start', 'heartbeat', 'resolve']);
+
+		act(() => result.current.start());
+		await advance(HEARTBEAT_MS);
+		expect(result.current).toMatchObject({ ended: null, sandboxUrl: SANDBOX_URL });
+		expect(calls.slice(3)).toEqual([
+			{ call: 'start', token: null },
+			{ call: 'heartbeat', token: 'v1.second' },
+		]);
+	});
+
+	it('reports a withdrawn link', async () => {
+		stubApi({ heartbeat: [NOT_FOUND], resolve: [NOT_FOUND] });
+		const { result } = await openApp();
+		await advance(HEARTBEAT_MS);
+		expect(result.current).toMatchObject({ ended: 'revoked', sandboxUrl: null });
+	});
+
+	it('keeps retrying while a laptop wakes without a network', async () => {
+		stubApi({
+			heartbeat: ['offline', NOT_FOUND],
+			resolve: ['offline', { status: 503 }, PUBLIC],
+		});
+		const { result } = await openApp();
+		for (const _ of ['heartbeat offline', 'resolve offline', 'resolve unavailable']) {
+			await advance(HEARTBEAT_MS);
+			expect(result.current).toMatchObject({ ended: null, error: null });
+		}
+		await advance(HEARTBEAT_MS);
+		expect(result.current.ended).toBe('ended');
+	});
+
+	it.each([
+		{ resolve: PUBLIC, ended: 'ended' },
+		{ resolve: NOT_FOUND, ended: 'revoked' },
+	])('resolves the slug when a startup poll returns 404: $ended', async ({ resolve, ended }) => {
+		stubApi({ start: [visit('starting')], poll: [NOT_FOUND], resolve: [resolve] });
+		const { result } = await openApp();
+		expect(result.current).toMatchObject({ ended, isProvisioning: false, sandboxUrl: null });
+	});
+
+	it('offers a retry when a startup 404 cannot be explained', async () => {
+		stubApi({ start: [visit('starting')], poll: [NOT_FOUND], resolve: [{ status: 503 }] });
+		const { result } = await openApp();
+		expect(result.current).toMatchObject({
+			ended: null,
+			isProvisioning: false,
+			error: { code: 'ERROR' },
+		});
+	});
+
+	it('does not reuse a visit it is leaving', async () => {
+		const calls = stubApi({
+			start: [visit('starting'), visit('running', 'v1.second')],
+			poll: [{ status: 503 }],
+		});
+		const { result } = await openApp();
+		expect(result.current.error).not.toBeNull();
+		act(() => result.current.start());
+		await advance(0);
+		expect(calls.slice(2)).toEqual([
+			{ call: 'leave', token: 'v1.first' },
+			{ call: 'start', token: null },
+		]);
+	});
+});

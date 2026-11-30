@@ -6851,6 +6851,36 @@ paths:
                 required:
                   - success
                   - error
+        '503':
+          description: App temporarily unavailable
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    enum:
+                      - false
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        type: string
+                        enum:
+                          - NOT_FOUND
+                          - BAD_REQUEST
+                          - RESOURCE_EXHAUSTED
+                          - SERVICE_UNAVAILABLE
+                          - START_FAILED
+                      message:
+                        type: string
+                    required:
+                      - code
+                      - message
+                required:
+                  - success
+                  - error
   /api/public/v1/visits:
     post:
       operationId: public-apps.startVisit
@@ -7044,6 +7074,36 @@ paths:
                 required:
                   - success
                   - error
+        '503':
+          description: App temporarily unavailable
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    enum:
+                      - false
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        type: string
+                        enum:
+                          - NOT_FOUND
+                          - BAD_REQUEST
+                          - RESOURCE_EXHAUSTED
+                          - SERVICE_UNAVAILABLE
+                          - START_FAILED
+                      message:
+                        type: string
+                    required:
+                      - code
+                      - message
+                required:
+                  - success
+                  - error
   /api/public/v1/visits/heartbeat:
     post:
       operationId: public-apps.heartbeatVisit
@@ -7070,6 +7130,36 @@ paths:
                   - data
         '404':
           description: Visit invalid or revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    enum:
+                      - false
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        type: string
+                        enum:
+                          - NOT_FOUND
+                          - BAD_REQUEST
+                          - RESOURCE_EXHAUSTED
+                          - SERVICE_UNAVAILABLE
+                          - START_FAILED
+                      message:
+                        type: string
+                    required:
+                      - code
+                      - message
+                required:
+                  - success
+                  - error
+        '503':
+          description: App temporarily unavailable
           content:
             application/json:
               schema:

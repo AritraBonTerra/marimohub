@@ -112,18 +112,12 @@ export function usePublicAppQuery(slug: string, enabled = true) {
 
 export async function startPublicAppVisit(
 	slug: string,
-	priorToken?: string,
 	signal?: AbortSignal,
 ): Promise<PublicAppVisit> {
-	const headers: Record<string, string> = {
-		Accept: 'application/json',
-		'Content-Type': 'application/json',
-	};
-	if (priorToken) headers[PUBLIC_VISIT_TOKEN_HEADER] = priorToken;
 	const response = await fetch(withBasePath('/api/public/v1/visits'), {
 		method: 'POST',
 		credentials: 'same-origin',
-		headers,
+		headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
 		body: JSON.stringify({ slug }),
 		signal,
 	});

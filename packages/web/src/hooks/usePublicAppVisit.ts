@@ -5,14 +5,32 @@ import {
 	leavePublicAppVisit,
 	pollPublicAppVisit,
 	PublicAppApiError,
+	resolvePublicApp,
 	startPublicAppVisit,
 } from '@/api/publicApps';
+
+type VisitEnd = 'revoked' | 'ended';
+
+/** The API answers 404 for an expired session and a private link alike; the slug tells which. */
+async function explainVisitError(
+	error: unknown,
+	slug: string,
+	signal: AbortSignal,
+): Promise<{ ended: VisitEnd } | { error: unknown }> {
+	if (!isPublicAppNotFound(error)) return { error };
+	try {
+		await resolvePublicApp(slug, signal);
+		return { ended: 'ended' };
+	} catch (resolveError) {
+		return isPublicAppNotFound(resolveError) ? { ended: 'revoked' } : { error: resolveError };
+	}
+}
 
 export interface PublicAppVisitState {
 	sandboxUrl: string | null;
 	isProvisioning: boolean;
 	error: { code: string; message: string } | null;
-	ended: 'revoked' | 'ended' | null;
+	ended: VisitEnd | null;
 	start: () => void;
 }
 
@@ -20,10 +38,9 @@ export function usePublicAppVisit(slug: string, defaultHeartbeatSeconds = 30): P
 	const [sandboxUrl, setSandboxUrl] = useState<string | null>(null);
 	const [isProvisioning, setIsProvisioning] = useState(true);
 	const [error, setError] = useState<{ code: string; message: string } | null>(null);
-	const [ended, setEnded] = useState<'revoked' | 'ended' | null>(null);
+	const [ended, setEnded] = useState<VisitEnd | null>(null);
 	const [attempt, setAttempt] = useState(0);
 
-	const tokenRef = useRef<string | undefined>(undefined);
 	const heartbeatIntervalRef = useRef<number>(defaultHeartbeatSeconds);
 
 	const start = useCallback(() => {
@@ -38,6 +55,8 @@ export function usePublicAppVisit(slug: string, defaultHeartbeatSeconds = 30): P
 		const controller = new AbortController();
 		let heartbeatTimer: number | undefined;
 		let active = true;
+		// Per attempt: reusing a visit would race the leave sent when its attempt is cleaned up.
+		let visitToken: string | undefined;
 
 		const scheduleHeartbeat = () => {
 			if (!active) return;
@@ -47,13 +66,19 @@ export function usePublicAppVisit(slug: string, defaultHeartbeatSeconds = 30): P
 			}, intervalMs);
 		};
 
+		const endVisit = (reason: VisitEnd) => {
+			visitToken = undefined;
+			setSandboxUrl(null);
+			setIsProvisioning(false);
+			setEnded(reason);
+		};
+
 		const runHeartbeat = async () => {
-			const token = tokenRef.current;
-			if (!active || !token) return;
+			if (!active || !visitToken) return;
 			try {
-				const next = await heartbeatPublicAppVisit(token, controller.signal);
+				const next = await heartbeatPublicAppVisit(visitToken, controller.signal);
 				if (!active) return;
-				tokenRef.current = next.visit_token;
+				visitToken = next.visit_token;
 				heartbeatIntervalRef.current = next.heartbeat_interval_seconds;
 				if (next.status === 'running' && next.sandbox_url) {
 					setSandboxUrl(next.sandbox_url);
@@ -66,28 +91,25 @@ export function usePublicAppVisit(slug: string, defaultHeartbeatSeconds = 30): P
 				}
 			} catch (err) {
 				if (!active || controller.signal.aborted) return;
-				if (isPublicAppNotFound(err)) {
-					tokenRef.current = undefined;
-					setSandboxUrl(null);
-					setEnded('revoked');
-					return;
-				}
-				scheduleHeartbeat();
+				const failure = await explainVisitError(err, slug, controller.signal);
+				if (!active) return;
+				if ('ended' in failure) endVisit(failure.ended);
+				else scheduleHeartbeat();
 			}
 		};
 
 		const boot = async () => {
 			try {
-				let visit = await startPublicAppVisit(slug, tokenRef.current, controller.signal);
+				let visit = await startPublicAppVisit(slug, controller.signal);
 				if (!active) return;
-				tokenRef.current = visit.visit_token;
+				visitToken = visit.visit_token;
 				heartbeatIntervalRef.current = visit.heartbeat_interval_seconds;
 
 				const deadline = Date.now() + visit.startup_timeout_seconds * 1000;
 				while (visit.status === 'starting' && Date.now() < deadline) {
 					visit = await pollPublicAppVisit(visit.visit_token, 15, controller.signal);
 					if (!active) return;
-					tokenRef.current = visit.visit_token;
+					visitToken = visit.visit_token;
 					heartbeatIntervalRef.current = visit.heartbeat_interval_seconds;
 				}
 
@@ -103,15 +125,16 @@ export function usePublicAppVisit(slug: string, defaultHeartbeatSeconds = 30): P
 				}
 			} catch (err) {
 				if (!active || controller.signal.aborted) return;
-				setSandboxUrl(null);
-				setIsProvisioning(false);
-				if (isPublicAppNotFound(err)) {
-					tokenRef.current = undefined;
-					setEnded('revoked');
+				const failure = await explainVisitError(err, slug, controller.signal);
+				if (!active) return;
+				if ('ended' in failure) {
+					endVisit(failure.ended);
 					return;
 				}
-				if (err instanceof PublicAppApiError) {
-					setError({ code: err.code, message: err.message });
+				setSandboxUrl(null);
+				setIsProvisioning(false);
+				if (failure.error instanceof PublicAppApiError) {
+					setError({ code: failure.error.code, message: failure.error.message });
 				} else {
 					setError({ code: 'START_FAILED', message: 'Unable to open this app right now.' });
 				}
@@ -119,7 +142,7 @@ export function usePublicAppVisit(slug: string, defaultHeartbeatSeconds = 30): P
 		};
 
 		const onPageHide = () => {
-			if (tokenRef.current) leavePublicAppVisit(tokenRef.current);
+			if (visitToken) leavePublicAppVisit(visitToken);
 		};
 		window.addEventListener('pagehide', onPageHide);
 		void boot();
@@ -129,7 +152,7 @@ export function usePublicAppVisit(slug: string, defaultHeartbeatSeconds = 30): P
 			controller.abort();
 			if (heartbeatTimer !== undefined) window.clearTimeout(heartbeatTimer);
 			window.removeEventListener('pagehide', onPageHide);
-			if (tokenRef.current) leavePublicAppVisit(tokenRef.current);
+			if (visitToken) leavePublicAppVisit(visitToken);
 		};
 	}, [slug, attempt]);
 

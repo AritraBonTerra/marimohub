@@ -162,28 +162,31 @@ interface ResolvedPublicTarget {
 	namespace: AppPoolNamespace;
 }
 
+/** Only confirmed absence is a 404; a storage failure must not read as a withdrawn link. */
+function nullIfNotFound(error: unknown): null {
+	if (error instanceof NotFoundError) return null;
+	throw new UnavailableError('This app is temporarily unavailable. Retry shortly.', {
+		cause: error,
+	});
+}
+
 async function resolveLivePublicTarget(
 	deps: ResolvedApiDeps,
 	slug: string,
 ): Promise<ResolvedPublicTarget | null> {
 	const config = deps.publicApps;
 	if (!config) return null;
-	let link: DeepLink;
-	try {
-		link = await deps.services.deepLinks.resolvePublic(slug);
-	} catch {
-		return null;
-	}
-	if (!isPublicDeepLink(link)) return null;
+	const link = await deps.services.deepLinks.resolvePublic(slug).catch(nullIfNotFound);
+	if (!link || !isPublicDeepLink(link)) return null;
 	const allowProjectIntegrations =
 		config.allowProjectIntegrations && link.access.allow_project_integrations === true;
 	const [project, meta] = await Promise.all([
 		deps.services.projects
 			.getProject(link.target.project_id, { consistency: 'validated' })
-			.catch(() => null),
+			.catch(nullIfNotFound),
 		deps.services.notebooks
 			.getNotebookMeta(link.target.project_id, link.target.notebook_id)
-			.catch(() => null),
+			.catch(nullIfNotFound),
 	]);
 	if (!project || project.status === 'deleted' || project.security_labels !== undefined) {
 		return null;
@@ -258,6 +261,7 @@ const resolveRoute = createRoute({
 		),
 		404: jsonContent(PublicErrorSchema, 'App link unavailable'),
 		429: jsonContent(PublicErrorSchema, 'Rate limited'),
+		503: jsonContent(PublicErrorSchema, 'App temporarily unavailable'),
 	},
 });
 
@@ -300,6 +304,7 @@ const currentVisitRoute = createRoute({
 			'Current visit state',
 		),
 		404: jsonContent(PublicErrorSchema, 'Visit invalid or revoked'),
+		503: jsonContent(PublicErrorSchema, 'App temporarily unavailable'),
 	},
 });
 
@@ -316,6 +321,7 @@ const heartbeatVisitRoute = createRoute({
 			'Renewed visit token',
 		),
 		404: jsonContent(PublicErrorSchema, 'Visit invalid or revoked'),
+		503: jsonContent(PublicErrorSchema, 'App temporarily unavailable'),
 	},
 });
 

@@ -153,6 +153,13 @@ describe('AppSessionIndicator', () => {
 		expect(screen.getByText('Stop')).toBeInTheDocument();
 	});
 
+	it('lets members stop but not restart a public app', async () => {
+		renderIndicator(makeAppSession({ user_id: 'system:public-app:nb-1' }));
+		await setupUser().click(screen.getByRole('button'));
+		expect(await screen.findByText('Stop')).toBeInTheDocument();
+		expect(screen.queryByText('Restart')).toBeNull();
+	});
+
 	it('describes control permissions without implying an unassigned viewer cannot open the app', async () => {
 		renderIndicator(makeAppSession({ can: { attach: false, stop: false } }), { canControl: false });
 		await setupUser().click(screen.getByRole('button'));

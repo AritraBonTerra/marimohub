@@ -17,7 +17,7 @@ import { useNotebookFrameLocation } from '@/hooks/useNotebookFrameLocation';
 import { usePublicAppVisit } from '@/hooks/usePublicAppVisit';
 import { appBasePath } from '@/lib/basePath';
 
-export function extractAppLinkSlug(pathname: string): string {
+function extractAppLinkSlug(pathname: string): string {
 	const base = appBasePath();
 	const relative =
 		base !== '/' && pathname.startsWith(base) ? pathname.slice(base.length) : pathname;
@@ -42,7 +42,8 @@ export function PublicAppLinkPage() {
 			</output>
 		);
 	}
-	if (query.isError || !query.data) {
+	// A failed background refetch keeps its data; unmounting the visit would restart it unasked.
+	if (!query.data) {
 		if (!query.error || isPublicAppNotFound(query.error)) {
 			return <SignIn />;
 		}

@@ -18,6 +18,11 @@ export function sessionStartupDeadlineMs(timeoutSeconds = 120): number {
 	return timeoutSeconds * 1000 + 30_000;
 }
 
+/** Public app sandboxes run under a synthetic owner; members can stop but not replace them. */
+export function isPublicAppUser(userId: string | undefined): boolean {
+	return !!userId?.startsWith('system:public-app:');
+}
+
 // Liveliness ordering for a notebook's runtime: a notebook may have several
 // sessions, and the row should reflect its strongest live state.
 // running > starting > terminating; anything else (terminal/unknown) ranks lowest.

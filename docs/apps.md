@@ -169,9 +169,10 @@ Key isolation guarantees:
   from credential-free links and still omits org-wide integrations, WIF, AI
   proxy, and MCP.
 - **Security labels and moves fail closed.** Notebooks or projects with security
-  labels cannot be made public. Applying a security label or moving a notebook
-  to another project automatically downgrades its public links back to private
-  and retires active public sandboxes.
+  labels cannot be made public. Applying a security label makes public links
+  private and retires active public sandboxes. A notebook cannot move to another
+  project until its public sandboxes have stopped and their pools are cleaned up.
+  The move then makes its public links private.
 - **Revocation and removal.** Making a link private or removing it immediately
   invalidates the public grant and terminates running public sandboxes.
   Disabling public access works even if `MARIMOHUB_PUBLIC_APP_LINKS` is turned
@@ -183,6 +184,9 @@ Key isolation guarantees:
   if the hub is down, and the sandbox gets none of
   `MARIMOHUB_COMPUTE_MODAL_SECRETS`. Other compute backends rely on the hub to
   enforce the lifetime.
+- **Stopping a public sandbox.** Project editors can stop a public
+  sandbox from the project page. Visitors can reopen the app while its link is
+  public. Members cannot attach to a public sandbox, keep it alive, or restart it.
 - **No app jobs.** `marimohub.jobs` raises an error in public sandboxes.
 - **Exposure and auth backends.** Public links require `subdomain` exposure. The
   hub refuses to start with `MARIMOHUB_PUBLIC_APP_LINKS=on` and
@@ -190,13 +194,11 @@ Key isolation guarantees:
   require `MARIMOHUB_PUBLIC_APPS_EDGE_BYPASS_ACK=true` and a dedicated
   `MARIMOHUB_PUBLIC_APPS_SECRET`.
 - **Bounded capacity.** Public sandboxes use separate deployment caps
-  (`MARIMOHUB_PUBLIC_APPS_MAX_SESSIONS`,
+  (`MARIMOHUB_PUBLIC_APPS_MAX_CONCURRENT_SESSIONS`,
   `MARIMOHUB_PUBLIC_APPS_MAX_SESSIONS_PER_VERSION`,
   `MARIMOHUB_PUBLIC_APPS_MAX_VISITS_PER_SESSION`,
-  `MARIMOHUB_PUBLIC_APPS_MAX_SESSION_LIFETIME_SECONDS`,
-  `MARIMOHUB_PUBLIC_APPS_IDLE_TIMEOUT_SECONDS`,
-  `MARIMOHUB_PUBLIC_APPS_RESOLVE_RPM`, and
-  `MARIMOHUB_PUBLIC_APPS_VISIT_RPM`).
+  `MARIMOHUB_PUBLIC_APPS_MAX_LIFETIME_SECONDS`, and
+  `MARIMOHUB_PUBLIC_APPS_IDLE_TIMEOUT_SECONDS`).
 
 ## Link between apps
 

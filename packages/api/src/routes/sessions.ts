@@ -41,6 +41,8 @@ import {
 	isPublicDeepLink,
 	publicAppSessionOwner,
 	publicAppVisitActor,
+	sessionAppPoolNamespace,
+	sessionAudience,
 	sessionResourceNotebookId,
 	sessionResourcePath,
 	PREVIEW_IDLE_MS,
@@ -936,6 +938,18 @@ async function admittedSessionNotebooks(
 	return admitted;
 }
 
+/** A session's pool: public sessions never share a namespace or policy with member apps. */
+function sessionAppPool(deps: ApiDeps, session: Session): AppPoolService {
+	return new AppPoolService(
+		deps.bucket,
+		deps.services.sessions,
+		sessionAudience(session) === 'public' ? deps.publicApps?.poolPolicy : deps.policy.appPool,
+		deps.metrics,
+		undefined,
+		sessionAppPoolNamespace(session),
+	);
+}
+
 async function retireSelectedSession(
 	deps: ApiDeps,
 	selected: Session,
@@ -966,11 +980,7 @@ async function retireSelectedSession(
 	let reclaimed = true;
 	try {
 		if (sessionMode(session) === 'app')
-			await new AppPoolService(deps.bucket, sessions, deps.policy.appPool, deps.metrics).invalidate(
-				pid,
-				nid,
-				sid,
-			);
+			await sessionAppPool(deps, session).invalidate(pid, nid, sid);
 	} finally {
 		// Reconciliation can recover the pool from the terminal session if invalidation fails.
 		const retire = async () => {
@@ -1045,10 +1055,7 @@ export async function presentSession(
 	}
 	if (sessionMode(session) !== 'app') return response;
 	const view = await (poolView?.() ??
-		new AppPoolService(deps.bucket, deps.services.sessions, deps.policy.appPool, deps.metrics).view(
-			session.project_id,
-			session.notebook_id,
-		));
+		sessionAppPool(deps, session).view(session.project_id, session.notebook_id));
 	const access = view.canAccess(user.id, session.session_id, !session.app_pool);
 	const member = view.members.get(session.session_id);
 	return {
@@ -1077,14 +1084,14 @@ app.openapi(listSessions, async (c) => {
 		active.map(sessionResourceNotebookId),
 	);
 	const visible = active.filter((s) => admitted.has(sessionResourceNotebookId(s)));
-	const pools = new AppPoolService(deps.bucket, sessions, deps.policy.appPool, deps.metrics);
-	const poolViews = new Map<NotebookId, ReturnType<AppPoolService['view']>>();
+	const poolViews = new Map<string, ReturnType<AppPoolService['view']>>();
 	const viewFor = (session: Session) => {
 		if (sessionMode(session) !== 'app') return;
-		let view = poolViews.get(session.notebook_id);
+		const key = `${sessionAppPoolNamespace(session)}/${session.notebook_id}`;
+		let view = poolViews.get(key);
 		if (!view) {
-			view = pools.view(pid, session.notebook_id);
-			poolViews.set(session.notebook_id, view);
+			view = sessionAppPool(deps, session).view(pid, session.notebook_id);
+			poolViews.set(key, view);
 		}
 		return view;
 	};
@@ -2074,7 +2081,12 @@ async function startNotebookSessionOnce(
 	let replacementTarget: Session | undefined;
 	if (body?.replace_app_session_id) {
 		const target = await sessions.getSession(pid, body.replace_app_session_id);
-		if (target.notebook_id !== nid || sessionMode(target) !== 'app')
+		// A replacement joins the member pool, so it cannot stand in for a public sandbox.
+		if (
+			target.notebook_id !== nid ||
+			sessionMode(target) !== 'app' ||
+			sessionAudience(target) === 'public'
+		)
 			throw new NotFoundError('App session not found');
 		await assertSessionControl(project, target, user, deps, notebook.meta.security_labels ?? null);
 		replacementTarget = target;
@@ -3074,7 +3086,8 @@ async function startNotebookSessionOnce(
 						!isPublicDeepLink(liveLink) ||
 						liveLink.registration_id !== publicAccess.registrationId ||
 						liveLink.access.grant_id !== publicAccess.grantId ||
-						Boolean(liveLink.access.allow_project_integrations) !==
+						(publicAccess.config.allowProjectIntegrations &&
+							liveLink.access.allow_project_integrations === true) !==
 							publicAccess.allowProjectIntegrations ||
 						liveLink.target.project_id !== pid ||
 						liveLink.target.notebook_id !== nid
@@ -3388,11 +3401,7 @@ app.openapi(deleteSession, async (c) => {
 	let invalidationError: unknown;
 	try {
 		if (sessionMode(existing) === 'app')
-			await new AppPoolService(deps.bucket, sessions, deps.policy.appPool, deps.metrics).invalidate(
-				pid,
-				existing.notebook_id,
-				sid,
-			);
+			await sessionAppPool(deps, existing).invalidate(pid, existing.notebook_id, sid);
 	} catch (error) {
 		invalidationError = error;
 	}
@@ -3440,7 +3449,8 @@ app.openapi(heartbeatSession, async (c) => {
 	if (sessionResult.status === 'rejected') throw sessionResult.reason;
 	const known = sessionResult.value;
 	const existing = known.value;
-	if (sessionResourceNotebookId(existing) !== nid) {
+	// Only visitors keep a public session alive, through the public visit routes.
+	if (sessionResourceNotebookId(existing) !== nid || sessionAudience(existing) === 'public') {
 		throw new NotFoundError(`Session ${sid} not found`);
 	}
 
@@ -3454,7 +3464,7 @@ app.openapi(heartbeatSession, async (c) => {
 		sessionMode(existing) === 'app' &&
 		(existing.status === 'running' || existing.status === 'starting')
 	) {
-		const pool = new AppPoolService(deps.bucket, sessions, deps.policy.appPool, deps.metrics);
+		const pool = sessionAppPool(deps, existing);
 		if (!existing.app_pool) await pool.synchronize(pid, existing.notebook_id, [existing]);
 		const visit = c.req.valid('json');
 		if (
@@ -3502,16 +3512,21 @@ app.openapi(leaveAppVisit, async (c) => {
 	const user = c.get('user');
 	const project = await loadSessionProject(deps.services.projects, pid, user, deps);
 	const session = await deps.services.sessions.getSession(pid, sid);
-	if (sessionResourceNotebookId(session) !== nid || sessionMode(session) !== 'app')
+	if (
+		sessionResourceNotebookId(session) !== nid ||
+		sessionMode(session) !== 'app' ||
+		sessionAudience(session) === 'public'
+	)
 		throw new NotFoundError('App session not found');
 	const labels = await assertSessionNotebookVisible(deps, project, session, user);
 	await assertSessionAccess(project, session, user, deps, labels);
-	await new AppPoolService(
-		deps.bucket,
-		deps.services.sessions,
-		deps.policy.appPool,
-		deps.metrics,
-	).leave(pid, session.notebook_id, user.id, sid, c.req.valid('json'));
+	await sessionAppPool(deps, session).leave(
+		pid,
+		session.notebook_id,
+		user.id,
+		sid,
+		c.req.valid('json'),
+	);
 	return c.json({ success: true as const }, 200);
 });
 
