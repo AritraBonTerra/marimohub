@@ -247,8 +247,13 @@ export class PublicPublicationService {
 				const head = object
 					? await readStored(PublicPublicationHeadSchema, object, nb.publicPublication)
 					: null;
-				// An earlier attempt's write may have landed even though it reported a conflict.
-				if (head?.publication_id === publicationId) return null;
+				// An earlier attempt's write may have landed even though it reported a conflict, and a
+				// later publish may already have replaced it; either way it must not be written again.
+				if (
+					head?.publication_id === publicationId ||
+					head?.previous_publication_id === publicationId
+				)
+					return null;
 				// Checked after reading the head, so a newer publication's ETag fails this write.
 				await assertVersion();
 				if (head) {

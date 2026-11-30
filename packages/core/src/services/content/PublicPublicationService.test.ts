@@ -11,6 +11,7 @@ import {
 import type { NotebookId, ProjectId } from '../../ids';
 import { paths } from '../../paths';
 import { sha256Hex } from '../../internal/sha256';
+import { PublicPublicationHeadSchema } from '../../publicPublication';
 import { SourceSchema, readStored } from '../../schema';
 import {
 	PUBLIC_PUBLICATION_RETENTION_MS,
@@ -128,6 +129,35 @@ describe('PublicPublicationService', () => {
 		vi.restoreAllMocks();
 		expect(changed).toBe(true);
 		expect(await services.publicPublications.current(pid, nid)).toEqual(publication);
+		expect(await stagedPaths(publication.publication_id)).toEqual([
+			'notebook.py',
+			'pyproject.toml',
+		]);
+	});
+
+	it('does not overwrite a later publication after its own write landed', async () => {
+		const sales = await salesFile();
+		const put = bucket.put.bind(bucket);
+		let interleaved = false;
+		let later: Awaited<ReturnType<typeof publish>> | undefined;
+		vi.spyOn(bucket, 'put').mockImplementation(async (key, value, options) => {
+			const result = await put(key, value, options);
+			if (key === nb().publicPublication && !interleaved) {
+				interleaved = true;
+				later = await publish([sales]);
+				throw new PreconditionFailedError();
+			}
+			return result;
+		});
+		const { publication } = await publish();
+		vi.restoreAllMocks();
+		expect(await services.publicPublications.current(pid, nid)).toEqual(later!.publication);
+		const head = await readStored(
+			PublicPublicationHeadSchema,
+			(await bucket.get(nb().publicPublication))!,
+			nb().publicPublication,
+		);
+		expect(head.previous_publication_id).toBe(publication.publication_id);
 		expect(await stagedPaths(publication.publication_id)).toEqual([
 			'notebook.py',
 			'pyproject.toml',
