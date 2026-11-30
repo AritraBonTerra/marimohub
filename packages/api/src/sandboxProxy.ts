@@ -221,6 +221,18 @@ async function authorizePublicProxyRequest(
 		return rejectProxy(404, 'NOT_FOUND', 'Session not found');
 	}
 
+	// Teardown may not have reached a session started under the notebook's earlier public access.
+	const access = await deps.services.deepLinks.publicAccessState(projectId, claims.nid).then(
+		(state) => ({ state }),
+		() => null,
+	);
+	if (!access) {
+		return rejectProxy(503, 'SERVICE_UNAVAILABLE', 'Session authorization could not be verified');
+	}
+	if (session.public_access_state !== access.state) {
+		return rejectProxy(410, 'GONE', 'Session is no longer running');
+	}
+
 	const allowIntegrations =
 		config.allowProjectIntegrations && link.access.allow_project_integrations === true;
 	if (Boolean(session.allow_project_integrations) !== allowIntegrations) {

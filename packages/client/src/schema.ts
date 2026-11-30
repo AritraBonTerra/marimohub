@@ -1326,14 +1326,14 @@ export interface paths {
 		post?: never;
 		/**
 		 * Release an app slug for immediate reuse
-		 * @description Releases the slug only when the notebook and registration ID match. The slug is immediately available for reuse. Old shared URLs can then open another notebook. Authenticated app sessions and notebook permissions stay unchanged; public app sessions are retired when no public link remains.
+		 * @description Releases the slug only when the notebook and registration ID match. The slug is immediately available for reuse. Old shared URLs can then open another notebook. Authenticated app sessions and notebook permissions stay unchanged. Removing a public link stops the public sandboxes the notebook’s remaining public access does not cover, which disconnects their visitors on any of its links. A 503 `TEARDOWN_INCOMPLETE` means the link is removed but some sandboxes are still stopping. Repeat the request to retry.
 		 */
 		delete: operations['deep-links.release'];
 		options?: never;
 		head?: never;
 		/**
 		 * Enable or disable public access for an app link
-		 * @description Enabling public access requires a browser session, the `deep-link.publish` permission, and a committed notebook without security labels. Disabling immediately invalidates the public pool and stops live public sandboxes.
+		 * @description Enabling public access requires a browser session, the `deep-link.publish` permission, and a committed notebook without security labels. Every change stops the public sandboxes the notebook’s new public access does not cover, which disconnects their visitors on any of its links. A 503 `TEARDOWN_INCOMPLETE` means the change is saved but some sandboxes are still stopping. Repeat the request to retry.
 		 */
 		patch: operations['deep-links.updateAccess'];
 		trace?: never;
@@ -3081,6 +3081,7 @@ export interface components {
 					| 'NOT_INITIALIZED'
 					| 'SERVICE_UNAVAILABLE'
 					| 'SESSION_PERSISTENCE_REQUIRED'
+					| 'TEARDOWN_INCOMPLETE'
 					| 'PYTHON_ENV_SETUP_FAILED'
 					| 'RUNTIME_CAPTURE_SETUP_FAILED'
 					| 'RESOURCE_EXHAUSTED'

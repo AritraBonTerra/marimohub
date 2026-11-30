@@ -200,6 +200,7 @@ describe('schema conformance: api response shapes vs core public shapes', () => 
 			'restricted_viewer_credentials',
 			'audience',
 			'allow_project_integrations',
+			'public_access_state',
 			'app_pool',
 			'runtime',
 			'sandbox_id',

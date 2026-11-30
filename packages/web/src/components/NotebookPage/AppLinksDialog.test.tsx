@@ -236,6 +236,130 @@ describe('AppLinksDialog', () => {
 		);
 		expect(fetch.mock.calls.filter(([, init]) => init?.method === 'DELETE')).toHaveLength(2);
 	});
+	it.each([
+		{
+			action: 'make private',
+			message: 'Public access is off. Some running sessions are still stopping.',
+		},
+		{
+			action: 'remove',
+			message: 'The app link is removed. Some running sessions are still stopping.',
+		},
+	])('retries stopping sessions after $action', async ({ action, message }) => {
+		const user = setupUser();
+		const requests: [string, unknown][] = [];
+		let failing = true;
+		let links = [{ ...saved, access: { mode: 'public' } }];
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				const method = init?.method ?? 'GET';
+				if (method === 'PATCH' || method === 'DELETE') {
+					requests.push([String(input), init?.body]);
+					links = method === 'PATCH' ? [{ ...saved, access: { mode: 'inherit' } }] : [];
+					return failing ? jsonError('TEARDOWN_INCOMPLETE', message, 503) : ok(links[0] ?? null);
+				}
+				return ok(String(input).includes('/deep-links') ? links : []);
+			}),
+		);
+		renderWithClient(
+			<AppLinksDialog projectId="proj-1" notebookId="nb-1" canManage onClose={() => {}} />,
+			{ toaster: true },
+		);
+		if (action === 'remove')
+			await user.click(await screen.findByRole('button', { name: 'Remove sales' }));
+		else {
+			await user.click(await screen.findByRole('button', { name: 'Make private' }));
+			await user.click(await screen.findByRole('button', { name: 'Make private' }));
+		}
+
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent(message);
+		if (action === 'remove')
+			expect(await screen.findByText('No app links yet.')).toBeInTheDocument();
+		else expect(await screen.findByText('Private')).toBeInTheDocument();
+
+		failing = false;
+		await user.click(screen.getByRole('button', { name: 'Try again' }));
+		await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+		expect(requests).toHaveLength(2);
+		expect(requests[1]).toEqual(requests[0]);
+	});
+
+	it('does not retry over a later change by another manager', async () => {
+		const user = setupUser();
+		const requests: string[] = [];
+		let links = [{ ...saved, access: { mode: 'public' } }];
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				if (init?.method === 'PATCH') {
+					requests.push(String(input));
+					links = [{ ...saved, access: { mode: 'inherit' } }];
+					return jsonError(
+						'TEARDOWN_INCOMPLETE',
+						'Public access is off. Some running sessions are still stopping.',
+						503,
+					);
+				}
+				return ok(String(input).includes('/deep-links') ? links : []);
+			}),
+		);
+		renderWithClient(
+			<AppLinksDialog projectId="proj-1" notebookId="nb-1" canManage onClose={() => {}} />,
+			{ toaster: true },
+		);
+		await user.click(await screen.findByRole('button', { name: 'Make private' }));
+		await user.click(await screen.findByRole('button', { name: 'Make private' }));
+		await screen.findByRole('alert');
+
+		links = [{ ...saved, access: { mode: 'public' } }];
+		await user.click(screen.getByRole('button', { name: 'Try again' }));
+		await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+		expect(requests).toHaveLength(1);
+	});
+
+	it('keeps the retry when the links cannot be reloaded', async () => {
+		const user = setupUser();
+		let patches = 0;
+		let listFails = false;
+		const links = [{ ...saved, access: { mode: 'public' } }];
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				if (init?.method === 'PATCH') {
+					patches += 1;
+					return jsonError(
+						'TEARDOWN_INCOMPLETE',
+						'Public access is off. Some running sessions are still stopping.',
+						503,
+					);
+				}
+				if (listFails && String(input).includes('/deep-links'))
+					return jsonError('SERVICE_UNAVAILABLE', 'Unavailable', 503);
+				return ok(String(input).includes('/deep-links') ? links : []);
+			}),
+		);
+		renderWithClient(
+			<AppLinksDialog projectId="proj-1" notebookId="nb-1" canManage onClose={() => {}} />,
+			{ toaster: true },
+		);
+		await user.click(await screen.findByRole('button', { name: 'Make private' }));
+		await user.click(await screen.findByRole('button', { name: 'Make private' }));
+		await screen.findByText('Public access is off. Some running sessions are still stopping.');
+
+		listFails = true;
+		await user.click(screen.getByRole('button', { name: 'Try again' }));
+		// The list's own error offers a reload next to the change's retry.
+		await waitFor(() =>
+			expect(screen.getAllByRole('button', { name: 'Try again' })).toHaveLength(2),
+		);
+		expect(patches).toBe(1);
+		expect(
+			screen.getByText('Public access is off. Some running sessions are still stopping.'),
+		).toBeInTheDocument();
+	});
+
 	it('clears a failed create message when the slug changes', async () => {
 		const user = setupUser();
 		setup(true, true);

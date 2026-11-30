@@ -5,6 +5,7 @@ import {
 	DeepLinkSchema,
 	DeepLinkSlugSchema,
 	NotFoundError,
+	TeardownIncompleteError,
 	ValidationError,
 } from '@marimo-hub/core';
 import {
@@ -115,7 +116,7 @@ const updateAccess = createRoute({
 	tags: ['App links'],
 	summary: 'Enable or disable public access for an app link',
 	description:
-		'Enabling public access requires a browser session, the `deep-link.publish` permission, and a committed notebook without security labels. Disabling immediately invalidates the public pool and stops live public sandboxes.',
+		'Enabling public access requires a browser session, the `deep-link.publish` permission, and a committed notebook without security labels. Every change stops the public sandboxes the notebook’s new public access does not cover, which disconnects their visitors on any of its links. A 503 `TEARDOWN_INCOMPLETE` means the change is saved but some sandboxes are still stopping. Repeat the request to retry.',
 	security: SESSION_ONLY_SECURITY,
 	request: {
 		params: NotebookIdParam.extend(SlugParam.shape),
@@ -133,7 +134,7 @@ const release = createRoute({
 	tags: ['App links'],
 	summary: 'Release an app slug for immediate reuse',
 	description:
-		'Releases the slug only when the notebook and registration ID match. The slug is immediately available for reuse. Old shared URLs can then open another notebook. Authenticated app sessions and notebook permissions stay unchanged; public app sessions are retired when no public link remains.',
+		'Releases the slug only when the notebook and registration ID match. The slug is immediately available for reuse. Old shared URLs can then open another notebook. Authenticated app sessions and notebook permissions stay unchanged. Removing a public link stops the public sandboxes the notebook’s remaining public access does not cover, which disconnects their visitors on any of its links. A 503 `TEARDOWN_INCOMPLETE` means the link is removed but some sandboxes are still stopping. Repeat the request to retry.',
 	request: {
 		params: NotebookIdParam.extend(SlugParam.shape),
 		query: z.object({ registration_id: ulidString() }),
@@ -248,7 +249,7 @@ app.openapi(
 			if (!notebook.source.current_version_id) {
 				throw new ConflictError('Save or commit a notebook version before making this link public');
 			}
-			const { link, changed, wasPublic } = await deps.services.deepLinks.setAccess(
+			const { link, changed } = await deps.services.deepLinks.setAccess(
 				slug,
 				target,
 				body.registration_id,
@@ -258,14 +259,6 @@ app.openapi(
 				},
 				user.id,
 			);
-			if (changed && wasPublic) {
-				const variant = body.access.allow_project_integrations ? 'default' : 'integrations';
-				if (!(await deps.services.deepLinks.hasPublicLinks(pid, nid, variant))) {
-					await retirePublicApps(deps, pid, nid, [
-						variant === 'integrations' ? 'public-integrations' : 'public',
-					]);
-				}
-			}
 			if (changed) {
 				await deps.services.events
 					.append({
@@ -277,6 +270,12 @@ app.openapi(
 						allow_project_integrations: Boolean(link.access.allow_project_integrations),
 					})
 					.catch(() => {});
+			}
+			// An unchanged request still retires earlier leftovers, so repeating it retries teardown.
+			if (!(await retirePublicApps(deps, pid, nid))) {
+				throw new TeardownIncompleteError(
+					'The change is saved. Some running sessions are still stopping.',
+				);
 			}
 			return c.json({ success: true as const, data: link }, 200);
 		}
@@ -290,34 +289,28 @@ app.openapi(
 			deps,
 		);
 		await loadAuthorizedNotebookMeta(deps, project, nid, user, 'deep-link.manage');
-		const { link, changed, wasPublic } = await deps.services.deepLinks.setAccess(
+		const { link, changed } = await deps.services.deepLinks.setAccess(
 			slug,
 			target,
 			body.registration_id,
 			{ mode: 'inherit' },
 			user.id,
 		);
-		if (wasPublic) {
-			const [hasDefault, hasIntegrations] = await Promise.all([
-				deps.services.deepLinks.hasPublicLinks(pid, nid, 'default'),
-				deps.services.deepLinks.hasPublicLinks(pid, nid, 'integrations'),
-			]);
-			const toRetire = [
-				...(!hasDefault ? (['public'] as const) : []),
-				...(!hasIntegrations ? (['public-integrations'] as const) : []),
-			];
-			if (toRetire.length > 0) await retirePublicApps(deps, pid, nid, toRetire);
-			if (changed) {
-				await deps.services.events
-					.append({
-						event: 'deep_link.public.disabled',
-						actor: user.id,
-						project_id: pid,
-						notebook_id: nid,
-						slug: link.slug,
-					})
-					.catch(() => {});
-			}
+		if (changed) {
+			await deps.services.events
+				.append({
+					event: 'deep_link.public.disabled',
+					actor: user.id,
+					project_id: pid,
+					notebook_id: nid,
+					slug: link.slug,
+				})
+				.catch(() => {});
+		}
+		if (!(await retirePublicApps(deps, pid, nid))) {
+			throw new TeardownIncompleteError(
+				'Public access is off. Some running sessions are still stopping.',
+			);
 		}
 		return c.json({ success: true as const, data: link }, 200);
 	},
@@ -334,23 +327,15 @@ app.openapi({ ...release, path: `${notebookPath}/:slug{[\\s\\S]+}`, hide: true }
 		deps,
 	);
 	await loadAuthorizedNotebookMeta(deps, project, nid, user, 'deep-link.manage');
-	const existing = await deps.services.deepLinks.resolve(slug).catch(() => null);
 	await deps.services.deepLinks.release(
 		slug,
 		{ kind: 'app', project_id: pid, notebook_id: nid },
 		c.req.valid('query').registration_id,
 	);
-	if (
-		existing &&
-		existing.registration_id === c.req.valid('query').registration_id &&
-		existing.access.mode === 'public'
-	) {
-		const variant = existing.access.allow_project_integrations ? 'integrations' : 'default';
-		if (!(await deps.services.deepLinks.hasPublicLinks(pid, nid, variant))) {
-			await retirePublicApps(deps, pid, nid, [
-				variant === 'integrations' ? 'public-integrations' : 'public',
-			]);
-		}
+	if (!(await retirePublicApps(deps, pid, nid))) {
+		throw new TeardownIncompleteError(
+			'The app link is removed. Some running sessions are still stopping.',
+		);
 	}
 	return c.json({ success: true as const, data: null }, 200);
 });

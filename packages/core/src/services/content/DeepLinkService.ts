@@ -11,6 +11,7 @@ import { paths } from '../../paths';
 import { NotebookMetaSchema, ProjectSchema, readStored } from '../../schema';
 import { BUCKET_SCAN_CONCURRENCY } from '../../constants';
 import { mapWithConcurrency } from '../../concurrency';
+import { sha256Hex } from '../../internal/sha256';
 import { putIfAbsent, withCasRetry } from '../catalog/cas';
 import { listAllKeys, listAllPrefixes } from '../catalog/storage';
 
@@ -123,7 +124,7 @@ export class DeepLinkService {
 		registrationId: string,
 		input: { mode: 'inherit' } | { mode: 'public'; allow_project_integrations?: boolean },
 		actor: UserId,
-	): Promise<{ link: DeepLink; changed: boolean; wasPublic: boolean }> {
+	): Promise<{ link: DeepLink; changed: boolean }> {
 		const canonical = this.slug(slug);
 		return withCasRetry(this.bucket, async (cas) => {
 			const current = await this.read(canonical);
@@ -135,7 +136,7 @@ export class DeepLinkService {
 			}
 			const wasPublic = current.record.access.mode === 'public';
 			if (input.mode === 'inherit') {
-				if (!wasPublic) return { link: current.record, changed: false, wasPublic: false };
+				if (!wasPublic) return { link: current.record, changed: false };
 				const next: DeepLink = {
 					...current.record,
 					access: { mode: 'inherit' },
@@ -143,12 +144,12 @@ export class DeepLinkService {
 				await cas.put(paths.deepLink(canonical), JSON.stringify(next), {
 					onlyIfEtagMatches: current.etag,
 				});
-				return { link: next, changed: true, wasPublic: true };
+				return { link: next, changed: true };
 			}
 			const wantIntegrations = input.allow_project_integrations === true;
 			const hasIntegrations = current.record.access.allow_project_integrations === true;
 			if (wasPublic && hasIntegrations === wantIntegrations) {
-				return { link: current.record, changed: false, wasPublic: true };
+				return { link: current.record, changed: false };
 			}
 			const nextAccess: DeepLinkAccess = {
 				mode: 'public',
@@ -164,7 +165,7 @@ export class DeepLinkService {
 			await cas.put(paths.deepLink(canonical), JSON.stringify(next), {
 				onlyIfEtagMatches: current.etag,
 			});
-			return { link: next, changed: true, wasPublic };
+			return { link: next, changed: true };
 		});
 	}
 
@@ -211,18 +212,17 @@ export class DeepLinkService {
 		return affected;
 	}
 
-	async hasPublicLinks(
-		projectId: ProjectId,
-		notebookId: NotebookId,
-		variant: 'any' | 'default' | 'integrations' = 'any',
-	): Promise<boolean> {
+	/**
+	 * Identifies who the notebook is public to, or null when no link is public. Every change to a
+	 * public link changes it, atomically with that link's record.
+	 */
+	async publicAccessState(projectId: ProjectId, notebookId: NotebookId): Promise<string | null> {
 		const links = await this.list({ kind: 'app', project_id: projectId, notebook_id: notebookId });
-		return links.some((link) => {
-			if (!isPublicDeepLink(link)) return false;
-			if (variant === 'any') return true;
-			const hasIntegrations = link.access.allow_project_integrations === true;
-			return variant === 'integrations' ? hasIntegrations : !hasIntegrations;
-		});
+		const grants = links
+			.filter(isPublicDeepLink)
+			.map((link) => link.access.grant_id)
+			.sort();
+		return grants.length > 0 ? sha256Hex(grants.join('\n')) : null;
 	}
 
 	async register(slug: string, target: DeepLinkTarget, actor: UserId): Promise<DeepLink> {

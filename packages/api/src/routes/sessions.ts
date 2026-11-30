@@ -1848,6 +1848,28 @@ async function startNotebookSessionOnce(
 		: undefined;
 	if (previewRecord && !previewAvailable(previewRecord))
 		throw new NotFoundError('Preview not found');
+	const publicAccessState = publicAccess
+		? await deps.services.deepLinks.publicAccessState(pid, nid)
+		: null;
+	const assertPublicAccessCurrent = async () => {
+		if (!publicAccess) return;
+		const liveLink = await deps.services.deepLinks.resolvePublic(publicAccess.slug);
+		if (
+			!isPublicDeepLink(liveLink) ||
+			liveLink.registration_id !== publicAccess.registrationId ||
+			liveLink.access.grant_id !== publicAccess.grantId ||
+			(publicAccess.config.allowProjectIntegrations &&
+				liveLink.access.allow_project_integrations === true) !==
+				publicAccess.allowProjectIntegrations ||
+			liveLink.target.project_id !== pid ||
+			liveLink.target.notebook_id !== nid
+		) {
+			throw new NotFoundError('App link not found');
+		}
+		if ((await deps.services.deepLinks.publicAccessState(pid, nid)) !== publicAccessState) {
+			throw new ConflictError('Public access to this app changed. Retry shortly.');
+		}
+	};
 	input.onAuthorized?.();
 	// Sessions must end before their credentials, security context, or preview expires.
 	const authorizationExpiresAt = publicAccess
@@ -2159,6 +2181,13 @@ async function startNotebookSessionOnce(
 				)
 			)
 				throw new NotFoundError('Preview not found');
+		}
+		if (publicAccess) {
+			await assertPublicAccessCurrent();
+			if (reusableCandidate.public_access_state !== publicAccessState) {
+				await appPool.invalidate(pid, nid, reusableCandidate.session_id);
+				throw new ConflictError('The app session ended. Retry shortly.');
+			}
 		}
 		const [reusableTightened, reusableGrants] = await Promise.all([
 			tightenAuthorizationDeadline(reusableCandidate),
@@ -2690,6 +2719,7 @@ async function startNotebookSessionOnce(
 										...(publicAccess.allowProjectIntegrations
 											? { allow_project_integrations: true }
 											: {}),
+										public_access_state: publicAccessState ?? undefined,
 									}
 								: {}),
 							source_version_id: sourceVersionId,
@@ -2738,6 +2768,10 @@ async function startNotebookSessionOnce(
 							)
 						: await create();
 				observer.tag('session_id', session.session_id);
+				// Revocation lists session records, so one that ran before this record existed missed
+				// it. Rechecking after publishing means either revocation sees this start or it sees
+				// the new access and unwinds.
+				if (publicAccess) await assertPublicAccessCurrent();
 				prefetchWorkspace();
 			})
 			.step('admission', {
@@ -3081,19 +3115,7 @@ async function startNotebookSessionOnce(
 					) {
 						throw new NotFoundError('App link not found');
 					}
-					const liveLink = await deps.services.deepLinks.resolvePublic(publicAccess.slug);
-					if (
-						!isPublicDeepLink(liveLink) ||
-						liveLink.registration_id !== publicAccess.registrationId ||
-						liveLink.access.grant_id !== publicAccess.grantId ||
-						(publicAccess.config.allowProjectIntegrations &&
-							liveLink.access.allow_project_integrations === true) !==
-							publicAccess.allowProjectIntegrations ||
-						liveLink.target.project_id !== pid ||
-						liveLink.target.notebook_id !== nid
-					) {
-						throw new NotFoundError('App link not found');
-					}
+					await assertPublicAccessCurrent();
 					return;
 				}
 				await recheckSessionAuthorization(

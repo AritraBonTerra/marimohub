@@ -1087,6 +1087,11 @@ export const SessionSchema = z.looseObject({
 	/** Only set on `audience: 'public'` sessions opted into project-scoped integrations. */
 	allow_project_integrations: z.boolean().optional(),
 	/**
+	 * Only set on `audience: 'public'` sessions: the notebook's `publicAccessState` when the
+	 * session started. The session is retired once the notebook's state differs.
+	 */
+	public_access_state: z.string().optional(),
+	/**
 	 * The immutable notebook version used to start the session. App sessions compare
 	 * it with the current head for staleness; edit sessions use it as save provenance.
 	 */
