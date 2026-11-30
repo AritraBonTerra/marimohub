@@ -207,6 +207,8 @@ export class AppPoolService {
 	private async assertCommittedVersion(
 		input: Pick<AppPoolRequest, 'projectId' | 'notebookId' | 'versionId'>,
 	) {
+		// Public pools serve the approved publication's version; publication changes retire them.
+		if (this.namespace !== 'authenticated') return;
 		const key = paths.project(input.projectId).notebook(input.notebookId).source;
 		const object = await this.bucket.get(key);
 		if (!object) throw new NotFoundError('Notebook source not found');

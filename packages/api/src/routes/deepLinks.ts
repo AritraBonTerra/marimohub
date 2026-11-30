@@ -8,6 +8,7 @@ import {
 	PUBLIC_PUBLICATION_LIMITS,
 	PublicPublicationFileSchema,
 	PublicPublicationManifestSchema,
+	publicationVersionSavedAt,
 	TeardownIncompleteError,
 	ValidationError,
 } from '@marimo-hub/core';
@@ -106,6 +107,29 @@ const publishPreview = createRoute({
 		200: jsonContent(
 			z.object({ success: z.literal(true), data: PublishPreviewSchema }),
 			'Publication preview',
+		),
+		...errors,
+	},
+});
+const activePublication = createRoute({
+	method: 'get',
+	path: `${notebookPath}/publication`,
+	operationId: 'deep-links.publication',
+	tags: ['App links'],
+	summary: 'Get the publication the notebook’s public links serve',
+	description:
+		'Returns the active publication, or null before the notebook is first published. Requires a browser session and the `deep-link.publish` permission.',
+	security: SESSION_ONLY_SECURITY,
+	request: { params: NotebookIdParam },
+	responses: {
+		200: jsonContent(
+			z.object({
+				success: z.literal(true),
+				data: z
+					.strictObject({ ...PublicationSchema.shape, version_saved_at: z.string() })
+					.nullable(),
+			}),
+			'Active publication',
 		),
 		...errors,
 	},
@@ -431,6 +455,22 @@ app.openapi(publishPreview, async (c) => {
 					max_file_bytes: PUBLIC_PUBLICATION_LIMITS.maxFileBytes,
 					max_total_bytes: PUBLIC_PUBLICATION_LIMITS.maxTotalBytes,
 				},
+			},
+		},
+		200,
+	);
+});
+app.openapi(activePublication, async (c) => {
+	const deps = c.get('deps');
+	const { pid, nid } = c.req.valid('param');
+	await authorizePublish(c, pid, nid, 'read a public publication');
+	const publication = await deps.services.publicPublications.current(pid, nid);
+	return c.json(
+		{
+			success: true as const,
+			data: publication && {
+				...withoutSchemaVersion(publication),
+				version_saved_at: publicationVersionSavedAt(publication),
 			},
 		},
 		200,

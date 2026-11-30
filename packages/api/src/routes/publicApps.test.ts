@@ -7,6 +7,7 @@ import {
 	DEFAULT_APP_POOL_POLICY,
 	Millis,
 	ProxyExposure,
+	PublicPublicationManifestSchema,
 	sessionAppPoolNamespace,
 	sessionAudience,
 	SubdomainExposure,
@@ -1275,7 +1276,10 @@ describe('Public publications', () => {
 
 	it('publishes the reviewed preselection and serves it in later previews', async () => {
 		const { client, base } = await setup();
-		const preview = await expectOk<Preview>(await client.request('GET', `${base}/publish-preview`));
+		expect(await expectOk(await client.request('GET', `${base}/publication`))).toBeNull();
+		const preview = await expectOk<Preview & { saved_at: string }>(
+			await client.request('GET', `${base}/publish-preview`),
+		);
 		expect(preview.files.map(({ path, preselected }) => [path, preselected])).toEqual([
 			['data.csv', false],
 			['helpers.py', true],
@@ -1301,6 +1305,14 @@ describe('Public publications', () => {
 				await client.request('GET', `${base}/publish-preview`),
 			),
 		).toMatchObject({ publication: { publication_id: publication.publication_id } });
+		const active = await expectOk<{ publication_id: string; version_saved_at: string }>(
+			await client.request('GET', `${base}/publication`),
+		);
+		expect(active.publication_id).toBe(publication.publication_id);
+		// The version ID and its saved_at come from separate clock reads.
+		expect(
+			Math.abs(Date.parse(active.version_saved_at) - Date.parse(preview.saved_at)),
+		).toBeLessThan(1000);
 	});
 
 	it('refuses to make a link public before the notebook is published', async () => {
@@ -1389,4 +1401,317 @@ describe('Public publications', () => {
 		await expectError(await publish(labeled), 409);
 		expect(await services.publicPublications.current(project.id, notebook.id)).toBeNull();
 	});
+});
+
+describe('Public launches', () => {
+	const encoder = new TextEncoder();
+	const decoder = new TextDecoder();
+
+	/** Records what each sandbox received, keyed by sandbox ID. */
+	function recordingCompute() {
+		const sandboxes = new Map<string, ReturnType<typeof makeFakeSandbox>>();
+		const attach = (id: string) => {
+			const sandbox = sandboxes.get(id) ?? makeFakeSandbox();
+			sandboxes.set(id, sandbox);
+			return sandbox.instance;
+		};
+		const files = (sandboxId: string) =>
+			new Map(
+				(sandboxes.get(sandboxId)?.calls.writeFile ?? []).flatMap((file) =>
+					file.path.startsWith('/workspace/')
+						? [
+								[
+									file.path.slice('/workspace/'.length),
+									typeof file.content === 'string' ? file.content : decoder.decode(file.content),
+								] as const,
+							]
+						: [],
+				),
+			);
+		return { compute: { ...makeFakeCompute(), create: attach, connectExisting: attach }, files };
+	}
+
+	const WORKSPACE = {
+		'data/approved.csv': 'approved\n',
+		'data/other.csv': 'other\n',
+		'.env': 'SECRET=1\n',
+	};
+
+	/** Pull-synced from Git: workspace and `.git` come from each synced commit. */
+	const gitSync = (commit: string, code: string) => ({
+		repo: 'owner/repo',
+		branch: 'main',
+		root_path: '',
+		commit,
+		files: Object.entries({ 'app.py': code, ...WORKSPACE }).map(([path, text]) => ({
+			path,
+			bytes: encoder.encode(text),
+		})),
+		git_files: [{ path: 'HEAD', bytes: encoder.encode('ref: refs/heads/main\n') }],
+	});
+
+	async function setup({ git = false }: { git?: boolean } = {}) {
+		const bucket = await createInitializedBucket();
+		const services = createServices(bucket);
+		const project = await services.projects.createProject({ name: 'Pub', description: '' }, ACTOR);
+		const notebook = git
+			? (
+					await services.notebooks.synced.create(
+						project.id,
+						{
+							title: 'Dash',
+							description: '',
+							repo: 'owner/repo',
+							branch: 'main',
+							root_path: '',
+							entry_notebook: 'app.py',
+							sync_mode: 'pull',
+						},
+						ACTOR,
+					)
+				).meta
+			: await services.notebooks.createNotebook(
+					project.id,
+					{ title: 'Dash', description: '', code: 'print("v1")\n' },
+					ACTOR,
+				);
+		const nb = paths.project(project.id).notebook(notebook.id);
+		if (git)
+			await services.notebooks.synced.sync(
+				project.id,
+				notebook.id,
+				gitSync('a'.repeat(40), 'print("v1")\n'),
+			);
+		else
+			for (const [path, text] of Object.entries({ ...WORKSPACE, '.git/config': '[core]\n' }))
+				await bucket.put(nb.workspaceFile(path), encoder.encode(text));
+		const recorded = recordingCompute();
+		const client = createTestApi({
+			bucket,
+			compute: recorded.compute,
+			deps: {
+				publicApps: makePublicConfig({
+					// One visitor per sandbox, so every new visitor cold-starts.
+					poolPolicy: { ...makePublicConfig().poolPolicy, maxVisitsPerSession: 1 },
+				}),
+			},
+		});
+		const base = `/projects/${project.id}/notebooks/${notebook.id}`;
+		const publish = async (approved: string[]) => {
+			const preview = await expectOk<{
+				version_id: string;
+				files: { path: string; sha256: string }[];
+			}>(await client.request('GET', `${base}/deep-links/publish-preview`));
+			return expectOk<{ publication_id: string; version_id: string }>(
+				await client.request('POST', `${base}/deep-links/publication`, {
+					version_id: preview.version_id,
+					files: preview.files
+						.filter((file) => approved.includes(file.path))
+						.map(({ path, sha256 }) => ({ path, sha256 })),
+				}),
+			);
+		};
+		await publish(['data/approved.csv']);
+		await publishLink(client, project.id, notebook.id, { slug: 'dash' });
+		const live = () => services.sessions.listActivePublicApps();
+		/** Opens a new visit and returns the files its sandbox received. */
+		const visit = async () => {
+			const before = new Set((await live()).map((session) => session.sandbox_id));
+			const opened = await openVisit(client, 'dash');
+			const started = (await live()).find((session) => !before.has(session.sandbox_id));
+			return { ...opened, files: started ? recorded.files(started.sandbox_id!) : new Map() };
+		};
+		const heartbeat = async (token: string) =>
+			(
+				await client.app.request('/api/public/v1/visits/heartbeat', {
+					method: 'POST',
+					headers: { [PUBLIC_VISIT_TOKEN_HEADER]: token },
+				})
+			).status;
+		return {
+			bucket,
+			services,
+			project,
+			notebook,
+			nb,
+			client,
+			base,
+			publish,
+			visit,
+			heartbeat,
+			live,
+			...recorded,
+		};
+	}
+
+	it('restores only the publication: approved files, no unselected, hidden, or Git files', async () => {
+		const t = await setup();
+		const { status, files } = await t.visit();
+		expect(status).toBe('running');
+		expect(files.get('notebook.py')).toBe('print("v1")\n');
+		expect(files.get('data/approved.csv')).toBe('approved\n');
+		expect([...files.keys()].filter((path) => /other|\.env|\.git/.test(path))).toEqual([]);
+	});
+
+	it('a Git sync does not change a running or newly started visit', async () => {
+		const t = await setup({ git: true });
+		const first = await t.visit();
+		expect(first.files.get('app.py')).toBe('print("v1")\n');
+		expect(first.files.get('data/approved.csv')).toBe('approved\n');
+		expect([...first.files.keys()].filter((path) => /other|\.env|\.git/.test(path))).toEqual([]);
+
+		await t.services.notebooks.synced.sync(
+			t.project.id,
+			t.notebook.id,
+			gitSync('b'.repeat(40), 'print("v2")\n'),
+		);
+
+		expect(await t.heartbeat(first.visit_token)).toBe(200);
+		const second = await t.visit();
+		expect(second.status).toBe('running');
+		expect(second.files.get('app.py')).toBe('print("v1")\n');
+	});
+
+	it('a start that resolved a superseded publication never runs it', async () => {
+		const t = await setup();
+		const publications = (t.client.deps.services ?? t.services).publicPublications;
+		const stale = await publications.active(t.project.id, t.notebook.id);
+		await t.services.notebooks.updateNotebook(
+			t.project.id,
+			t.notebook.id,
+			{ code: 'print("v2")\n' },
+			ACTOR,
+		);
+		await t.publish([]);
+		vi.spyOn(publications, 'active').mockResolvedValueOnce(stale);
+
+		const refused = await t.client.app.request('/api/public/v1/visits', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ slug: 'dash' }),
+		});
+		expect(refused.status).toBe(503);
+		expect(await t.live()).toEqual([]);
+		expect((await t.visit()).files.get('notebook.py')).toBe('print("v2")\n');
+	});
+
+	it('an editor save does not change a running or newly started visit', async () => {
+		const t = await setup();
+		const first = await t.visit();
+		await t.services.notebooks.updateNotebook(
+			t.project.id,
+			t.notebook.id,
+			{ code: 'print("v2")\n' },
+			ACTOR,
+		);
+		await t.bucket.put(t.nb.workspaceFile('data/approved.csv'), encoder.encode('edited\n'));
+
+		expect(await t.heartbeat(first.visit_token)).toBe(200);
+		const second = await t.visit();
+		expect(second.status).toBe('running');
+		expect(second.files.get('notebook.py')).toBe('print("v1")\n');
+		expect(second.files.get('data/approved.csv')).toBe('approved\n');
+	});
+
+	it('keeps serving the publication after its version is pruned', async () => {
+		const t = await setup();
+		await t.services.notebooks.updateNotebook(
+			t.project.id,
+			t.notebook.id,
+			{ code: 'print("v2")\n' },
+			ACTOR,
+		);
+		const { current_version_id } = await t.services.notebooks.getNotebookSource(
+			t.project.id,
+			t.notebook.id,
+		);
+		await t.services.sessions.advanceVersionPruneCutoff(
+			t.project.id,
+			t.notebook.id,
+			current_version_id!,
+		);
+		const { status, files } = await t.visit();
+		expect(status).toBe('running');
+		expect(files.get('notebook.py')).toBe('print("v1")\n');
+	});
+
+	it('publishing the latest version retires the old sandbox and the next visit serves it', async () => {
+		const t = await setup();
+		const first = await t.visit();
+		const [old] = await t.live();
+		await t.services.notebooks.updateNotebook(
+			t.project.id,
+			t.notebook.id,
+			{ code: 'print("v2")\n' },
+			ACTOR,
+		);
+		await t.publish([]);
+
+		expect(await t.heartbeat(first.visit_token)).toBe(404);
+		expect((await t.live()).map((session) => session.session_id)).not.toContain(old.session_id);
+		const next = await t.visit();
+		expect(next.files.get('notebook.py')).toBe('print("v2")\n');
+		expect(next.files.has('data/approved.csv')).toBe(false);
+	});
+
+	it.each(['missing', 'corrupt', 'without its entry', 'listing a hidden file'] as const)(
+		'fails closed when the manifest is %s',
+		async (kind) => {
+			const t = await setup();
+			const head = await readHead(t);
+			const manifest = t.nb.publicPublicationRecord(head.publication_id).manifest;
+			if (kind === 'missing') await t.bucket.delete(manifest);
+			else if (kind === 'corrupt') await t.bucket.put(manifest, '{"schema_version":1}');
+			else {
+				const stored = PublicPublicationManifestSchema.parse(
+					JSON.parse(await (await t.bucket.get(manifest))!.text()),
+				);
+				const files =
+					kind === 'without its entry'
+						? []
+						: [...stored.files, { path: '.env', size_bytes: 1, sha256: '0'.repeat(64) }];
+				await t.bucket.put(manifest, JSON.stringify({ ...stored, files }));
+			}
+
+			expect((await t.client.app.request('/api/public/v1/apps/dash')).status).toBe(404);
+			await expectError(
+				await t.client.app.request('/api/public/v1/visits', {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ slug: 'dash' }),
+				}),
+				404,
+			);
+			expect(await t.live()).toEqual([]);
+		},
+	);
+
+	it('leaves member app launches on the current version and workspace', async () => {
+		const t = await setup();
+		await t.services.notebooks.updateNotebook(
+			t.project.id,
+			t.notebook.id,
+			{ code: 'print("v2")\n' },
+			ACTOR,
+		);
+		const member = await expectOk<SessionView>(
+			await t.client.request('POST', `${t.base}/sessions`, { mode: 'app', app_visit_id: 'm' }),
+		);
+		const session = await t.services.sessions.getSession(
+			t.project.id,
+			member.session_id as Session['session_id'],
+		);
+		const files = t.files(session.sandbox_id!);
+		expect(files.get('notebook.py')).toBe('print("v2")\n');
+		expect(files.get('data/other.csv')).toBe('other\n');
+		expect(session.source_version_id).toBe(
+			(await t.services.notebooks.getNotebookSource(t.project.id, t.notebook.id))
+				.current_version_id,
+		);
+	});
+
+	async function readHead(t: Awaited<ReturnType<typeof setup>>) {
+		const object = await t.bucket.get(t.nb.publicPublication);
+		return object!.json<{ publication_id: string }>();
+	}
 });

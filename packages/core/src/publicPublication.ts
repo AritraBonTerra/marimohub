@@ -1,3 +1,4 @@
+import { decodeTime } from 'ulidx';
 import { z } from 'zod';
 import { isSafeWorkspacePath, isWorkspaceInternalPath } from './integrations/remoteWorkspace';
 import { NotebookIdSchema, UserIdSchema, VersionIdSchema } from './schema';
@@ -33,6 +34,11 @@ export const PublicPublicationManifestSchema = z.object({
 	published_at: utcTimestamp(),
 });
 export type PublicPublicationManifest = z.infer<typeof PublicPublicationManifestSchema>;
+
+/** When the published version was saved: version IDs embed their creation time. */
+export function publicationVersionSavedAt(publication: { version_id: string }): string {
+	return new Date(decodeTime(publication.version_id.slice('ver_'.length))).toISOString();
+}
 
 /** The notebook's active publication; the previous one is kept for starts already reading it. */
 export const PublicPublicationHeadSchema = z.object({
