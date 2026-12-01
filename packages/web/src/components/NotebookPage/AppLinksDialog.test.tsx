@@ -518,6 +518,7 @@ describe('AppLinksDialog publication review', () => {
 		labeled = false,
 		notebookFails = false,
 		teardownIncomplete = false,
+		patchTeardownOnce = false,
 		files = undefined as ReturnType<typeof file>[] | undefined,
 	} = {}) {
 		const state = { publication };
@@ -567,6 +568,12 @@ describe('AppLinksDialog publication review', () => {
 					});
 				if (method === 'PATCH') {
 					patches.push({ path: pathname, ...(JSON.parse(String(init?.body)) as object) });
+					if (patchTeardownOnce && patches.length === 1)
+						return jsonError(
+							'TEARDOWN_INCOMPLETE',
+							'The change is saved. Some running sessions are still stopping.',
+							503,
+						);
 					return ok({ ...saved, access: { mode: 'public' } });
 				}
 				if (pathname.endsWith('/deep-links')) return ok(links);
@@ -723,6 +730,33 @@ describe('AppLinksDialog publication review', () => {
 							registration_id: saved.registration_id,
 							access: { mode: 'public', allow_project_integrations: false },
 						},
+			]),
+		);
+	});
+
+	it('updates every public link even when one reports sessions still stopping', async () => {
+		const user = setupUser();
+		const t = setup({
+			publication: { ...published, version_id: 'ver_2' },
+			links: [
+				{ ...saved, access: { mode: 'public', allow_project_integrations: true } },
+				{
+					slug: 'second',
+					registration_id: '01ARZ3NDEKTSV4RRFFQ69G5FAW',
+					access: { mode: 'public', allow_project_integrations: true },
+				},
+			],
+			patchTeardownOnce: true,
+		});
+		await user.click(await screen.findByRole('button', { name: 'Review and republish' }));
+		await user.click(
+			await screen.findByRole('checkbox', { name: /Include this project’s integrations/ }),
+		);
+		await user.click(screen.getByRole('button', { name: 'Publish' }));
+		await waitFor(() =>
+			expect(t.patches.map((patch) => (patch as { path: string }).path)).toEqual([
+				'/api/v1/projects/proj-1/notebooks/nb-1/deep-links/sales',
+				'/api/v1/projects/proj-1/notebooks/nb-1/deep-links/second',
 			]),
 		);
 	});

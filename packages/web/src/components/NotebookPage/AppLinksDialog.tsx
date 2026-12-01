@@ -449,18 +449,38 @@ export function AppLinksDialog({
 	/** Brings every public link's integrations opt-in in line with the republish review. */
 	const applyIntegrationsChoice = async (include: boolean) => {
 		let changed = false;
+		let stopping = false;
+		const failed: string[] = [];
+		// Every link is attempted: stopping early would leave later links on the old choice.
 		for (const link of publicLinks) {
 			if (Boolean(link.access?.allow_project_integrations) === include) continue;
-			await updateAccess.mutateAsync({
-				slug: link.slug,
-				registration_id: link.registration_id,
-				access: { mode: 'public', allow_project_integrations: include },
-			});
-			changed = true;
+			try {
+				await updateAccess.mutateAsync({
+					slug: link.slug,
+					registration_id: link.registration_id,
+					access: { mode: 'public', allow_project_integrations: include },
+				});
+				changed = true;
+			} catch (error) {
+				// The change is saved; the hub keeps stopping the old sessions.
+				if (error instanceof ApiRequestError && error.code === 'TEARDOWN_INCOMPLETE') {
+					changed = true;
+					stopping = true;
+				} else failed.push(link.slug);
+			}
 		}
+		if (failed.length > 0) {
+			toast.error(
+				`Integrations were not updated for ${failed.join(', ')}. Review and republish again.`,
+			);
+			return;
+		}
+		updateAccess.reset();
 		if (changed)
 			toast.success(
-				include ? 'Public links use project integrations' : 'Project integrations removed',
+				`${include ? 'Public links use project integrations' : 'Project integrations removed'}${
+					stopping ? '. Some running sessions are still stopping.' : ''
+				}`,
 			);
 	};
 	const removeLink = (link: { slug: string; registration_id: string }) =>
