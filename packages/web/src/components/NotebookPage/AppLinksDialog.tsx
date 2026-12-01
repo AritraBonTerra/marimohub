@@ -155,6 +155,9 @@ function PublishReviewDialog({
 }) {
 	const preview = usePublishPreviewQuery(projectId, notebookId, isOpen);
 	const publish = usePublishNotebook(projectId, notebookId);
+	// Pre-publication updates count as publishing, so the review stays locked through them.
+	const [preparing, setPreparing] = useState(false);
+	const publishing = preparing || publish.isPending;
 	const [selection, setSelection] = useState<{ version_id: string; paths: Set<string> } | null>(
 		null,
 	);
@@ -198,8 +201,12 @@ function PublishReviewDialog({
 	const submit = async (body: Parameters<typeof publish.mutate>[0]) => {
 		// Integrations come off before the new version goes live, so no visitor ever gets the new
 		// version with credentials the owner just excluded.
-		if (includeProjectIntegrations === false && beforePublish && !(await beforePublish(false)))
-			return;
+		if (publishing) return;
+		if (includeProjectIntegrations === false && beforePublish) {
+			setPreparing(true);
+			const ready = await beforePublish(false).finally(() => setPreparing(false));
+			if (!ready) return;
+		}
 		publish.mutate(body, {
 			onSuccess: () => {
 				toast.success('Published for public links');
@@ -245,7 +252,7 @@ function PublishReviewDialog({
 			variant="primary"
 			confirmLabel="Publish"
 			pendingLabel="Publishing…"
-			isPending={publish.isPending}
+			isPending={publishing}
 			confirmDisabled={!review || drifted}
 			description="Public links serve only this version and the files below. Nothing else in the workspace reaches visitors."
 			onConfirm={() => {
@@ -330,7 +337,7 @@ function PublishReviewDialog({
 							checked={includeProjectIntegrations === true}
 							onChange={setIncludeIntegrations}
 							integrations={integrationsOptIn.integrations}
-							disabled={publish.isPending}
+							disabled={publishing}
 						/>
 					) : (
 						usesProjectIntegrations && <Callout variant="warning">{INTEGRATIONS_WARNING}</Callout>
