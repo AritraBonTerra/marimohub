@@ -521,7 +521,7 @@ describe('AppLinksDialog publication review', () => {
 		patchTeardownOnce = false,
 		files = undefined as ReturnType<typeof file>[] | undefined,
 	} = {}) {
-		const state = { publication };
+		const state = { publication, links };
 		let publicationLookups = 0;
 		const failing = { notebook: notebookFails };
 		const posts: unknown[] = [];
@@ -576,7 +576,7 @@ describe('AppLinksDialog publication review', () => {
 						);
 					return ok({ ...saved, access: { mode: 'public' } });
 				}
-				if (pathname.endsWith('/deep-links')) return ok(links);
+				if (pathname.endsWith('/deep-links')) return ok(state.links);
 				if (pathname.endsWith('/capabilities'))
 					return ok({ public_app_links: { available: true, allow_project_integrations: true } });
 				if (pathname.endsWith('/notebooks/nb-1') && failing.notebook)
@@ -758,6 +758,32 @@ describe('AppLinksDialog publication review', () => {
 				'/api/v1/projects/proj-1/notebooks/nb-1/deep-links/sales',
 				'/api/v1/projects/proj-1/notebooks/nb-1/deep-links/second',
 			]),
+		);
+	});
+
+	it('does not make public again a link another manager made private during the review', async () => {
+		const user = setupUser();
+		const second = {
+			slug: 'second',
+			registration_id: '01ARZ3NDEKTSV4RRFFQ69G5FAW',
+			access: { mode: 'public', allow_project_integrations: true },
+		};
+		const t = setup({
+			publication: { ...published, version_id: 'ver_2' },
+			links: [{ ...saved, access: { mode: 'public', allow_project_integrations: true } }, second],
+		});
+		await user.click(await screen.findByRole('button', { name: 'Review and republish' }));
+		await user.click(
+			await screen.findByRole('checkbox', { name: /Include this project’s integrations/ }),
+		);
+		t.state.links = [
+			{ ...saved, access: { mode: 'public', allow_project_integrations: true } },
+			{ ...second, access: { mode: 'inherit' } },
+		];
+		await user.click(screen.getByRole('button', { name: 'Publish' }));
+		await waitFor(() => expect(t.patches).toHaveLength(1));
+		expect((t.patches[0] as { path: string }).path).toBe(
+			'/api/v1/projects/proj-1/notebooks/nb-1/deep-links/sales',
 		);
 	});
 

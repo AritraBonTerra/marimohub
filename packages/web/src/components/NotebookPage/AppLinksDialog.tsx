@@ -79,10 +79,12 @@ function IntegrationsOptIn({
 	checked,
 	onChange,
 	integrations,
+	disabled = false,
 }: {
 	checked: boolean;
 	onChange: (checked: boolean) => void;
 	integrations: readonly ProjectIntegration[];
+	disabled?: boolean;
 }) {
 	const id = useId();
 	return (
@@ -94,6 +96,7 @@ function IntegrationsOptIn({
 					type="checkbox"
 					className="mt-1"
 					checked={checked}
+					disabled={disabled}
 					onChange={(event) => onChange(event.target.checked)}
 				/>
 				<label id={`${id}-label`} htmlFor={id} className="cursor-pointer">
@@ -320,6 +323,7 @@ function PublishReviewDialog({
 							checked={includeProjectIntegrations === true}
 							onChange={setIncludeIntegrations}
 							integrations={integrationsOptIn.integrations}
+							disabled={publish.isPending}
 						/>
 					) : (
 						usesProjectIntegrations && <Callout variant="warning">{INTEGRATIONS_WARNING}</Callout>
@@ -451,8 +455,15 @@ export function AppLinksDialog({
 		let changed = false;
 		let stopping = false;
 		const failed: string[] = [];
+		// Reload first: a link another manager made private since must not be made public again.
+		const refreshed = await links.refetch();
+		if (refreshed.isError || !refreshed.data) {
+			toast.error('The links could not be reloaded, so integrations were not updated.');
+			return;
+		}
+		const stillPublic = refreshed.data.filter((link) => link.access?.mode === 'public');
 		// Every link is attempted: stopping early would leave later links on the old choice.
-		for (const link of publicLinks) {
+		for (const link of stillPublic) {
 			if (Boolean(link.access?.allow_project_integrations) === include) continue;
 			try {
 				await updateAccess.mutateAsync({
