@@ -360,6 +360,55 @@ describe('AppLinksDialog', () => {
 		).toBeInTheDocument();
 	});
 
+	it('renames a link, showing a taken slug inline and the new URL afterwards', async () => {
+		const user = setupUser();
+		const renames: [string, unknown][] = [];
+		let links = [saved];
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				if (init?.method === 'POST') {
+					const body = JSON.parse(String(init.body)) as { new_slug: string };
+					renames.push([String(input), body]);
+					if (body.new_slug === 'taken')
+						return jsonError('CONFLICT', 'This app slug is already registered', 409);
+					links = [{ slug: body.new_slug, registration_id: '01ARZ3NDEKTSV4RRFFQ69G5FAW' }];
+					return ok(links[0]);
+				}
+				return ok(String(input).includes('/deep-links') ? links : []);
+			}),
+		);
+		renderWithClient(
+			<AppLinksDialog projectId="proj-1" notebookId="nb-1" canManage onClose={() => {}} />,
+			{ toaster: true },
+		);
+		await user.click(await screen.findByRole('button', { name: 'Rename sales' }));
+		const input = screen.getByRole('textbox', { name: 'New slug for sales' });
+		expect(input).toHaveValue('sales');
+		expect(screen.getByText(/Old URLs stop working/)).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Rename' })).toBeDisabled();
+		await user.clear(input);
+		await user.type(input, 'Taken');
+		await user.click(screen.getByRole('button', { name: 'Rename' }));
+		expect(await screen.findByRole('alert')).toHaveTextContent(
+			'This app slug is already registered',
+		);
+
+		await user.clear(input);
+		await user.type(input, 'team/sales');
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		expect(screen.getByText(`${window.location.origin}/app/team/sales`)).toBeInTheDocument();
+		await user.click(screen.getByRole('button', { name: 'Rename' }));
+		expect(await screen.findByRole('button', { name: 'Copy team/sales' })).toBeInTheDocument();
+		expect(screen.queryByRole('textbox', { name: /New slug/ })).not.toBeInTheDocument();
+		expect(renames).toHaveLength(2);
+		expect(renames[1][0]).toContain('/deep-links/sales/rename');
+		expect(renames[1][1]).toEqual({
+			registration_id: saved.registration_id,
+			new_slug: 'team/sales',
+		});
+	});
+
 	it('clears a failed create message when the slug changes', async () => {
 		const user = setupUser();
 		setup(true, true);
@@ -469,8 +518,11 @@ describe('AppLinksDialog publication review', () => {
 		labeled = false,
 		notebookFails = false,
 		teardownIncomplete = false,
+		patchTeardownOnce = false,
+		files = undefined as ReturnType<typeof file>[] | undefined,
 	} = {}) {
-		const state = { publication };
+		const state = { publication, links };
+		const order: string[] = [];
 		let publicationLookups = 0;
 		const failing = { notebook: notebookFails };
 		const posts: unknown[] = [];
@@ -486,6 +538,7 @@ describe('AppLinksDialog publication review', () => {
 				);
 				const method = init?.method ?? 'GET';
 				if (pathname.endsWith('/deep-links/publication') && method === 'POST') {
+					order.push('publish');
 					posts.push(JSON.parse(String(init?.body)));
 					if (drifting) {
 						drifting = false;
@@ -512,13 +565,21 @@ describe('AppLinksDialog publication review', () => {
 				if (pathname.endsWith('/deep-links/publish-preview'))
 					return ok({
 						...previewFor(hash(++previews === 1 ? 'a' : 'b')),
+						...(files ? { files } : {}),
 						publication: state.publication,
 					});
 				if (method === 'PATCH') {
-					patches.push(JSON.parse(String(init?.body)));
+					order.push('patch');
+					patches.push({ path: pathname, ...(JSON.parse(String(init?.body)) as object) });
+					if (patchTeardownOnce && patches.length === 1)
+						return jsonError(
+							'TEARDOWN_INCOMPLETE',
+							'The change is saved. Some running sessions are still stopping.',
+							503,
+						);
 					return ok({ ...saved, access: { mode: 'public' } });
 				}
-				if (pathname.endsWith('/deep-links')) return ok(links);
+				if (pathname.endsWith('/deep-links')) return ok(state.links);
 				if (pathname.endsWith('/capabilities'))
 					return ok({ public_app_links: { available: true, allow_project_integrations: true } });
 				if (pathname.endsWith('/notebooks/nb-1') && failing.notebook)
@@ -543,6 +604,7 @@ describe('AppLinksDialog publication review', () => {
 			publicationLookups: () => publicationLookups,
 			failing,
 			state,
+			order,
 		};
 	}
 
@@ -575,6 +637,190 @@ describe('AppLinksDialog publication review', () => {
 		);
 	});
 
+	it('shows files as folders whose checkbox selects every file below it', async () => {
+		const user = setupUser();
+		const t = setup({
+			files: [
+				file('helpers.py', hash('a'), true),
+				file('data/raw/a.csv', hash('1'), false),
+				file('data/raw/b.csv', hash('2'), false),
+				file('data/c.csv', hash('3'), false),
+				file('lib/util.py', hash('4'), true),
+			],
+		});
+		expect(await screen.findByText(/Not published yet/)).toBeInTheDocument();
+		await user.click(screen.getByRole('button', { name: 'Make public' }));
+		const data = await screen.findByRole('checkbox', { name: 'data/' });
+		// Folders come first and only the one holding a preselected file starts expanded.
+		expect(screen.getAllByRole('checkbox').map((box) => box.getAttribute('aria-label'))).toEqual([
+			'data/',
+			'lib/',
+			'lib/util.py',
+			'helpers.py',
+		]);
+		expect(screen.getByRole('button', { name: 'data' })).toHaveAttribute('aria-expanded', 'false');
+		expect(screen.getByRole('checkbox', { name: 'lib/' })).toBeChecked();
+		expect(screen.getByText('2 of 5 selected')).toBeInTheDocument();
+
+		await user.click(data);
+		expect(data).toBeChecked();
+		expect(screen.getByText('5 of 5 selected')).toBeInTheDocument();
+		await user.click(screen.getByRole('button', { name: 'data' }));
+		await user.click(screen.getByRole('button', { name: 'data/raw' }));
+		expect(screen.getByRole('button', { name: 'data' })).toHaveAttribute('aria-expanded', 'true');
+		await user.click(screen.getByRole('checkbox', { name: 'data/raw/a.csv' }));
+		expect(data).toBePartiallyChecked();
+		expect(screen.getByRole('checkbox', { name: 'data/raw/' })).toBePartiallyChecked();
+		expect(screen.getByText('2/3')).toBeInTheDocument();
+
+		await user.click(screen.getByRole('checkbox', { name: 'data/raw/' }));
+		await user.click(data);
+		expect(data).not.toBeChecked();
+		expect(data).not.toBePartiallyChecked();
+		await user.click(screen.getByRole('checkbox', { name: 'data/raw/b.csv' }));
+		await user.click(screen.getByRole('button', { name: 'Publish' }));
+		await waitFor(() =>
+			expect(t.posts).toEqual([
+				{
+					version_id: 'ver_2',
+					files: [
+						{ path: 'helpers.py', sha256: hash('a') },
+						{ path: 'data/raw/b.csv', sha256: hash('2') },
+						{ path: 'lib/util.py', sha256: hash('4') },
+					],
+				},
+			]),
+		);
+	});
+
+	it.each([
+		['opts every public link in', true],
+		['opts every public link out', false],
+	])('republishing %s, changing only links that differ', async (_, include) => {
+		const user = setupUser();
+		const t = setup({
+			publication: { ...published, version_id: 'ver_2' },
+			links: [
+				{ ...saved, access: { mode: 'public', allow_project_integrations: true } },
+				{
+					slug: 'plain',
+					registration_id: '01ARZ3NDEKTSV4RRFFQ69G5FAW',
+					access: { mode: 'public' },
+				},
+				{ slug: 'private', registration_id: '01ARZ3NDEKTSV4RRFFQ69G5FAY' },
+			],
+		});
+		await user.click(await screen.findByRole('button', { name: 'Review and republish' }));
+		const optIn = await screen.findByRole('checkbox', {
+			name: /Include this project’s integrations/,
+		});
+		expect(optIn).not.toBeChecked();
+		if (include) {
+			await user.click(optIn);
+			expect(screen.getByText(/approved queries run with the project’s integration/)).toBeVisible();
+		}
+		await user.click(screen.getByRole('button', { name: 'Publish' }));
+		await waitFor(() => expect(t.posts).toHaveLength(1));
+		await waitFor(() =>
+			expect(t.patches).toEqual([
+				include
+					? {
+							path: '/api/v1/projects/proj-1/notebooks/nb-1/deep-links/plain',
+							registration_id: '01ARZ3NDEKTSV4RRFFQ69G5FAW',
+							access: { mode: 'public', allow_project_integrations: true },
+						}
+					: {
+							path: '/api/v1/projects/proj-1/notebooks/nb-1/deep-links/sales',
+							registration_id: saved.registration_id,
+							access: { mode: 'public', allow_project_integrations: false },
+						},
+			]),
+		);
+	});
+
+	it('updates every public link even when one reports sessions still stopping', async () => {
+		const user = setupUser();
+		const t = setup({
+			publication: { ...published, version_id: 'ver_2' },
+			links: [
+				{ ...saved, access: { mode: 'public', allow_project_integrations: true } },
+				{
+					slug: 'second',
+					registration_id: '01ARZ3NDEKTSV4RRFFQ69G5FAW',
+					access: { mode: 'public', allow_project_integrations: true },
+				},
+			],
+			patchTeardownOnce: true,
+		});
+		await user.click(await screen.findByRole('button', { name: 'Review and republish' }));
+		await user.click(
+			await screen.findByRole('checkbox', { name: /Include this project’s integrations/ }),
+		);
+		await user.click(screen.getByRole('button', { name: 'Publish' }));
+		await waitFor(() =>
+			expect(t.patches.map((patch) => (patch as { path: string }).path)).toEqual([
+				'/api/v1/projects/proj-1/notebooks/nb-1/deep-links/sales',
+				'/api/v1/projects/proj-1/notebooks/nb-1/deep-links/second',
+			]),
+		);
+	});
+
+	it('does not make public again a link another manager made private during the review', async () => {
+		const user = setupUser();
+		const second = {
+			slug: 'second',
+			registration_id: '01ARZ3NDEKTSV4RRFFQ69G5FAW',
+			access: { mode: 'public', allow_project_integrations: true },
+		};
+		const t = setup({
+			publication: { ...published, version_id: 'ver_2' },
+			links: [{ ...saved, access: { mode: 'public', allow_project_integrations: true } }, second],
+		});
+		await user.click(await screen.findByRole('button', { name: 'Review and republish' }));
+		await user.click(
+			await screen.findByRole('checkbox', { name: /Include this project’s integrations/ }),
+		);
+		t.state.links = [
+			{ ...saved, access: { mode: 'public', allow_project_integrations: true } },
+			{ ...second, access: { mode: 'inherit' } },
+		];
+		await user.click(screen.getByRole('button', { name: 'Publish' }));
+		await waitFor(() => expect(t.patches).toHaveLength(1));
+		expect((t.patches[0] as { path: string }).path).toBe(
+			'/api/v1/projects/proj-1/notebooks/nb-1/deep-links/sales',
+		);
+	});
+
+	it('removes integrations before the new version goes live', async () => {
+		const user = setupUser();
+		const t = setup({
+			publication: { ...published, version_id: 'ver_2' },
+			links: [{ ...saved, access: { mode: 'public', allow_project_integrations: true } }],
+		});
+		await user.click(await screen.findByRole('button', { name: 'Review and republish' }));
+		await user.click(
+			await screen.findByRole('checkbox', { name: /Include this project’s integrations/ }),
+		);
+		await user.click(screen.getByRole('button', { name: 'Publish' }));
+		await waitFor(() => expect(t.order).toEqual(['patch', 'publish']));
+	});
+
+	it('starts the republish opt-in checked when every public link already opts in', async () => {
+		const user = setupUser();
+		const t = setup({
+			publication: { ...published, version_id: 'ver_2' },
+			links: [{ ...saved, access: { mode: 'public', allow_project_integrations: true } }],
+		});
+		await user.click(await screen.findByRole('button', { name: 'Review and republish' }));
+		expect(
+			await screen.findByRole('checkbox', { name: /Include this project’s integrations/ }),
+		).toBeChecked();
+		await user.click(screen.getByRole('button', { name: 'Publish' }));
+		await waitFor(() => expect(t.posts).toHaveLength(1));
+		await waitFor(() => expect(screen.queryByRole('dialog', { name: /Review/ })).toBeNull());
+		expect(t.patches).toEqual([]);
+	});
+
 	it('publishes exactly the checked files before making the first link public', async () => {
 		const user = setupUser();
 		const t = setup();
@@ -605,6 +851,7 @@ describe('AppLinksDialog publication review', () => {
 		await waitFor(() =>
 			expect(t.patches).toEqual([
 				{
+					path: '/api/v1/projects/proj-1/notebooks/nb-1/deep-links/sales',
 					registration_id: saved.registration_id,
 					access: { mode: 'public', allow_project_integrations: true },
 				},

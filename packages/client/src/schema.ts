@@ -1338,6 +1338,26 @@ export interface paths {
 		patch: operations['deep-links.updateAccess'];
 		trace?: never;
 	};
+	'/api/v1/projects/{pid}/notebooks/{nid}/deep-links/{slug}/rename': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		get?: never;
+		put?: never;
+		/**
+		 * Move an app link to a new slug
+		 * @description Moves the link to the new slug with the same access and project integrations opt-in, then releases the old slug for reuse. Old URLs stop working. A 409 means the new slug is taken or the link changed since the caller read it. Renaming a public link requires a browser session and the `deep-link.publish` permission; it issues a new public grant, which stops every public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the rename is saved but some sandboxes are still stopping. Repeat the request under the new slug to retry.
+		 */
+		post: operations['deep-links.rename'];
+		delete?: never;
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
 	'/api/v1/projects/{pid}/notebooks/{nid}/deep-links': {
 		parameters: {
 			query?: never;
@@ -15229,6 +15249,116 @@ export interface operations {
 		};
 		responses: {
 			/** @description Updated app link */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: true;
+						data: components['schemas']['DeepLink'];
+					};
+				};
+			};
+			/** @description Authentication required */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Access forbidden */
+			403: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Not found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Request body too large */
+			413: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Validation error */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Internal server error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Service unavailable */
+			503: {
+				headers: {
+					/** @description Seconds to wait before retrying. */
+					'Retry-After': string;
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+		};
+	};
+	'deep-links.rename': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path: {
+				pid: string;
+				nid: string;
+				slug: string;
+			};
+			cookie?: never;
+		};
+		requestBody: {
+			content: {
+				'application/json': {
+					/** Format: ulid */
+					registration_id: string;
+					new_slug: string;
+				};
+			};
+		};
+		responses: {
+			/** @description Renamed app link */
 			200: {
 				headers: {
 					[name: string]: unknown;

@@ -278,6 +278,24 @@ const release = createRoute({
 	},
 });
 
+const rename = createRoute({
+	method: 'post',
+	path: `${notebookPath}/{slug}/rename`,
+	operationId: 'deep-links.rename',
+	tags: ['App links'],
+	summary: 'Move an app link to a new slug',
+	description:
+		'Moves the link to the new slug with the same access and project integrations opt-in, then releases the old slug for reuse. Old URLs stop working. A 409 means the new slug is taken or the link changed since the caller read it. Renaming a public link requires a browser session and the `deep-link.publish` permission; it issues a new public grant, which stops every public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the rename is saved but some sandboxes are still stopping. Repeat the request under the new slug to retry.',
+	request: {
+		params: NotebookIdParam.extend(SlugParam.shape),
+		body: jsonBody(z.strictObject({ registration_id: ulidString(), new_slug: DeepLinkSlugSchema })),
+	},
+	responses: {
+		200: jsonContent(LinkResponse, 'Renamed app link'),
+		...errors,
+	},
+});
+
 function withoutSchemaVersion<T extends { schema_version: number }>({
 	schema_version: _schema_version,
 	...rest
@@ -290,6 +308,7 @@ const app = createApp();
 app.openAPIRegistry.registerPath(resolve);
 app.openAPIRegistry.registerPath(updateAccess);
 app.openAPIRegistry.registerPath(release);
+app.openAPIRegistry.registerPath(rename);
 app.openapi({ ...resolve, path: '/deep-links/:slug{[\\s\\S]+}', hide: true }, async (c) => {
 	const deps = c.get('deps');
 	const user = c.get('user');
@@ -516,6 +535,70 @@ app.openapi(publish, async (c) => {
 	}
 	return c.json({ success: true as const, data: withoutSchemaVersion(publication) }, 200);
 });
+app.openapi(
+	{ ...rename, path: `${notebookPath}/:slug{[\\s\\S]+}/rename`, hide: true },
+	async (c) => {
+		const deps = c.get('deps');
+		const user = c.get('user');
+		const { pid, nid, slug } = c.req.valid('param');
+		const body = c.req.valid('json');
+		const target = { kind: 'app' as const, project_id: pid, notebook_id: nid };
+		const project = await assertProjectRole(
+			deps.services.projects,
+			pid,
+			user,
+			'deep-link.manage',
+			deps,
+		);
+		await loadAuthorizedNotebookMeta(deps, project, nid, user, 'deep-link.manage');
+		const existing = (await deps.services.deepLinks.list(target)).find(
+			(link) => link.slug === slug,
+		);
+		if (!existing) throw new NotFoundError('App link not found');
+		const wasPublic = existing.access.mode === 'public';
+		if (wasPublic) {
+			await authorizePublish(c, pid, nid, 'rename a public app link');
+			if (
+				existing.access.allow_project_integrations &&
+				!deps.publicApps?.allowProjectIntegrations
+			) {
+				throw new ValidationError(
+					'Project integrations for public app links are disabled on this deployment',
+				);
+			}
+		}
+		// The service refuses a link that became public after this check.
+		const link = await deps.services.deepLinks.rename(
+			slug,
+			body.new_slug,
+			target,
+			body.registration_id,
+			{
+				actor: user.id,
+				allowPublic: wasPublic,
+			},
+		);
+		if (link.slug !== slug) {
+			await deps.services.events
+				.append({
+					event: 'deep_link.renamed',
+					actor: user.id,
+					project_id: pid,
+					notebook_id: nid,
+					slug: link.slug,
+					previous_slug: slug,
+					public: link.access.mode === 'public',
+				})
+				.catch(() => {});
+		}
+		if (!(await retirePublicApps(deps, pid, nid))) {
+			throw new TeardownIncompleteError(
+				'The app link is renamed. Some running sessions are still stopping.',
+			);
+		}
+		return c.json({ success: true as const, data: link }, 200);
+	},
+);
 app.openapi({ ...release, path: `${notebookPath}/:slug{[\\s\\S]+}`, hide: true }, async (c) => {
 	const deps = c.get('deps');
 	const user = c.get('user');

@@ -112,6 +112,30 @@ export function useUpdateDeepLinkAccess(pid: string, nid: string) {
 	});
 }
 
+export function useRenameDeepLink(pid: string, nid: string) {
+	const client = useQueryClient();
+	return useMutation({
+		meta: { suppressErrorToast: true },
+		mutationFn: ({
+			slug,
+			registration_id,
+			new_slug,
+		}: {
+			slug: string;
+			registration_id: string;
+			new_slug: string;
+		}) =>
+			apiData(
+				apiClient.POST('/api/v1/projects/{pid}/notebooks/{nid}/deep-links/{slug}/rename', {
+					params: { path: { pid, nid, slug } },
+					body: { registration_id, new_slug },
+				}),
+			),
+		// A failed request may have saved the rename; see TEARDOWN_INCOMPLETE.
+		onSettled: () => client.invalidateQueries({ queryKey: ['deep-links'] }),
+	});
+}
+
 export function useReleaseDeepLink(pid: string, nid: string) {
 	const client = useQueryClient();
 	return useMutation({

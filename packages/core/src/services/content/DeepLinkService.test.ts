@@ -448,4 +448,120 @@ describe('DeepLinkService', () => {
 		expect(movedRaw.target.project_id).toBe(destProject.id);
 		expect(movedRaw.access).toEqual({ mode: 'inherit' });
 	});
+
+	describe('rename', () => {
+		const publicLink = async (allow_project_integrations?: boolean) => {
+			const link = await register(first, 'sales');
+			return (
+				await services.deepLinks.setAccess(
+					link.slug,
+					first,
+					link.registration_id,
+					{ mode: 'public', allow_project_integrations },
+					ACTOR,
+				)
+			).link;
+		};
+		const rename = (
+			from: { slug: string; registration_id: string },
+			to: string,
+			allowPublic = true,
+		) =>
+			services.deepLinks.rename(from.slug, to, first, from.registration_id, {
+				actor: uid('renamer'),
+				allowPublic,
+			});
+
+		it('moves a public link with its integrations opt-in to a fresh grant', async () => {
+			const old = await publicLink(true);
+			const before = await services.deepLinks.publicAccessState(
+				first.project_id,
+				first.notebook_id,
+			);
+			const renamed = await rename(old, 'team/sales');
+			expect(renamed).toMatchObject({
+				slug: 'team/sales',
+				target: first,
+				access: { mode: 'public', allow_project_integrations: true, enabled_by: uid('renamer') },
+			});
+			expect(renamed.registration_id).not.toBe(old.registration_id);
+			expect(renamed.access.grant_id).not.toBe(old.access.grant_id);
+			await expect(services.deepLinks.resolve('sales')).rejects.toBeInstanceOf(NotFoundError);
+			expect(await services.deepLinks.resolve('team/sales')).toEqual(renamed);
+			expect(await services.deepLinks.list(first)).toEqual([renamed]);
+			expect(
+				await services.deepLinks.publicAccessState(first.project_id, first.notebook_id),
+			).not.toBe(before);
+		});
+
+		it('keeps a private link private and frees the old slug for reuse', async () => {
+			const old = await register(first, 'sales');
+			const renamed = await rename(old, 'revenue');
+			expect(renamed.access).toEqual({ mode: 'inherit' });
+			expect(await register(second, 'sales')).toMatchObject({ target: second });
+		});
+
+		it('refuses a taken slug, a stale registration, or a public link without permission', async () => {
+			const old = await register(first, 'sales');
+			const sibling = await register(first, 'revenue');
+			await register(second, 'taken');
+			await expect(rename(old, 'taken')).rejects.toBeInstanceOf(ConflictError);
+			await expect(rename(old, sibling.slug)).rejects.toBeInstanceOf(ConflictError);
+			await expect(
+				rename({ ...old, registration_id: sibling.registration_id }, 'other'),
+			).rejects.toBeInstanceOf(ConflictError);
+			await expect(rename(old, 'Bad Slug')).rejects.toBeInstanceOf(ValidationError);
+			await services.deepLinks.setAccess(
+				old.slug,
+				first,
+				old.registration_id,
+				{ mode: 'public' },
+				ACTOR,
+			);
+			await expect(rename(old, 'other', false)).rejects.toBeInstanceOf(ConflictError);
+			expect(await services.deepLinks.resolve('sales')).toMatchObject({
+				registration_id: old.registration_id,
+			});
+			await expect(services.deepLinks.resolve('other')).rejects.toBeInstanceOf(NotFoundError);
+		});
+
+		it('keeps the old link and frees the new slug when access changes mid-rename', async () => {
+			const old = await publicLink();
+			const get = bucket.get.bind(bucket);
+			let reads = 0;
+			vi.spyOn(bucket, 'get').mockImplementation(async (key, options) => {
+				// The second read of the old slug is the release check; make the link private first.
+				if (key === paths.deepLink('sales') && ++reads === 2) {
+					vi.mocked(bucket.get).mockRestore();
+					await services.deepLinks.setAccess(
+						'sales',
+						first,
+						old.registration_id,
+						{ mode: 'inherit' },
+						ACTOR,
+					);
+				}
+				return get(key, options);
+			});
+			await expect(rename(old, 'team/sales')).rejects.toBeInstanceOf(ConflictError);
+			expect((await services.deepLinks.resolve('sales')).access).toEqual({ mode: 'inherit' });
+			await expect(services.deepLinks.resolve('team/sales')).rejects.toBeInstanceOf(NotFoundError);
+		});
+
+		it('does not keep the new slug when the link is removed mid-rename', async () => {
+			const old = await publicLink();
+			const get = bucket.get.bind(bucket);
+			let reads = 0;
+			vi.spyOn(bucket, 'get').mockImplementation(async (key, options) => {
+				if (key === paths.deepLink('sales') && ++reads === 2) {
+					vi.mocked(bucket.get).mockRestore();
+					await services.deepLinks.release('sales', first, old.registration_id);
+				}
+				return get(key, options);
+			});
+			await expect(rename(old, 'team/sales')).rejects.toBeInstanceOf(ConflictError);
+			await expect(services.deepLinks.resolve('sales')).rejects.toBeInstanceOf(NotFoundError);
+			await expect(services.deepLinks.resolve('team/sales')).rejects.toBeInstanceOf(NotFoundError);
+		});
+	});
 });

@@ -443,6 +443,67 @@ describe('App link routes', () => {
 		await expectError(await api.request('POST', base, body), 422);
 	});
 
+	it('renames a link: the old slug 404s, the new one resolves, and a taken slug is a conflict', async () => {
+		const link = await createLink();
+		await expectOk(await api.request('POST', base, { slug: 'taken' }));
+		await expectError(
+			await api.request('POST', `${base}/sales/rename`, {
+				registration_id: link.registration_id,
+				new_slug: 'taken',
+			}),
+			409,
+			'CONFLICT',
+		);
+		await expectError(
+			await api.request('POST', `${base}/sales/rename`, {
+				registration_id: link.registration_id,
+				new_slug: 'Bad Slug',
+			}),
+			422,
+		);
+		const viewer = uid('viewer');
+		await api.deps.services.projects.addMember(
+			target.project_id,
+			{ user_id: viewer },
+			'viewer',
+			ACTOR,
+		);
+		await expectError(
+			await createTestApi({ bucket: api.bucket, userId: viewer }).request(
+				'POST',
+				`${base}/sales/rename`,
+				{ registration_id: link.registration_id, new_slug: 'team/sales' },
+			),
+			403,
+		);
+		const renamed = await expectOk<DeepLink>(
+			await api.request('POST', `${base}/sales/rename`, {
+				registration_id: link.registration_id,
+				new_slug: 'team/sales',
+			}),
+		);
+		expect(renamed).toMatchObject({ slug: 'team/sales', target, access: { mode: 'inherit' } });
+		await expectError(await api.request('GET', '/deep-links/sales'), 404);
+		expect(await expectOk(await api.request('GET', '/deep-links/team/sales'))).toMatchObject(
+			renamed,
+		);
+		// A multi-segment slug still routes to the rename.
+		const again = await expectOk<DeepLink>(
+			await api.request('POST', `${base}/team/sales/rename`, {
+				registration_id: renamed.registration_id,
+				new_slug: 'revenue',
+			}),
+		);
+		expect(again.slug).toBe('revenue');
+		await expectError(
+			await api.request('POST', `${base}/team/sales/rename`, {
+				registration_id: renamed.registration_id,
+				new_slug: 'other',
+			}),
+			404,
+		);
+	});
+
 	it('requires the registration ID for release', async () => {
 		await createLink();
 		await expectError(await api.request('DELETE', `${base}/sales`), 422);
