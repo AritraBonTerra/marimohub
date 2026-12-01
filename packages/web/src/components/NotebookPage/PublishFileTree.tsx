@@ -24,7 +24,7 @@ const byKindThenName = (a: TreeNode, b: TreeNode) =>
 			: 1;
 
 /** Nests slash-separated paths into folders, sorted with folders first. */
-export function buildFileTree(paths: readonly string[]): TreeNode[] {
+function buildFileTree(paths: readonly string[]): TreeNode[] {
 	const root: FolderNode = { kind: 'folder', name: '', path: '', files: [], children: [] };
 	const folders = new Map<string, FolderNode>([['', root]]);
 	for (const path of paths) {
