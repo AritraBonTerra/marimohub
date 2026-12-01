@@ -522,6 +522,7 @@ describe('AppLinksDialog publication review', () => {
 		files = undefined as ReturnType<typeof file>[] | undefined,
 	} = {}) {
 		const state = { publication, links };
+		const order: string[] = [];
 		let publicationLookups = 0;
 		const failing = { notebook: notebookFails };
 		const posts: unknown[] = [];
@@ -537,6 +538,7 @@ describe('AppLinksDialog publication review', () => {
 				);
 				const method = init?.method ?? 'GET';
 				if (pathname.endsWith('/deep-links/publication') && method === 'POST') {
+					order.push('publish');
 					posts.push(JSON.parse(String(init?.body)));
 					if (drifting) {
 						drifting = false;
@@ -567,6 +569,7 @@ describe('AppLinksDialog publication review', () => {
 						publication: state.publication,
 					});
 				if (method === 'PATCH') {
+					order.push('patch');
 					patches.push({ path: pathname, ...(JSON.parse(String(init?.body)) as object) });
 					if (patchTeardownOnce && patches.length === 1)
 						return jsonError(
@@ -601,6 +604,7 @@ describe('AppLinksDialog publication review', () => {
 			publicationLookups: () => publicationLookups,
 			failing,
 			state,
+			order,
 		};
 	}
 
@@ -785,6 +789,20 @@ describe('AppLinksDialog publication review', () => {
 		expect((t.patches[0] as { path: string }).path).toBe(
 			'/api/v1/projects/proj-1/notebooks/nb-1/deep-links/sales',
 		);
+	});
+
+	it('removes integrations before the new version goes live', async () => {
+		const user = setupUser();
+		const t = setup({
+			publication: { ...published, version_id: 'ver_2' },
+			links: [{ ...saved, access: { mode: 'public', allow_project_integrations: true } }],
+		});
+		await user.click(await screen.findByRole('button', { name: 'Review and republish' }));
+		await user.click(
+			await screen.findByRole('checkbox', { name: /Include this project’s integrations/ }),
+		);
+		await user.click(screen.getByRole('button', { name: 'Publish' }));
+		await waitFor(() => expect(t.order).toEqual(['patch', 'publish']));
 	});
 
 	it('starts the republish opt-in checked when every public link already opts in', async () => {

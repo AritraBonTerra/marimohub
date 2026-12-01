@@ -140,6 +140,7 @@ function PublishReviewDialog({
 	integrationsOptIn,
 	onClose,
 	onPublished,
+	beforePublish,
 }: {
 	projectId: string;
 	notebookId: string;
@@ -149,6 +150,8 @@ function PublishReviewDialog({
 	integrationsOptIn?: { initial: boolean; integrations: readonly ProjectIntegration[] };
 	onClose: () => void;
 	onPublished: (includeProjectIntegrations?: boolean) => void;
+	/** Runs before the publication goes live; publishing stops if it returns false. */
+	beforePublish?: (includeProjectIntegrations: boolean) => Promise<boolean>;
 }) {
 	const preview = usePublishPreviewQuery(projectId, notebookId, isOpen);
 	const publish = usePublishNotebook(projectId, notebookId);
@@ -192,7 +195,11 @@ function PublishReviewDialog({
 		}
 		setSelection({ version_id: review.version_id, paths });
 	};
-	const submit = (body: Parameters<typeof publish.mutate>[0]) => {
+	const submit = async (body: Parameters<typeof publish.mutate>[0]) => {
+		// Integrations come off before the new version goes live, so no visitor ever gets the new
+		// version with credentials the owner just excluded.
+		if (includeProjectIntegrations === false && beforePublish && !(await beforePublish(false)))
+			return;
 		publish.mutate(body, {
 			onSuccess: () => {
 				toast.success('Published for public links');
@@ -227,7 +234,7 @@ function PublishReviewDialog({
 			close();
 			return;
 		}
-		submit(request);
+		void submit(request);
 	};
 
 	return (
@@ -241,15 +248,15 @@ function PublishReviewDialog({
 			isPending={publish.isPending}
 			confirmDisabled={!review || drifted}
 			description="Public links serve only this version and the files below. Nothing else in the workspace reaches visitors."
-			onConfirm={() =>
-				review &&
-				submit({
+			onConfirm={() => {
+				if (!review) return;
+				void submit({
 					version_id: review.version_id,
 					files: review.files.flatMap(({ path, sha256 }) =>
 						chosen.has(path) ? [{ path, sha256 }] : [],
 					),
-				})
-			}
+				});
+			}}
 		>
 			{preview.isError && (
 				<div role="alert" className="text-sm text-destructive">
@@ -459,7 +466,7 @@ export function AppLinksDialog({
 		const refreshed = await links.refetch();
 		if (refreshed.isError || !refreshed.data) {
 			toast.error('The links could not be reloaded, so integrations were not updated.');
-			return;
+			return false;
 		}
 		const stillPublic = refreshed.data.filter((link) => link.access?.mode === 'public');
 		// Every link is attempted: stopping early would leave later links on the old choice.
@@ -484,7 +491,7 @@ export function AppLinksDialog({
 			toast.error(
 				`Integrations were not updated for ${failed.join(', ')}. Review and republish again.`,
 			);
-			return;
+			return false;
 		}
 		updateAccess.reset();
 		if (changed)
@@ -493,6 +500,7 @@ export function AppLinksDialog({
 					stopping ? '. Some running sessions are still stopping.' : ''
 				}`,
 			);
+		return true;
 	};
 	const removeLink = (link: { slug: string; registration_id: string }) =>
 		release.mutate(link, { onSuccess: () => toast.success('App link removed') });
@@ -924,11 +932,12 @@ export function AppLinksDialog({
 						: undefined
 				}
 				onClose={() => setReview(null)}
+				beforePublish={applyIntegrationsChoice}
 				onPublished={(includeProjectIntegrations) => {
 					if (review?.enable) setPendingToggle(review.enable);
-					else if (includeProjectIntegrations !== undefined)
-						// A failure shows below the links, with the existing teardown handling.
-						void applyIntegrationsChoice(includeProjectIntegrations).catch(() => {});
+					// Removal already ran before publishing; adding waits until the new version is live.
+					else if (includeProjectIntegrations === true)
+						void applyIntegrationsChoice(true).catch(() => {});
 				}}
 			/>
 
