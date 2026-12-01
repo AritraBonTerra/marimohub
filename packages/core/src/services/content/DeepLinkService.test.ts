@@ -547,5 +547,21 @@ describe('DeepLinkService', () => {
 			expect((await services.deepLinks.resolve('sales')).access).toEqual({ mode: 'inherit' });
 			await expect(services.deepLinks.resolve('team/sales')).rejects.toBeInstanceOf(NotFoundError);
 		});
+
+		it('does not keep the new slug when the link is removed mid-rename', async () => {
+			const old = await publicLink();
+			const get = bucket.get.bind(bucket);
+			let reads = 0;
+			vi.spyOn(bucket, 'get').mockImplementation(async (key, options) => {
+				if (key === paths.deepLink('sales') && ++reads === 2) {
+					vi.mocked(bucket.get).mockRestore();
+					await services.deepLinks.release('sales', first, old.registration_id);
+				}
+				return get(key, options);
+			});
+			await expect(rename(old, 'team/sales')).rejects.toBeInstanceOf(ConflictError);
+			await expect(services.deepLinks.resolve('sales')).rejects.toBeInstanceOf(NotFoundError);
+			await expect(services.deepLinks.resolve('team/sales')).rejects.toBeInstanceOf(NotFoundError);
+		});
 	});
 });

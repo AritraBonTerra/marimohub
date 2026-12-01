@@ -348,13 +348,15 @@ export class DeepLinkService {
 		);
 		const released = await withCasRetry(this.bucket, async (cas) => {
 			const latest = await this.read(from);
+			// A removal, replacement or concurrent rename of the source wins: keeping this attempt's
+			// destination would preserve access the owner just withdrew.
 			if (
 				!latest ||
 				'released' in latest.record ||
 				latest.record.registration_id !== registrationId ||
 				!sameTarget(latest.record.target, target)
 			)
-				return true;
+				return false;
 			// An access change during the rename must not be lost or, worse, undone on the new slug.
 			if (!sameAccess(latest.record.access, old.access)) return false;
 			await cas.put(
