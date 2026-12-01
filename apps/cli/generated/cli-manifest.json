@@ -941,6 +941,64 @@
 			"accepts_idempotency_key": false
 		},
 		{
+			"id": "deep-links.rename",
+			"command": ["deep-links", "rename"],
+			"method": "POST",
+			"path": "/api/v1/projects/{pid}/notebooks/{nid}/deep-links/{slug}/rename",
+			"summary": "Move an app link to a new slug",
+			"description": "Moves the link to the new slug with the same access and project integrations opt-in, then releases the old slug for reuse. Old URLs stop working. A 409 means the new slug is taken or the link changed since the caller read it. Renaming a public link requires a browser session and the `deep-link.publish` permission; it issues a new public grant, which stops every public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the rename is saved but some sandboxes are still stopping. Repeat the request under the new slug to retry.",
+			"parameters": [
+				{
+					"name": "nid",
+					"cli_name": "nid",
+					"in": "path",
+					"required": true,
+					"value_type": "string",
+					"repeatable": false
+				},
+				{
+					"name": "pid",
+					"cli_name": "pid",
+					"in": "path",
+					"required": true,
+					"value_type": "string",
+					"repeatable": false
+				},
+				{
+					"name": "slug",
+					"cli_name": "slug",
+					"in": "path",
+					"required": true,
+					"value_type": "string",
+					"repeatable": false
+				}
+			],
+			"body": {
+				"required": true,
+				"properties": [
+					{
+						"name": "new_slug",
+						"cli_name": "new-slug",
+						"required": true,
+						"value_type": "string",
+						"repeatable": false
+					},
+					{
+						"name": "registration_id",
+						"cli_name": "registration-id",
+						"required": true,
+						"value_type": "string",
+						"repeatable": false
+					}
+				]
+			},
+			"destructive": false,
+			"paginated": false,
+			"response_kind": "json",
+			"accepts_if_match": false,
+			"accepts_idempotency_key": false
+		},
+		{
 			"id": "deep-links.resolve",
 			"command": ["deep-links", "resolve"],
 			"method": "GET",

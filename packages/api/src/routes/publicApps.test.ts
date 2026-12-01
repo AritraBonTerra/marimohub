@@ -1100,6 +1100,63 @@ describe('Public access changes', () => {
 		).toMatchObject({ members: [], assignments: [] });
 	});
 
+	it('renaming a public link keeps its integrations opt-in and stops every public sandbox', async () => {
+		const t = await setup();
+		const visits = [await openVisit(t.client, 'one'), await openVisit(t.client, 'two')];
+		const before = await t.live();
+		const old = await t.services.deepLinks.resolve('two');
+		const rename = (client = t.client, slug = 'two', registration_id = t.registered.get('two')) =>
+			client.request('POST', `${t.base}/deep-links/${slug}/rename`, {
+				registration_id,
+				new_slug: 'team/two',
+			});
+
+		const token = createTestApi({
+			bucket: t.bucket,
+			compute: t.compute,
+			deps: {
+				publicApps: makePublicConfig({ allowProjectIntegrations: true }),
+				authenticator: {
+					authenticate: async () => ({
+						id: ACTOR,
+						email: 'actor@test.local',
+						credential: { kind: 'personal-access-token' },
+					}),
+				},
+			},
+		});
+		await expectError(await rename(token), 403);
+		expect(await t.live()).toHaveLength(2);
+
+		t.state.failDestroy = true;
+		const failed = await rename();
+		expect(failed.status).toBe(503);
+		expect(await failed.json()).toMatchObject({ error: { code: 'TEARDOWN_INCOMPLETE' } });
+		const renamed = await t.services.deepLinks.resolve('team/two');
+		expect(renamed.access).toMatchObject({ mode: 'public', allow_project_integrations: true });
+		expect(renamed.access.grant_id).not.toBe(old.access.grant_id);
+		await expect(t.services.deepLinks.resolve('two')).rejects.toThrow('not found');
+
+		// Repeating under the new slug only finishes the teardown.
+		t.state.failDestroy = false;
+		expect(
+			await expectOk<DeepLink>(await rename(t.client, 'team/two', renamed.registration_id)),
+		).toEqual(renamed);
+		expect(t.destroyed).toEqual(new Set(before.map((session) => session.sandbox_id)));
+		expect(await t.live()).toEqual([]);
+		for (const visit of visits) expect(await t.heartbeat(visit.visit_token)).toBe(404);
+
+		const gone = await t.client.app.request('/api/public/v1/visits', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ slug: 'two' }),
+		});
+		expect(gone.status).toBe(404);
+		expect((await openVisit(t.client, 'team/two')).status).toBe('running');
+		const [session] = await t.live();
+		expect(sessionAppPoolNamespace(session)).toBe('public-integrations');
+	});
+
 	it.each(['notebook', 'project'] as const)(
 		'reports a failed teardown after %s labels are saved, and the sweep finishes it',
 		async (scope) => {

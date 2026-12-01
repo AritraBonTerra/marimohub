@@ -20,6 +20,11 @@ function sameTarget(a: DeepLinkTarget, b: DeepLinkTarget): boolean {
 	return a.kind === b.kind && a.project_id === b.project_id && a.notebook_id === b.notebook_id;
 }
 
+// Every public access change issues a new grant, so the grant identifies the whole state.
+function sameAccess(a: DeepLinkAccess, b: DeepLinkAccess): boolean {
+	return a.mode === b.mode && a.grant_id === b.grant_id;
+}
+
 export class DeepLinkService {
 	async moveNotebook(source: ProjectId, destination: ProjectId, nid: NotebookId): Promise<void> {
 		const prefix = paths.project(source).notebook(nid).deepLinksPrefix;
@@ -276,6 +281,95 @@ export class DeepLinkService {
 			throw new NotFoundError('Notebook not found');
 		}
 		return link;
+	}
+
+	/**
+	 * Moves a link to a new slug with the same access; a public link gets a fresh grant. The new
+	 * slug is claimed before the old one is released, so a failure leaves the old link working.
+	 * `allowPublic` is the caller's authorization to issue a public grant; a link that became
+	 * public without it is a conflict.
+	 */
+	async rename(
+		slug: string,
+		newSlug: string,
+		target: DeepLinkTarget,
+		registrationId: string,
+		{ actor, allowPublic }: { actor: UserId; allowPublic: boolean },
+	): Promise<DeepLink> {
+		const from = this.slug(slug);
+		const to = this.slug(newSlug);
+		const current = await this.read(from);
+		if (!current || 'released' in current.record || !sameTarget(current.record.target, target)) {
+			throw new NotFoundError('App link not found');
+		}
+		const old = current.record;
+		if (old.registration_id !== registrationId || (isPublicDeepLink(old) && !allowPublic)) {
+			throw new ConflictError('App link has changed; refresh and try again');
+		}
+		if (from === to) return old;
+		await putIfAbsent(
+			this.bucket,
+			paths.project(target.project_id).notebook(target.notebook_id).deepLinkIndex(to),
+			'',
+		);
+		const next: DeepLink = {
+			...old,
+			registration_id: ulid(),
+			slug: to,
+			access: isPublicDeepLink(old)
+				? {
+						mode: 'public',
+						grant_id: ulid(),
+						enabled_by: actor,
+						enabled_at: new Date().toISOString(),
+						...(old.access.allow_project_integrations ? { allow_project_integrations: true } : {}),
+					}
+				: { mode: 'inherit' },
+		};
+		await withCasRetry(
+			this.bucket,
+			async (cas) => {
+				const held = await this.read(to);
+				if (
+					held &&
+					!('released' in held.record) &&
+					(sameTarget(held.record.target, target) || (await this.targetExists(held.record.target)))
+				) {
+					this.metrics.increment('deep_links.registration_conflicts');
+					throw new ConflictError('This app slug is already registered');
+				}
+				await cas.put(
+					paths.deepLink(to),
+					JSON.stringify(next),
+					held ? { onlyIfEtagMatches: held.etag } : { onlyIfNotExists: true },
+				);
+			},
+			{ onConflict: () => this.metrics.increment('deep_links.registration_conflicts') },
+		);
+		const released = await withCasRetry(this.bucket, async (cas) => {
+			const latest = await this.read(from);
+			if (
+				!latest ||
+				'released' in latest.record ||
+				latest.record.registration_id !== registrationId ||
+				!sameTarget(latest.record.target, target)
+			)
+				return true;
+			// An access change during the rename must not be lost or, worse, undone on the new slug.
+			if (!sameAccess(latest.record.access, old.access)) return false;
+			await cas.put(
+				paths.deepLink(from),
+				JSON.stringify({ schema_version: 1, released: true, registration_id: registrationId }),
+				{ onlyIfEtagMatches: latest.etag },
+			);
+			return true;
+		});
+		if (!released || !(await this.targetExists(target))) {
+			await this.release(to, target, next.registration_id);
+			if (!released) throw new ConflictError('App link has changed; refresh and try again');
+			throw new NotFoundError('Notebook not found');
+		}
+		return next;
 	}
 
 	async release(slug: string, target: DeepLinkTarget, registrationId: string): Promise<void> {

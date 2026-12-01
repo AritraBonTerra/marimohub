@@ -1,7 +1,7 @@
-import { useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { DeepLinkSlugSchema } from '@marimo-hub/core/deep-link-slug';
-import { Copy, Globe, Lock, Trash2 } from 'lucide-react';
+import { Copy, Globe, Lock, Pencil, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { ApiRequestError } from '@/api/client';
 import {
@@ -12,6 +12,7 @@ import {
 	usePublishPreviewQuery,
 	useRegisterDeepLink,
 	useReleaseDeepLink,
+	useRenameDeepLink,
 	useUpdateDeepLinkAccess,
 } from '@/api/deepLinks';
 import {
@@ -30,6 +31,7 @@ import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { withBasePath } from '@/lib/basePath';
 import { shareableNotebookQuery } from '@/lib/notebookUrls';
 import { formatAbsolute } from '@/lib/time';
+import { PublishFileTree } from './PublishFileTree';
 
 interface AppLinksDialogProps {
 	projectId: string;
@@ -65,11 +67,66 @@ type PendingToggle =
 const INTEGRATIONS_WARNING =
 	'Visitors can make this notebook’s approved queries run with the project’s integration credentials.';
 
+const SLUG_HELP =
+	'Use letters, digits, and hyphens, with / between segments. Start and end each segment with a letter or digit. Maximum 63 characters. Names are shared across this hub.';
+
 const shortCommit = (commit: string) => commit.slice(0, 7);
+
+type ProjectIntegration = { id: string; name: string; kind: string };
+
+/** The opt-in shared by making a link public and republishing. */
+function IntegrationsOptIn({
+	checked,
+	onChange,
+	integrations,
+}: {
+	checked: boolean;
+	onChange: (checked: boolean) => void;
+	integrations: readonly ProjectIntegration[];
+}) {
+	const id = useId();
+	return (
+		<div className="flex flex-col gap-2 rounded-md border p-3 text-sm">
+			<div className="flex items-start gap-2">
+				<input
+					id={id}
+					aria-labelledby={`${id}-label`}
+					type="checkbox"
+					className="mt-1"
+					checked={checked}
+					onChange={(event) => onChange(event.target.checked)}
+				/>
+				<label id={`${id}-label`} htmlFor={id} className="cursor-pointer">
+					<span className="font-medium text-foreground">Include this project’s integrations</span>
+					<span className="mt-0.5 block text-xs text-muted-foreground">
+						Allows the public app to use enabled project-scoped integrations (such as databases or
+						custom environment variables). Use read-only credentials.
+					</span>
+				</label>
+			</div>
+			{checked && <Callout variant="warning">{INTEGRATIONS_WARNING}</Callout>}
+			{integrations.length > 0 ? (
+				<ul className="ml-6 list-disc text-xs text-muted-foreground">
+					{integrations.map((entry) => (
+						<li key={entry.id}>
+							{entry.name} ({entry.kind})
+						</li>
+					))}
+				</ul>
+			) : (
+				<p className="ml-6 text-xs text-muted-foreground">
+					No enabled project-scoped integrations configured.
+				</p>
+			)}
+		</div>
+	);
+}
 
 /**
  * The owner confirms exactly which files public links serve. The entry notebook and
  * `pyproject.toml` are always included; other files start checked only when preselected.
+ * With `integrationsOptIn`, the owner also chooses whether the notebook's public links use
+ * project integrations; `onPublished` receives that choice.
  */
 function PublishReviewDialog({
 	projectId,
@@ -77,6 +134,7 @@ function PublishReviewDialog({
 	isOpen,
 	republishing,
 	usesProjectIntegrations,
+	integrationsOptIn,
 	onClose,
 	onPublished,
 }: {
@@ -85,15 +143,21 @@ function PublishReviewDialog({
 	isOpen: boolean;
 	republishing: boolean;
 	usesProjectIntegrations: boolean;
+	integrationsOptIn?: { initial: boolean; integrations: readonly ProjectIntegration[] };
 	onClose: () => void;
-	onPublished: () => void;
+	onPublished: (includeProjectIntegrations?: boolean) => void;
 }) {
 	const preview = usePublishPreviewQuery(projectId, notebookId, isOpen);
 	const publish = usePublishNotebook(projectId, notebookId);
 	const [selection, setSelection] = useState<{ version_id: string; paths: Set<string> } | null>(
 		null,
 	);
+	const [includeIntegrations, setIncludeIntegrations] = useState<boolean | null>(null);
+	const includeProjectIntegrations = integrationsOptIn
+		? (includeIntegrations ?? integrationsOptIn.initial)
+		: undefined;
 	const review = preview.isFetching ? undefined : preview.data;
+	const filePaths = useMemo(() => review?.files.map((file) => file.path) ?? [], [review]);
 	const published = new Set(review?.publication?.files.map((file) => file.path));
 	const chosen =
 		review && selection?.version_id === review.version_id
@@ -107,6 +171,7 @@ function PublishReviewDialog({
 	const drifted = publish.error instanceof ApiRequestError && publish.error.status === 409;
 	const close = () => {
 		setSelection(null);
+		setIncludeIntegrations(null);
 		publish.reset();
 		onClose();
 	};
@@ -115,11 +180,13 @@ function PublishReviewDialog({
 		publish.reset();
 		void preview.refetch();
 	};
-	const toggle = (path: string, checked: boolean) => {
+	const toggle = (toggled: readonly string[], checked: boolean) => {
 		if (!review) return;
 		const paths = new Set(chosen);
-		if (checked) paths.add(path);
-		else paths.delete(path);
+		for (const path of toggled) {
+			if (checked) paths.add(path);
+			else paths.delete(path);
+		}
 		setSelection({ version_id: review.version_id, paths });
 	};
 	const submit = (body: Parameters<typeof publish.mutate>[0]) => {
@@ -127,7 +194,7 @@ function PublishReviewDialog({
 			onSuccess: () => {
 				toast.success('Published for public links');
 				close();
-				onPublished();
+				onPublished(includeProjectIntegrations);
 			},
 		});
 	};
@@ -236,28 +303,27 @@ function PublishReviewDialog({
 						{review.files.length === 0 ? (
 							<p className="mt-1 text-muted-foreground">No other workspace files.</p>
 						) : (
-							<ul className="mt-1 flex max-h-60 flex-col gap-1 overflow-y-auto">
-								{review.files.map((file) => (
-									<li key={file.path}>
-										<label className="flex cursor-pointer items-center gap-2 break-all">
-											<input
-												type="checkbox"
-												aria-label={file.path}
-												checked={chosen.has(file.path)}
-												onChange={(event) => toggle(file.path, event.target.checked)}
-											/>
-											{file.path}
-										</label>
-									</li>
-								))}
-							</ul>
+							<PublishFileTree
+								key={review.version_id}
+								paths={filePaths}
+								chosen={chosen}
+								onToggle={toggle}
+							/>
 						)}
 						<p className="mt-1 text-xs text-muted-foreground">
 							Modules the notebook imports start checked. Check data files the app reads. Hidden
 							files such as .env and .git are never published.
 						</p>
 					</fieldset>
-					{usesProjectIntegrations && <Callout variant="warning">{INTEGRATIONS_WARNING}</Callout>}
+					{integrationsOptIn ? (
+						<IntegrationsOptIn
+							checked={includeProjectIntegrations === true}
+							onChange={setIncludeIntegrations}
+							integrations={integrationsOptIn.integrations}
+						/>
+					) : (
+						usesProjectIntegrations && <Callout variant="warning">{INTEGRATIONS_WARNING}</Callout>
+					)}
 					{republishing && (
 						<Callout variant="info">
 							Publishing disconnects current visitors of this notebook’s public links; they reopen
@@ -296,6 +362,7 @@ export function AppLinksDialog({
 	const currentLinks = links.isFetchedAfterMount && !links.isError ? links.data : undefined;
 	const register = useRegisterDeepLink(projectId, notebookId);
 	const release = useReleaseDeepLink(projectId, notebookId);
+	const rename = useRenameDeepLink(projectId, notebookId);
 	const updateAccess = useUpdateDeepLinkAccess(projectId, notebookId);
 	const { data: capabilities } = useCapabilitiesQuery();
 	const publicLinksAvailable = Boolean(capabilities?.public_app_links?.available);
@@ -333,8 +400,69 @@ export function AppLinksDialog({
 	const [includeProjectIntegrations, setIncludeProjectIntegrations] = useState(false);
 	/** Open while reviewing; `enable` is the link to make public once published. */
 	const [review, setReview] = useState<{ enable?: PendingToggle } | null>(null);
+	const [renaming, setRenaming] = useState<{ registration_id: string; value: string } | null>(null);
 	const canonicalSlug = slug.trim().toLowerCase();
 	const valid = DeepLinkSlugSchema.safeParse(canonicalSlug).success;
+	const renamedSlug = renaming?.value.trim().toLowerCase() ?? '';
+	const renameValid = DeepLinkSlugSchema.safeParse(renamedSlug).success;
+	const publicLinks = currentLinks?.filter((link) => link.access?.mode === 'public') ?? [];
+	const resetChanges = () => {
+		updateAccess.reset();
+		release.reset();
+		rename.reset();
+	};
+	const renameTeardownIncomplete =
+		rename.error instanceof ApiRequestError && rename.error.code === 'TEARDOWN_INCOMPLETE';
+	const submitRename = (link: { slug: string; registration_id: string }) => {
+		if (!renameValid || pending) return;
+		rename.mutate(
+			{ slug: link.slug, registration_id: link.registration_id, new_slug: renamedSlug },
+			{
+				onSuccess: () => {
+					setRenaming(null);
+					toast.success('App link renamed');
+				},
+				onError: (error) => {
+					// The rename is saved; only the teardown is left, so its retry moves below the list.
+					if (error instanceof ApiRequestError && error.code === 'TEARDOWN_INCOMPLETE')
+						setRenaming(null);
+				},
+			},
+		);
+	};
+	const retryRename = async () => {
+		const request = rename.variables;
+		if (!request) return;
+		const refreshed = await links.refetch();
+		if (refreshed.isError) return;
+		const current = refreshed.data?.find((link) => link.slug === request.new_slug);
+		if (!current) {
+			rename.reset();
+			return;
+		}
+		// Renaming a link to its own slug only finishes the teardown.
+		rename.mutate(
+			{ slug: current.slug, registration_id: current.registration_id, new_slug: current.slug },
+			{ onSuccess: () => toast.success('Running sessions stopped') },
+		);
+	};
+	/** Brings every public link's integrations opt-in in line with the republish review. */
+	const applyIntegrationsChoice = async (include: boolean) => {
+		let changed = false;
+		for (const link of publicLinks) {
+			if (Boolean(link.access?.allow_project_integrations) === include) continue;
+			await updateAccess.mutateAsync({
+				slug: link.slug,
+				registration_id: link.registration_id,
+				access: { mode: 'public', allow_project_integrations: include },
+			});
+			changed = true;
+		}
+		if (changed)
+			toast.success(
+				include ? 'Public links use project integrations' : 'Project integrations removed',
+			);
+	};
 	const removeLink = (link: { slug: string; registration_id: string }) =>
 		release.mutate(link, { onSuccess: () => toast.success('App link removed') });
 	const retryAccessChange = async () => {
@@ -355,7 +483,8 @@ export function AppLinksDialog({
 			onSuccess: () => toast.success('Running sessions stopped'),
 		});
 	};
-	const pending = register.isPending || release.isPending || updateAccess.isPending;
+	const pending =
+		register.isPending || release.isPending || rename.isPending || updateAccess.isPending;
 
 	return (
 		<>
@@ -431,8 +560,7 @@ export function AppLinksDialog({
 													pending || (!isPublic && (hasSecurityLabels || publication === undefined))
 												}
 												onPress={() => {
-													updateAccess.reset();
-													release.reset();
+													resetChanges();
 													setIncludeProjectIntegrations(false);
 													const toggle: PendingToggle = {
 														kind: isPublic ? 'disable' : 'enable',
@@ -459,10 +587,25 @@ export function AppLinksDialog({
 										</IconButton>
 										{canManage && (
 											<IconButton
+												label={`Rename ${link.slug}`}
+												// Renaming a public link issues a new public grant.
+												isDisabled={
+													pending || (isPublic && (!publicLinksAvailable || hasSecurityLabels))
+												}
+												onPress={() => {
+													resetChanges();
+													setRenaming({ registration_id: link.registration_id, value: link.slug });
+												}}
+											>
+												<Pencil className="size-4" />
+											</IconButton>
+										)}
+										{canManage && (
+											<IconButton
 												label={`Remove ${link.slug}`}
 												isDisabled={pending}
 												onPress={() => {
-													updateAccess.reset();
+													resetChanges();
 													removeLink(link);
 												}}
 											>
@@ -470,6 +613,64 @@ export function AppLinksDialog({
 											</IconButton>
 										)}
 									</div>
+									{renaming?.registration_id === link.registration_id && (
+										<form
+											className="flex flex-col gap-2 border-t pt-2"
+											onSubmit={(event) => {
+												event.preventDefault();
+												submitRename(link);
+											}}
+										>
+											<TextField
+												label={`New slug for ${link.slug}`}
+												value={renaming.value}
+												onChange={(value) => {
+													setRenaming({ registration_id: link.registration_id, value });
+													rename.reset();
+												}}
+												maxLength={63}
+												autoFocus
+												isDisabled={rename.isPending}
+											/>
+											<p className="text-xs text-muted-foreground">{SLUG_HELP}</p>
+											{renameValid && (
+												<p className="break-all text-xs text-muted-foreground">
+													{urlFor(renamedSlug)}
+												</p>
+											)}
+											<p className="text-xs text-muted-foreground">
+												The link keeps its access. Old URLs stop working, and the old name becomes
+												available to others.
+												{isPublic &&
+													' Visitors of this notebook’s public links must reopen the app.'}
+											</p>
+											{rename.isError && !renameTeardownIncomplete && (
+												<p role="alert" className="text-sm text-destructive">
+													{rename.error.message}
+												</p>
+											)}
+											<div className="flex gap-2">
+												<Button
+													type="submit"
+													size="sm"
+													isDisabled={!renameValid || renamedSlug === link.slug || pending}
+												>
+													{rename.isPending ? 'Renaming…' : 'Rename'}
+												</Button>
+												<Button
+													variant="ghost"
+													size="sm"
+													isDisabled={rename.isPending}
+													onPress={() => {
+														setRenaming(null);
+														rename.reset();
+													}}
+												>
+													Cancel
+												</Button>
+											</div>
+										</form>
+									)}
 								</li>
 							);
 						})}
@@ -574,6 +775,9 @@ export function AppLinksDialog({
 					{release.isError && (
 						<ChangeError error={release.error} onRetry={() => removeLink(release.variables)} />
 					)}
+					{rename.isError && renameTeardownIncomplete && (
+						<ChangeError error={rename.error} onRetry={() => void retryRename()} />
+					)}
 					{canManage && (
 						<>
 							<p className="text-xs text-muted-foreground">
@@ -604,11 +808,7 @@ export function AppLinksDialog({
 									maxLength={63}
 									isDisabled={pending}
 								/>
-								<p className="text-xs text-muted-foreground">
-									Use letters, digits, and hyphens, with / between segments. Start and end each
-									segment with a letter or digit. Maximum 63 characters. Names are shared across
-									this hub.
-								</p>
+								<p className="text-xs text-muted-foreground">{SLUG_HELP}</p>
 								{valid && (
 									<p className="break-all text-xs text-muted-foreground">{urlFor(canonicalSlug)}</p>
 								)}
@@ -668,47 +868,11 @@ export function AppLinksDialog({
 				}}
 			>
 				{allowIntegrationsOptIn && (
-					<div className="flex flex-col gap-2 rounded-md border p-3 text-sm">
-						<div className="flex items-start gap-2">
-							<input
-								id="public-app-include-integrations"
-								aria-labelledby="public-app-include-integrations-label"
-								type="checkbox"
-								className="mt-1"
-								checked={includeProjectIntegrations}
-								onChange={(event) => setIncludeProjectIntegrations(event.target.checked)}
-							/>
-							<label
-								id="public-app-include-integrations-label"
-								htmlFor="public-app-include-integrations"
-								className="cursor-pointer"
-							>
-								<span className="font-medium text-foreground">
-									Include this project’s integrations
-								</span>
-								<span className="mt-0.5 block text-xs text-muted-foreground">
-									Allows the public app to use enabled project-scoped integrations (such as
-									databases or custom environment variables). Use read-only credentials.
-								</span>
-							</label>
-						</div>
-						{includeProjectIntegrations && (
-							<Callout variant="warning">{INTEGRATIONS_WARNING}</Callout>
-						)}
-						{projectIntegrations.length > 0 ? (
-							<ul className="ml-6 list-disc text-xs text-muted-foreground">
-								{projectIntegrations.map((entry) => (
-									<li key={entry.id}>
-										{entry.name} ({entry.kind})
-									</li>
-								))}
-							</ul>
-						) : (
-							<p className="ml-6 text-xs text-muted-foreground">
-								No enabled project-scoped integrations configured.
-							</p>
-						)}
-					</div>
+					<IntegrationsOptIn
+						checked={includeProjectIntegrations}
+						onChange={setIncludeProjectIntegrations}
+						integrations={projectIntegrations}
+					/>
 				)}
 			</ConfirmDialog>
 
@@ -717,14 +881,23 @@ export function AppLinksDialog({
 				notebookId={notebookId}
 				isOpen={review !== null}
 				republishing={Boolean(publication)}
-				usesProjectIntegrations={Boolean(
-					currentLinks?.some(
-						(link) => link.access?.mode === 'public' && link.access.allow_project_integrations,
-					),
+				usesProjectIntegrations={publicLinks.some(
+					(link) => link.access?.allow_project_integrations,
 				)}
+				integrationsOptIn={
+					allowIntegrationsOptIn && publicLinks.length > 0
+						? {
+								initial: publicLinks.every((link) => link.access?.allow_project_integrations),
+								integrations: projectIntegrations,
+							}
+						: undefined
+				}
 				onClose={() => setReview(null)}
-				onPublished={() => {
+				onPublished={(includeProjectIntegrations) => {
 					if (review?.enable) setPendingToggle(review.enable);
+					else if (includeProjectIntegrations !== undefined)
+						// A failure shows below the links, with the existing teardown handling.
+						void applyIntegrationsChoice(includeProjectIntegrations).catch(() => {});
 				}}
 			/>
 

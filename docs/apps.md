@@ -141,6 +141,11 @@ uses the same notebook pool and visit assignments.
   <figcaption>A named app link keeps the notebook’s existing permissions.</figcaption>
 </figure>
 
+Select the pencil icon to rename a link. The link keeps its access, including
+public access and the project integrations opt-in, and its old name is released.
+Old URLs stop working; share the new one. Renaming a public link counts as a
+public access change (see below), so its visitors must reopen the app.
+
 Removing a link releases its name immediately. Old shared URLs can then open
 another notebook that registers the same name. Removal does not stop running
 apps or change notebook permissions. Deleting the notebook or project also
@@ -162,8 +167,10 @@ individual app links publicly accessible without sign-in.
    The first time, the dialog opens a review of the notebook's committed version.
    The entry notebook and `pyproject.toml` are always included. Every other
    workspace file that can be published has a checkbox: local modules the
-   notebook imports start checked, and everything else starts unchecked. Check
-   the data files the app reads, then select **Publish**. Hidden files (such as
+   notebook imports start checked, and everything else starts unchecked. Files
+   are grouped by folder; a folder's checkbox selects or clears every file in it,
+   and only folders holding a checked file start expanded. Check the data files
+   the app reads, then select **Publish**. Hidden files (such as
    `.env` and `.git`), caches, and generated files are never listed. If the
    notebook or a file changes during the review, publishing fails; reload the
    review and confirm again. After publishing, confirm making the link public.
@@ -179,11 +186,16 @@ for synced notebooks, and its file count. When the notebook has a newer version,
 one publication. Publishing again replaces it and stops the notebook's public
 sandboxes, so current visitors are disconnected and reopen the app to get the
 new version. Making the last link private keeps the publication.
+When the deployment allows project integrations, the review also offers
+**Include this project’s integrations** for the notebook's public links. It
+starts checked only if every public link already includes them, and publishing
+applies the choice to each public link.
 
 Scripts can use the same flow from an interactive browser session:
 `GET …/deep-links/publish-preview`, then `POST …/deep-links/publication` with
 the reviewed `version_id` and `files`. `GET …/deep-links/publication` returns the
-active publication.
+active publication. `POST …/deep-links/{slug}/rename` with the link's
+`registration_id` and a `new_slug` renames a link.
 
 Key isolation guarantees:
 
@@ -199,7 +211,7 @@ Key isolation guarantees:
   project until its public sandboxes have stopped and their pools are cleaned up.
   The move then makes its public links private.
 - **Revocation and removal.** Making a link public or private, changing its
-  integrations, or removing it takes effect at once. It also stops the notebook's
+  integrations, renaming it, or removing it takes effect at once. It also stops the notebook's
   public sandboxes that the new public access does not cover, which is normally all
   of them: each change mints or removes a grant. Visitors of the notebook's other
   public links see that their session ended and can reopen the app. If a sandbox is not confirmed stopped,
