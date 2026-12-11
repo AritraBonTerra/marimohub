@@ -42,6 +42,13 @@ function run(path: string, base = '/', respond: 'resolve' | 'stall' | 'reject' =
 	};
 }
 
+it('leaves public app resolution to the page under an app base path', () => {
+	expect(run('/app/app/team/sales', '/app/').urls).toEqual([
+		'https://hub.example/app/api/v1/me',
+		'https://hub.example/app/api/v1/theme',
+	]);
+});
+
 it('starts path-derived requests before entry scripts with normalized filters and base path', () => {
 	const { urls, window, flushTimers } = run(
 		'/hub/projects/proj-123?q=%20revenue%20&status=garbage&tag=',

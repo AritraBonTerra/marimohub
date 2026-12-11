@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import { useQuery } from '@tanstack/react-query';
-import type { QueryClient } from '@tanstack/react-query';
 import { withBasePath } from '@/lib/basePath';
 
 export const PUBLIC_VISIT_TOKEN_HEADER = 'X-MH-Visit-Token';
@@ -81,25 +80,11 @@ export async function resolvePublicApp(slug: string, signal?: AbortSignal): Prom
 	return parsePublicResponse(response, appInfo);
 }
 
-const bootPublicLookups = new WeakMap<QueryClient, Map<string, Promise<PublicAppInfo>>>();
-
-export function prefetchPublicApp(client: QueryClient, slug: string) {
-	if (!slug) return;
-	const lookups = bootPublicLookups.get(client) ?? new Map<string, Promise<PublicAppInfo>>();
-	bootPublicLookups.set(client, lookups);
-	if (!lookups.has(slug)) {
-		const pending = resolvePublicApp(slug);
-		lookups.set(slug, pending);
-		void pending.catch(() => {});
-	}
-	return lookups.get(slug)!;
-}
-
 export function usePublicAppQuery(slug: string, enabled = true) {
 	return useQuery({
 		queryKey: publicAppKeys.resolve(slug),
 		enabled: enabled && slug.length > 0,
-		queryFn: ({ signal }) => resolvePublicApp(slug, signal),
+		queryFn: () => resolvePublicApp(slug),
 		retry: false,
 		staleTime: 0,
 		gcTime: 0,
