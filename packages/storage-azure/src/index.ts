@@ -1,3 +1,4 @@
+import { asRecord, isRecord, isStringRecord } from '@marimo-hub/core/validation';
 import { randomUUID } from 'node:crypto';
 import { DefaultAzureCredential } from '@azure/identity';
 import { BlobServiceClient } from '@azure/storage-blob';
@@ -9,7 +10,11 @@ import type {
 } from '@azure/storage-blob';
 import type { TokenCredential } from '@azure/core-auth';
 import { PreconditionFailedError } from '@marimo-hub/core/errors';
-import { assertValidBucketListLimit, compareBucketKeys } from '@marimo-hub/core/ports/bucket';
+import {
+	parseBucketJson,
+	assertValidBucketListLimit,
+	compareBucketKeys,
+} from '@marimo-hub/core/ports/bucket';
 import type {
 	BucketMultipart,
 	Bucket,
@@ -27,13 +32,9 @@ export type AzureStorageConfig =
 	| { container: string; connectionString: string }
 	| { container: string; accountUrl: string; credential?: TokenCredential };
 
-type AzureError = {
-	statusCode?: number;
-	code?: string;
-};
-
 function statusCode(err: unknown): number | undefined {
-	return (err as AzureError)?.statusCode;
+	const status = asRecord(err)?.statusCode;
+	return typeof status === 'number' ? status : undefined;
 }
 
 function isNotFound(err: unknown): boolean {
@@ -46,7 +47,34 @@ function isPreconditionFailed(err: unknown): boolean {
 
 // Create-style conditional uploads can report the collision as BlobAlreadyExists.
 function isAlreadyExists(err: unknown): boolean {
-	return (err as AzureError)?.code === 'BlobAlreadyExists';
+	return asRecord(err)?.code === 'BlobAlreadyExists';
+}
+
+function isUploadOptions(
+	value: unknown,
+): value is Pick<BucketPutOptions, 'httpMetadata' | 'customMetadata'> {
+	return (
+		isRecord(value) &&
+		(value.httpMetadata === undefined ||
+			(isRecord(value.httpMetadata) &&
+				(value.httpMetadata.contentType === undefined ||
+					typeof value.httpMetadata.contentType === 'string'))) &&
+		(value.customMetadata === undefined || isStringRecord(value.customMetadata))
+	);
+}
+
+// Azure requires all block IDs for a blob to have the same length, including legacy blocks.
+const STAGED_BLOCK_PREFIX = 'staged:'; // 7 bytes plus a 36-byte UUID
+
+function parseUploadId(uploadId: string) {
+	const value: unknown = JSON.parse(uploadId);
+	if (
+		!isRecord(value) ||
+		typeof value.id !== 'string' ||
+		(value.options !== undefined && !isUploadOptions(value.options))
+	)
+		throw new Error('Invalid Azure upload ID');
+	return { id: value.id, options: value.options };
 }
 
 function normalizeETag(etag: string | undefined): string {
@@ -152,23 +180,39 @@ export class AzureStorage implements Bucket {
 			return { uploadId: JSON.stringify({ id: crypto.randomUUID(), options }) };
 		},
 		putPart: async (key, uploadId, partNumber, bytes) => {
-			const { id } = JSON.parse(uploadId) as { id: string };
-			const etag = btoa(`${id}:${String(partNumber).padStart(6, '0')}`);
+			parseUploadId(uploadId);
+			const etag = btoa(STAGED_BLOCK_PREFIX + randomUUID());
 			await this.client.getBlockBlobClient(key).stageBlock(etag, bytes, bytes.byteLength);
-			return { partNumber, etag };
+			return { partNumber, etag, size: bytes.byteLength };
 		},
 		complete: async (key, uploadId, parts) => {
-			const { options } = JSON.parse(uploadId) as { options?: BucketPutOptions };
-			await this.client.getBlockBlobClient(key).commitBlockList(
+			const { options } = parseUploadId(uploadId);
+			const committed = await this.client.getBlockBlobClient(key).commitBlockList(
 				parts.map((part) => part.etag),
 				{
 					blobHTTPHeaders: { blobContentType: options?.httpMetadata?.contentType },
 					metadata: options?.customMetadata,
 				},
 			);
+			const etag = normalizeETag(committed.etag);
+			if (!etag) throw new Error('Azure did not return the completed object ETag');
+			if (
+				parts.every(
+					(part) => part.size !== undefined && atob(part.etag).startsWith(STAGED_BLOCK_PREFIX),
+				)
+			) {
+				return {
+					key,
+					etag,
+					size: parts.reduce((size, part) => size + part.size!, 0),
+					uploaded: committed.lastModified ?? new Date(),
+					httpMetadata: options?.httpMetadata,
+					customMetadata: options?.customMetadata,
+				};
+			}
 			const object = await this.head(key);
-			if (!object) throw new Error('Completed Azure object is missing');
-			return object;
+			if (object?.etag === etag) return object;
+			throw new Error('Completed Azure object has been replaced');
 		},
 		// Azure expires uncommitted blocks. Deleting the blob here could destroy an existing object.
 		abort: async () => {},
@@ -194,7 +238,7 @@ export class AzureStorage implements Bucket {
 				httpMetadata: { contentType: response.contentType },
 				customMetadata: response.metadata,
 				text: async () => decode(),
-				json: async <T = unknown>() => JSON.parse(decode()) as T,
+				json: async () => parseBucketJson(decode()),
 				bytes: async () => bodyBytes,
 			};
 		} catch (err) {

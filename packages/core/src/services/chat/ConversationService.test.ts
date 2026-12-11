@@ -53,6 +53,144 @@ function heldTurn() {
 }
 
 describe('ConversationService', () => {
+	it.each(['before write', 'after write'])(
+		'cleans staged files after a storage error %s and allows a retry',
+		async (failure) => {
+			const bucket = new MemoryBucket();
+			const service = new ConversationService(bucket);
+			const { id } = await service.create(pid, alice);
+			const prefix = paths.conversationAttachments(pid, alice, id);
+			const put = bucket.put.bind(bucket);
+			let writes = 0;
+			const fault = vi.spyOn(bucket, 'put').mockImplementation(async (key, bytes, options) => {
+				if (key.startsWith(prefix) && ++writes === 2) {
+					if (failure === 'after write') await put(key, bytes, options);
+					throw new Error('Storage disconnected');
+				}
+				return put(key, bytes, options);
+			});
+			const file = { name: 'first.csv', mediaType: 'text/csv' as const, data: 'YQ==' };
+			const options = { attachments: [file, { ...file, name: 'second.csv' }] };
+			await expect(
+				service.send(pid, alice, id, 'Read both', answer('Ready'), options),
+			).rejects.toThrow('Storage disconnected');
+			expect((await service.get(pid, alice, id)).messages).toEqual([]);
+			expect((await bucket.list({ prefix })).objects).toHaveLength(0);
+			fault.mockRestore();
+			await service.send(pid, alice, id, 'Read both', answer('Ready'), options);
+			expect((await bucket.list({ prefix })).objects).toHaveLength(2);
+		},
+	);
+
+	it('retains readable attachments when the conversation claim was saved but its acknowledgement was lost', async () => {
+		const bucket = new MemoryBucket();
+		const service = new ConversationService(bucket);
+		const { id } = await service.create(pid, alice);
+		const key = paths.conversation(pid, alice, id);
+		const put = bucket.put.bind(bucket);
+		vi.spyOn(bucket, 'put').mockImplementation(async (target, bytes, options) => {
+			const saved = await put(target, bytes, options);
+			if (target === key) throw new Error('Lost claim acknowledgement');
+			return saved;
+		});
+		await expect(
+			service.send(pid, alice, id, '', answer('Ready'), {
+				attachments: [{ name: 'data.csv', mediaType: 'text/csv', data: 'YQ==' }],
+			}),
+		).rejects.toThrow('Lost claim acknowledgement');
+		const saved = await service.get(pid, alice, id);
+		expect(saved.pending).toBeDefined();
+		const file = saved.messages[0].metadata.attachments![0];
+		expect((await service.attachment(pid, alice, id, file.id)).bytes).toEqual(Uint8Array.of(97));
+	});
+
+	it('preserves an export receipt, rating and attachment when feedback lands during staging', async () => {
+		const bucket = new MemoryBucket();
+		const service = new ConversationService(bucket);
+		const { id } = await service.create(pid, alice);
+		const first = await service.send(pid, alice, id, 'first', answer('done'));
+		const messageId = first.messages.at(-1)!.id;
+		const target = { messageId, traceId: 'a'.repeat(32), destinationId: 'weave', revision: '1' };
+		const prefix = paths.conversationAttachments(pid, alice, id);
+		const put = bucket.put.bind(bucket);
+		vi.spyOn(bucket, 'put').mockImplementation(async (key, bytes, options) => {
+			if (key.startsWith(prefix)) {
+				await service.recordTraceExport(pid, alice, id, target);
+				await service.rateMessage(pid, alice, id, messageId, 'up');
+			}
+			return put(key, bytes, options);
+		});
+		const saved = await service.send(pid, alice, id, 'next', answer('ready'), {
+			attachments: [{ name: 'data.csv', mediaType: 'text/csv', data: 'YQ==' }],
+		});
+		expect(saved.messages[1].metadata.rating).toBe('up');
+		const file = saved.messages[2].metadata.attachments![0];
+		expect((await service.attachment(pid, alice, id, file.id)).bytes).toEqual(Uint8Array.of(97));
+		expect((await service.rateMessage(pid, alice, id, messageId, 'down')).targets).toEqual([
+			target,
+		]);
+	});
+
+	it('skips export registration after an empty stopped reply is removed', async () => {
+		const bucket = new MemoryBucket();
+		const service = new ConversationService(bucket);
+		const { id } = await service.create(pid, alice);
+		let messageId = '';
+		await expect(
+			service.send(pid, alice, id, 'stop', async (_messages, turn) => {
+				messageId = turn.assistantMessageId;
+				throw new ChatTurnStoppedError();
+			}),
+		).rejects.toThrow(ChatTurnStoppedError);
+		const put = vi.spyOn(bucket, 'put');
+		await expect(
+			service.recordTraceExport(pid, alice, id, {
+				messageId,
+				traceId: 'a'.repeat(32),
+				destinationId: 'weave',
+				revision: '1',
+			}),
+		).resolves.toBeUndefined();
+		expect(put).not.toHaveBeenCalled();
+	});
+
+	it('keeps only the winning upload when two sends claim the same conversation', async () => {
+		const bucket = new MemoryBucket();
+		const service = new ConversationService(bucket);
+		const { id } = await service.create(pid, alice);
+		const prefix = paths.conversationAttachments(pid, alice, id);
+		const staged = Promise.withResolvers<void>();
+		const put = bucket.put.bind(bucket);
+		let count = 0;
+		vi.spyOn(bucket, 'put').mockImplementation(async (key, bytes, options) => {
+			const result = await put(key, bytes, options);
+			if (key.startsWith(prefix)) {
+				if (++count === 2) staged.resolve();
+				await staged.promise;
+			}
+			return result;
+		});
+		const results = await Promise.allSettled(
+			['a', 'b'].map((value) =>
+				service.send(pid, alice, id, value, answer('Ready'), {
+					attachments: [{ name: 'data.csv', mediaType: 'text/csv', data: btoa(value) }],
+				}),
+			),
+		);
+		expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+		expect(results.find((result) => result.status === 'rejected')?.reason).toBeInstanceOf(
+			ConflictError,
+		);
+		const [message] = (await service.get(pid, alice, id)).messages;
+		const file = message.metadata.attachments![0];
+		expect((await bucket.list({ prefix })).objects.map((obj) => obj.key)).toEqual([
+			prefix + file.id,
+		]);
+		expect(
+			new TextDecoder().decode((await service.attachment(pid, alice, id, file.id)).bytes),
+		).toBe(messageText(message));
+	});
+
 	it('isolates owners and projects', async () => {
 		const service = new ConversationService(new MemoryBucket());
 		const created = await service.create(pid, alice);
@@ -64,6 +202,16 @@ describe('ConversationService', () => {
 		expect((await service.list(pid, alice)).map((entry) => entry.id)).toEqual([created.id]);
 		await expect(service.get(pid, alice, 'not-a-ulid')).rejects.toBeInstanceOf(NotFoundError);
 	});
+
+	it.each(['Quarterly sales review', 'New conversation'])(
+		'keeps an explicit conversation title after the first turn (%s)',
+		async (title) => {
+			const service = new ConversationService(new MemoryBucket());
+			const created = await service.create(pid, alice, title);
+			await service.send(pid, alice, created.id, 'Summarize sales', answer('Done'));
+			expect((await service.list(pid, alice))[0]?.title).toBe(title);
+		},
+	);
 
 	it('titles a conversation from its first message and summarizes it in listings', async () => {
 		const service = new ConversationService(new MemoryBucket());
@@ -531,9 +679,9 @@ describe('ConversationService', () => {
 		held.release.resolve([text('done')]);
 		const saved = await turn;
 		expect(saved.working_notebook).toBe(notebook);
-		expect((await service.setWorkingNotebook(pid, alice, created.id, null)).working_notebook).toBe(
-			undefined,
-		);
+		expect(
+			(await service.setWorkingNotebook(pid, alice, created.id, null)).working_notebook,
+		).toBeUndefined();
 	});
 
 	it('enforces the conversation size limits', async () => {

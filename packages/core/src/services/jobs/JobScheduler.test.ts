@@ -6,7 +6,7 @@ import type { NotebookId, ProjectId } from '../../ids';
 import type { ProjectAlertDispatcher } from '../../ports/projectAlerts';
 import { paths } from '../../paths';
 import type { SandboxInstance } from '../../ports/sandbox';
-import type { JobDefinition, JobRun } from '../../schema';
+import type { JobRun } from '../../schema';
 import { ACTOR, RecordingCompute, setupTestEnv } from '../../testing';
 import type { CreateJobInput } from './JobsService';
 import { admit, JobScheduler } from './JobScheduler';
@@ -122,6 +122,110 @@ describe('JobScheduler', () => {
 	const settle = async (s: JobScheduler) => {
 		await s.drain();
 	};
+
+	it.each(['acknowledge', 'deadline'] as const)(
+		'reclaims a stop after restart through %s and retains failed cleanup',
+		async (mode) => {
+			now = Date.now();
+			const job = await createJob({
+				schedule: undefined,
+				retry: { max_retries: 2, backoff_seconds: 0 },
+			});
+			const run = await env.jobRuns.enqueue({
+				job,
+				trigger: 'manual',
+				triggeredBy: ACTOR,
+				timeoutSeconds: 600,
+			});
+			await env.jobRuns.transition(run, 'provision', () => ({
+				sandbox_id: SB,
+				deadline_at: new Date(now + 600_000).toISOString(),
+			}));
+			await env.jobRuns.transition(run, 'start');
+			await env.jobRuns.requestStop(run, ACTOR, 30);
+			await env.jobRuns.patchMetadata(run, { saved: true, report: 's3://results/report' });
+			if (mode === 'acknowledge') await env.jobRuns.acknowledgeStop(run);
+			else now += 31_000;
+			const destroy = vi
+				.fn()
+				.mockRejectedValueOnce(new Error('compute unavailable'))
+				.mockResolvedValue(undefined);
+			const provider = {
+				proxy: compute.proxy.bind(compute),
+				create: () => ({ destroy }) as unknown as SandboxInstance,
+			};
+			const runner = { execute: vi.fn() };
+			const first = scheduler(runner, { compute: provider });
+			expect((await first.tick()).errors).toBe(1);
+			expect(await env.jobRuns.getMarker(run)).not.toBeNull();
+			const restarted = scheduler(runner, { compute: provider });
+			await restarted.tick();
+			expect(destroy).toHaveBeenCalledTimes(2);
+			expect(await env.jobRuns.getMarker(run)).toBeNull();
+			expect(runner.execute).not.toHaveBeenCalled();
+			const records = await env.jobRuns.listRuns(pid, nid, job.id);
+			expect(records).toHaveLength(1);
+			expect(records[0]).toMatchObject({ status: 'cancelled', metadata: { saved: true } });
+		},
+	);
+
+	it('continues cleanup of other runs and preserves capacity while destruction fails', async () => {
+		now = Date.now();
+		const job = await createJob({ schedule: undefined, concurrency_policy: 'allow' });
+		const firstId = SandboxId.parse('sb-0123456789abcdef');
+		const secondId = SandboxId.parse('sb-1123456789abcdef');
+		const stopped = [];
+		for (const id of [firstId, secondId]) {
+			const run = await env.jobRuns.enqueue({ job, trigger: 'manual', timeoutSeconds: 600 });
+			await env.jobRuns.transition(run, 'provision', () => ({ sandbox_id: id }));
+			await env.jobRuns.transition(run, 'start');
+			await env.jobRuns.requestStop(run, ACTOR, 1);
+			stopped.push(run);
+		}
+		const queued = await env.jobRuns.enqueue({ job, trigger: 'manual', timeoutSeconds: 600 });
+		now += 2000;
+		const destroy = vi.fn(async (id: string) => {
+			if (id === firstId) throw new Error('compute unavailable');
+		});
+		const provider = {
+			proxy: compute.proxy.bind(compute),
+			create: (id: SandboxId) => ({ destroy: () => destroy(id) }) as unknown as SandboxInstance,
+		};
+		const runner = { execute: vi.fn() };
+		const clock = scheduler(runner, {
+			compute: provider,
+			config: { ...CONFIG, maxConcurrentRuns: 1 },
+		});
+		expect((await clock.tick()).errors).toBe(1);
+		expect(await env.jobRuns.getMarker(stopped[0])).not.toBeNull();
+		expect(await env.jobRuns.getMarker(stopped[1])).toBeNull();
+		expect((await clock.tick()).errors).toBe(1);
+		expect(runner.execute).not.toHaveBeenCalled();
+		expect((await env.jobRuns.getRun(pid, nid, job.id, queued.run_id)).status).toBe('queued');
+	});
+
+	it('retries with initial metadata, excluding computed results', async () => {
+		now = Date.now();
+		const job = await createJob({
+			schedule: undefined,
+			retry: { max_retries: 1, backoff_seconds: 0 },
+		});
+		const run = await env.jobRuns.enqueue({
+			job,
+			trigger: 'manual',
+			timeoutSeconds: 600,
+			metadata: { seed: 'original' },
+		});
+		await env.jobRuns.transition(run, 'provision');
+		await env.jobRuns.transition(run, 'start');
+		await env.jobRuns.patchMetadata(run, { seed: 'computed', report: 'failed-attempt' });
+		await env.jobRuns.transition(run, 'fail');
+		await scheduler(fakeRunner(env), { config: NO_DISPATCH_CONFIG }).tick();
+		const retry = (await env.jobRuns.listRuns(pid, nid, job.id)).find(
+			(item) => item.retry_of === run.run_id,
+		);
+		expect(retry?.metadata).toEqual({ seed: 'original' });
+	});
 
 	it('memoizes completed occurrences across the catch-up window without hiding the next occurrence', async () => {
 		await createJob({ schedule: { cron: '0 * * * *', timezone: 'UTC' } });
@@ -436,8 +540,8 @@ describe('JobScheduler', () => {
 
 		expect((await s.tick()).dispatched).toBe(0);
 
-		expect(projectReads).toHaveBeenCalledTimes(1);
-		expect(notebookReads).toHaveBeenCalledTimes(1);
+		expect(projectReads).toHaveBeenCalledOnce();
+		expect(notebookReads).toHaveBeenCalledOnce();
 		expect(jobReads).toHaveBeenCalledTimes(jobs.length);
 		await env.notebooks.deleteNotebook(pid, nid, ACTOR);
 		expect((await s.tick()).dispatched).toBe(0);
@@ -623,6 +727,36 @@ describe('JobScheduler', () => {
 		expect(runs[0].status).toBe('succeeded');
 	});
 
+	it('skips a scheduled fire when a manual run wins the job claim after the active scan', async () => {
+		const job = await createJob({ concurrency_policy: 'forbid' });
+		const scan = env.jobRuns.listActiveSnapshot.bind(env.jobRuns);
+		vi.spyOn(env.jobRuns, 'listActiveSnapshot').mockImplementationOnce(async () => {
+			const snapshot = await scan();
+			await env.jobRuns.withJobMutation(job, () =>
+				env.jobRuns.enqueue({ job, trigger: 'manual', timeoutSeconds: 60 }),
+			);
+			return snapshot;
+		});
+
+		const s = scheduler(fakeRunner(env), { config: NO_DISPATCH_CONFIG });
+		await s.tick();
+		const runs = await env.jobRuns.listRuns(pid, nid, job.id);
+		expect(runs.find((run) => run.trigger === 'manual')?.status).toBe('queued');
+		expect(runs.find((run) => run.trigger === 'schedule')?.status).toBe('skipped');
+	});
+
+	it('keeps queued work from starting after a job deletion is interrupted', async () => {
+		const job = await createJob({ schedule: undefined });
+		await env.jobRuns.enqueue({ job, trigger: 'manual', timeoutSeconds: 60 });
+		await env.jobs.beginDelete(pid, nid, job.id, ACTOR);
+
+		const runner = fakeRunner(env);
+		const s = scheduler(runner);
+		await s.tick();
+		await s.drain();
+		expect(runner.executed).toHaveLength(0);
+	});
+
 	it('skips a fire under the forbid policy while a run is active, and allows it under allow', async () => {
 		const forbid = await createJob({ name: 'forbid' });
 		const allow = await createJob({ name: 'allow', concurrency_policy: 'allow' });
@@ -723,6 +857,24 @@ describe('JobScheduler', () => {
 		expect(await env.jobRuns.listActive()).toEqual([]);
 	});
 
+	it('reclaims other overdue sandboxes when the first timeout cannot be audited', async () => {
+		const job = await createJob({ schedule: undefined });
+		const sandboxIds = [SB, SandboxId.parse('sb-1123456789abcdef')];
+		for (const sandboxId of sandboxIds) {
+			const run = await env.jobRuns.enqueue({ job, trigger: 'manual', timeoutSeconds: 60 });
+			await env.jobRuns.transition(run, 'provision', () => ({
+				sandbox_id: sandboxId,
+				deadline_at: new Date(now - 2 * MINUTE).toISOString(),
+			}));
+		}
+		vi.spyOn(env.events, 'append').mockRejectedValueOnce(new Error('audit unavailable'));
+		const s = scheduler(fakeRunner(env), { events: env.events });
+		const [result] = await Promise.allSettled([s.tick()]);
+
+		expect(compute.destroyed).toEqual(sandboxIds);
+		expect(result).toMatchObject({ status: 'fulfilled', value: { errors: 1 } });
+	});
+
 	it('leaves an active run alone before its deadline', async () => {
 		const job = await createJob({ schedule: undefined });
 		const run = await env.jobRuns.enqueue({ job, trigger: 'manual', timeoutSeconds: 60 });
@@ -774,7 +926,7 @@ describe('JobScheduler', () => {
 		expect((await s.tick()).dispatched).toBe(1);
 		await settle(s);
 		expect(await env.jobRuns.listRuns(pid, nid, job.id)).toHaveLength(2);
-		expect(deliver).toHaveBeenCalledTimes(1);
+		expect(deliver).toHaveBeenCalledOnce();
 		const [projectId, kind, notification] = deliver.mock.calls[0] as unknown as [
 			string,
 			string,
@@ -855,6 +1007,36 @@ describe('JobScheduler', () => {
 		expect(events.filter((event) => event.run_id === run.run_id)).toHaveLength(1);
 	});
 
+	it('keeps a single retry chain when the original finalization marker outlives its retry', async () => {
+		const job = await createJob({
+			schedule: undefined,
+			retry: { max_retries: 2, backoff_seconds: 0 },
+		});
+		const first = await env.jobRuns.enqueue({ job, trigger: 'manual', timeoutSeconds: 60 });
+		await env.jobRuns.transition(first, 'fail');
+		const marker = paths.jobRunMarker(pid, first.run_id);
+		const remove = env.bucket.delete.bind(env.bucket);
+		const unavailable = vi.spyOn(env.bucket, 'delete').mockImplementation(async (key) => {
+			if (key === marker) throw new Error('marker deletion failed');
+			await remove(key);
+		});
+		const s = scheduler(fakeRunner(env), { config: NO_DISPATCH_CONFIG });
+		await s.tick();
+		const second = (await env.jobRuns.listRuns(pid, nid, job.id)).find(
+			(run) => run.retry_of === first.run_id,
+		)!;
+		await env.jobRuns.transition(second, 'fail');
+		await s.tick();
+		expect(await env.jobRuns.getMarker(second)).toBeNull();
+		expect(await env.jobRuns.getMarker(first)).not.toBeNull();
+
+		unavailable.mockRestore();
+		await s.tick();
+		await s.tick();
+		const runs = await env.jobRuns.listRuns(pid, nid, job.id);
+		expect(runs.filter((run) => run.retry_of === second.run_id)).toHaveLength(1);
+	});
+
 	it('retries partial alert delivery before deleting the finalization marker', async () => {
 		const deliver = vi
 			.fn<ProjectAlertDispatcher['deliver']>()
@@ -868,7 +1050,7 @@ describe('JobScheduler', () => {
 
 		await s.tick();
 		await settle(s);
-		expect(deliver).toHaveBeenCalledTimes(1);
+		expect(deliver).toHaveBeenCalledOnce();
 		expect(await env.bucket.head(paths.jobRunMarker(pid, run.run_id))).not.toBeNull();
 
 		await s.tick();
@@ -891,7 +1073,7 @@ describe('JobScheduler', () => {
 
 		await s.tick();
 		await settle(s);
-		expect(deliver).toHaveBeenCalledTimes(1);
+		expect(deliver).toHaveBeenCalledOnce();
 		expect(await env.bucket.head(paths.jobRunMarker(pid, run.run_id))).toBeNull();
 		expect(await env.bucket.head(paths.project(pid).runIndex(run.run_id))).not.toBeNull();
 	});
@@ -960,7 +1142,7 @@ describe('JobScheduler', () => {
 				)
 				.then(
 					() => null,
-					(error) => error,
+					(error: unknown) => error,
 				);
 			const claim = vi.spyOn(env.jobRuns, 'claimOccurrence');
 			const clock = scheduler(fakeRunner(env), { config: NO_DISPATCH_CONFIG });
@@ -1161,9 +1343,7 @@ describe('JobScheduler', () => {
 
 	it('derives the run timeout from the job under the deployment ceiling', () => {
 		const s = scheduler(fakeRunner(env));
-		expect(
-			s.timeoutSeconds({ timeout_seconds: undefined } as Pick<JobDefinition, 'timeout_seconds'>),
-		).toBe(1800);
+		expect(s.timeoutSeconds({ timeout_seconds: undefined })).toBe(1800);
 		expect(s.timeoutSeconds({ timeout_seconds: 600 })).toBe(600);
 		expect(s.timeoutSeconds({ timeout_seconds: 99_999 })).toBe(14_400);
 	});

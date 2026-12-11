@@ -6,7 +6,8 @@ import { gzipSync } from 'node:zlib';
 // Intentional growth should update these measured thresholds with a justification;
 // accidental growth should be fixed at the import or dependency that caused it.
 const BUDGETS_KIB = {
-	js: 3010,
+	// JSON/TOML editors, bundled schemas, and navigation blocking: measured at 3110 KiB.
+	js: 3160,
 	css: 20,
 };
 

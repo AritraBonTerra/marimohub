@@ -1,5 +1,4 @@
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { testTasks } from '@marimo-hub/vite-config';
@@ -10,10 +9,12 @@ import { devApiTarget, envPort, waitForDevApi } from './devProxy';
 
 // Opt in only files whose imports do not require browser globals.
 const nodeTests = [
+	'scripts/refresh-config-schemas.test.mjs',
 	'src/precompress.test.ts',
 	'src/rejectChunkCycles.test.ts',
 	'src/devProxy.test.ts',
 	'src/lib/{integrationBrowse,integrationNotebook,jobs,sessions,search,roles,git,time,listFilters}.test.ts',
+	'src/lib/{errors,projectNamespaces,tagFieldValue}.test.ts',
 	'src/components/WorkspaceBrowser/{workspacePreview,workspacePolicy}.test.ts',
 	'src/components/form/schema-form/model.test.ts',
 ];
@@ -53,7 +54,7 @@ export default defineConfig({
 	]),
 	resolve: {
 		alias: {
-			'@': path.resolve(fileURLToPath(new URL('.', import.meta.url)), './src'),
+			'@': path.resolve(import.meta.dirname, './src'),
 			// codemirror-sql maps its DuckDB dialect onto node-sql-parser's PostgreSQL
 			// grammar, so ship the single-grammar build instead of the ~2.5 MB
 			// all-dialects bundle.

@@ -14,19 +14,27 @@ TypeScript monorepo for marimohub). Read this before making changes.
 | Coverage         | `pnpm test:coverage`             | report (v8)         |
 | Build            | `pnpm build`                     | exit 0              |
 
-The toolchain is **vite-plus** (`vp`). `pnpm check` runs `vp check`
-(format + lint; it does not run the TypeScript compiler). `pnpm typecheck` runs
-`vp run -r typecheck` — each package's `tsc --noEmit`. CI runs both. `pnpm test`
-runs each package's `test` script (vitest); `pnpm build` builds every package.
-Use these as the done-criteria for any change.
+Package typechecks use `tsrs --noEmit`. Code generators and AST-based tests use the TypeScript 6 API.
 
-Every workspace package's `vite.config.ts` comes from `@marimo-hub/vite-config`
-(`packages/vite-config`, declared as a devDependency): `libraryConfig()` for
-libraries, or `testTasks` spread into a bespoke config. Its `test` script is
-`vp run test:vitest`, a task whose cache config excludes Vitest's on-disk caches
-and fingerprints the test opt-in environment variables; a plain `vp test` script
-is never cached by Vite Task. A new package copies one of its neighbours. The
-repository root's own `test:root:vitest` task reuses the same `vitestTaskCache`.
+Run affected tests and package typechecks while editing. For example,
+`pnpm --filter @marimo-hub/server test run src/sandboxProxyWs.test.ts` runs one file.
+Include HTTP regression tests for route changes and update docs snapshots alongside prose.
+When the change is ready, run `pnpm verify` once. It runs check, typecheck, test, and
+build in sequence. Packages within each recursive command already run concurrently.
+
+Retry flaky files individually. Changing worker or timeout flags on a full run changes
+cache keys across packages. Inspect a miss with `pnpm exec vp run --last-details`
+before the next task replaces the summary. For cache reuse across worktrees, see
+[Warm starts for local worktrees](./CONTRIBUTING.md#warm-starts-for-local-worktrees).
+
+Use `@marimo-hub/vite-config` as a devDependency. Use `libraryConfig()` for libraries
+or spread `testTasks` into a custom config. Package test scripts normally run
+`vp run test:vitest`. This excludes Vitest's disk caches and tracks test opt-in
+environment variables. Direct `vp test` runs bypass the task cache.
+
+`pnpm test` runs the root checks, including cross-package metadata placement, and each
+package's `test:vitest` task. For the durability suite alone, use the same cached task
+as CI, `pnpm exec vp run @marimo-hub/server#test:durability`.
 
 ## Architecture
 
@@ -96,6 +104,8 @@ adapter task caches. Service-backed integration tests can use the focused
 
 ## Conventions
 
+- Use `hub.marimo.io/` for new Kubernetes label and annotation keys.
+
 - **Formatting** (from `.oxfmtrc.json`): tabs for indentation, single quotes,
   semicolons, `printWidth: 100`, `trailingComma: all`. Run `pnpm check` (or
   `vp fmt`) before finishing; CI fails on unformatted files.
@@ -117,6 +127,8 @@ adapter task caches. Service-backed integration tests can use the focused
   returns a raw ZIP. `GET /api/wif/v1/credentials` also returns a
   raw body: the AWS container credential protocol requires it.
   `/api/host/v1` uses the marimo host protocol's JSON, SSE, and RFC 9457 problem responses.
+  `/api/run-follow/v1` serves a live run's follow view: marimo's health probe, a read-only SSE
+  stream, and RFC 9457 problems for other marimo routes.
 - **Committed specs.** `packages/api/openapi.yaml` and
   `internal/schemas/{bucket,integrations}.yml` are generated from the zod
   schemas; drift tests fail the build when they are stale. Regenerate with
@@ -137,6 +149,7 @@ adapter task caches. Service-backed integration tests can use the focused
   review comments on ready-for-review PRs. Its per-path rules in
   `.opencodereview/rule.json` restate the architecture rules above; update them when
   those rules change. Run it locally with `ocr review --from main`.
+- Use a Conventional Commit title for each PR. Omit headings and test plans from the PR description unless explicitly requested.
 
 - **Documentation targets the latest code**, including unreleased features. Describe
   current behavior and configuration. Do not add historical upgrade walkthroughs,
@@ -164,16 +177,18 @@ These CAS-managed records also have one writer each:
 
 - `MigrationService` owns `_system/migrations/{id}.json`: batch leases, cursors, and permanent completion receipts. Domain writes remain with their existing owners.
 
-- `NotebookMoveService` owns the leased move record at `_system/notebook-moves/{nid}.json`
-  and, during a move, the `move_id` fence in `meta.json` and hidden runtimes' `preview-runtime.json`,
-  plus the `moving` stamp on the source catalog entry (written through `mutateSnapshot`).
-  Other owners' move helpers run only under that record. Moves need no offline recovery:
-  a repeated request takes over an expired lease, and an unpublished move can be cancelled.
+- `NotebookMoveService` owns `_system/notebook-moves/{nid}.json`, the destination receipt at
+  `projects/{pid}/cancelled-notebook-moves/{nid}.json`, the `move_id` fence on notebook and preview
+  metadata, and the source catalog's `moving` stamp (via `mutateSnapshot`). Other owners copy their
+  records under its lease. See [move recovery](development_docs/notebook_moves.md#stuck-moves).
 - `BucketSearchIndex` owns `_system/search/projects/{pid}/{source}/head.json`, immutable search snapshots, and retained deletion tombstones. `SearchIndexer` owns resumable crawl checkpoints, immutable pages, and `_system/search/cursor.json`. A notebook move's publishing `mutateSnapshot` write sets `search_refresh` on both project entries to request fresh crawls.
+- `IdempotencyService` owns the response and delivery claim records at
+  `_system/idempotency/{digest}.json` and their retention cursor at
+  `_system/idempotency-prune-cursor.json`. Retain released records to fence key reuse.
 - `ProjectService` owns the retention cursor at `_system/project-purge-cursor.json`.
 - `NotebookService` owns the retention cursor at `_system/notebook-purge-cursor.json`.
 - `NotebookService` owns each local notebook `source.json` publication head, immutable version payloads, and capture sidecars. Every accepted capture, including unchanged content, advances that head with ETag CAS. Editor handover and artifact GC use the same publication fence.
-- `SessionService` owns session stop attempts, bounded receipts, save-dirty generations, durable-capture acknowledgements, and the startup progress and startup-completion receipt fields in each session record.
+- `SessionService` owns session stop attempts, bounded receipts, save-dirty generations, durable-capture acknowledgements, the pending terminal publish request and its renewable confirmation lease, and the startup progress and startup-completion receipt fields in each session record. It keeps immutable PR text and verified commit SHAs under the notebook’s `publish-requests/{id}/` prefix and removes them on replacement, dismissal, or terminal session reaping.
 - `NotebookService` owns the notebook artifact rotation cursor at
   `_system/notebook-gc-cursor.json`, written by CAS in `sweepNotebookArtifacts`.
 - `MaintenanceService` owns the snapshot-expiry cursor at `_system/snapshot-expiry-cursor.json`,
@@ -188,6 +203,7 @@ These CAS-managed records also have one writer each:
   its immutable `public-publications/{publication-id}/` manifests and staged files. It
   deletes superseded publications other than the previous one an hour after creation.
 - `SourceControlAccountService` owns `_system/source-control-accounts/{user-id}/head.json`, each connection record, and `_system/source-control-account-cleanup.json`. Retain heads and credential-free connection tombstones to fence delayed callbacks and refreshes.
+- `NotebookAgentHistory` owns each notebook-local `agent-history/{user-id}.json` record. Restore uses CAS to assign the exclusive session that can save chats.
 - `IdentityService` owns each identity at `_system/identities/{user-id}.json`.
 - `CliAuthorizationService` owns each short-lived CLI login grant at
   `_system/cli-authorizations/{authorization-id}.json`.
@@ -196,9 +212,9 @@ These CAS-managed records also have one writer each:
 - `OAuthAuthorizationService` owns each short-lived MCP OAuth grant at
   `_system/oauth-authorizations/{authorization-id}.json`.
 - `HostRetryStore` owns each host mutation claim and receipt at
-  `_system/host-retries/{digest}.json` and the cleanup cursor at
-  `_system/host-retry-cleanup.json`, all updated by CAS. Maintenance compacts expired receipts
-  to heads and deletes the heads after 24 hours. Claims are reclaimable after a five-minute lease
+  `_system/host-retries/{digest}.json` and its expiry markers under
+  `_system/host-retry-expiry/`. The backfill cursor lives at
+  `_system/host-retry-cleanup.json`, updated by CAS. Keep the CAS head after receipt expiry. Claims are reclaimable after a five-minute lease
   if undispatched, or two to four minutes after the first claim if runtime-bound. Other
   dispatched claims never expire.
 - `OAuthRateLimitService` owns each shared MCP OAuth request window at
@@ -298,6 +314,8 @@ These CAS-managed records also have one writer each:
 - `MetadataTransfer` (`packages/metadata-postgres/src/transfer.ts`) owns the backend marker at
   `_system/metadata-backend.json` by ETag CAS; hosts only read it at startup.
 
+Each integration store owns the `integrations/_admissions.json` CAS record in its scope.
+It bounds concurrent creates and fences expired reservations against their staged head ETags.
 Each integration store also owns its immutable `versions/{n}.json` history and
 its `integrations/_names/{name}.json` uniqueness claim. Version writes use
 create-if-absent. Name claims use the same pattern as app claims.

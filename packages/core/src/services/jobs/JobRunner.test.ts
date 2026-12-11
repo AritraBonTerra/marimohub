@@ -106,6 +106,90 @@ describe('JobRunner', () => {
 			...overrides,
 		});
 
+	it('loads only the published move generation when running a local job', async () => {
+		const nb = paths.project(pid).notebook(nid);
+		const meta = await env.notebooks.getNotebookMeta(pid, nid);
+		const generation = '01ARZ3NDEKTSV4RRFFQ69G5FAV';
+		await env.bucket.put(nb.meta, JSON.stringify({ ...meta, workspace_generation: generation }));
+		await env.bucket.put(nb.workspaceAt(generation).workspaceFile('active.txt'), 'current');
+		await env.bucket.put(nb.workspaceFile('orphan.txt'), 'cancelled copy');
+		const sandbox = makeJobSandbox({ html: '<html/>' });
+
+		const run = await runner(sandbox).execute(await enqueue());
+		expect(run.status).toBe('succeeded');
+		const files = sandbox.calls.writeFiles.flat().map((file) => file.path);
+		expect(files).toContain(`${WORKDIR}/active.txt`);
+		expect(files).not.toContain(`${WORKDIR}/orphan.txt`);
+	});
+
+	it.each(['acknowledge', 'deadline', 'poll_failure'] as const)(
+		'observes %s and destroys an executing sandbox',
+		async (mode) => {
+			const sandbox = makeJobSandbox();
+			const original = sandbox.instance.exec.bind(sandbox.instance);
+			let release: (() => void) | undefined;
+			sandbox.instance.exec = async (command, options) => {
+				if (!command.includes('__MARIMOHUB_JOB_EXIT__')) return original(command, options);
+				await new Promise<void>((resolve) => {
+					release = resolve;
+				});
+				return { success: true, stdout: '', stderr: '' };
+			};
+			const queued = await enqueue();
+			const execution = runner(sandbox).execute(queued);
+			try {
+				await vi.waitFor(() => expect(release).toBeDefined());
+				const reads =
+					mode === 'poll_failure'
+						? vi
+								.spyOn(env.jobRuns, 'getRun')
+								.mockRejectedValueOnce(new Error('storage temporarily unavailable'))
+						: undefined;
+				await env.jobRuns.requestStop(queued, ACTOR, 1);
+				if (mode !== 'deadline') {
+					await env.jobRuns.patchMetadata(queued, { saved: true });
+					await env.jobRuns.acknowledgeStop(queued);
+				}
+				expect((await execution).status).toBe('cancelled');
+				expect(sandbox.calls.destroy).toBeGreaterThan(0);
+				if (reads) expect(reads.mock.calls.length).toBeGreaterThan(1);
+			} finally {
+				release?.();
+			}
+		},
+	);
+
+	it('fails before export when the execution client is not configured', async () => {
+		const sandbox = makeJobSandbox();
+		const result = await runner(sandbox, { appBaseUrl: 'https://hub.test' }).execute(
+			await enqueue(),
+		);
+		expect(result.status).toBe('failed');
+		expect(sandbox.jobCommands).toEqual([]);
+	});
+
+	it('provisions a run credential with the execution environment', async () => {
+		const sandbox = makeJobSandbox();
+		const prepare = vi.spyOn(SandboxProvisioner.prototype, 'prepare');
+		const queued = await enqueue();
+		await runner(sandbox, {
+			appBaseUrl: 'https://hub.test',
+			notebookBridge: {
+				launcher: 'marimo-bridge.py',
+				files: [{ name: 'marimo-bridge.py', content: 'launcher' }],
+			},
+			resolveSessionEnv: async () => ({ vars: { APP_VAR: 'kept' } }),
+		}).execute(queued);
+		const sessionEnv = await prepare.mock.calls[0][0].sessionEnv;
+		expect(sessionEnv?.vars?.MARIMOHUB_RUN_URL).toBe('https://hub.test/api/job-execution/v1');
+		expect(sessionEnv?.vars?.APP_VAR).toBe('kept');
+		expect(sandbox.jobCommands[0]).toContain('marimo-bridge.py');
+		expect(prepare.mock.calls[0][0].notebookBridge).toBeDefined();
+		expect(
+			(await env.jobRuns.authenticateExecution(sessionEnv!.vars!.MARIMOHUB_RUN_CREDENTIAL)).run_id,
+		).toBe(queued.run_id);
+	});
+
 	it('runs a subtree pull source from the subtree beside the repository Git directory', async () => {
 		const encode = (value: string) => new TextEncoder().encode(value);
 		const { meta } = await env.notebooks.synced.create(
@@ -318,6 +402,91 @@ describe('JobRunner', () => {
 		});
 		expect(await env.jobRuns.readLogs(run)).toBe('notebook output\nboom');
 		expect(sandbox.calls.destroy).toBe(1);
+	});
+
+	it('runs under the live runner and records how to reattach when live runs are enabled', async () => {
+		const sandbox = makeJobSandbox({ exitCode: 1, html: '<html>partial</html>' });
+		Object.defineProperty(sandbox.instance, 'reconnectReference', { value: 'ref-1' });
+		let running: JobRun | undefined;
+		const exec = sandbox.instance.exec.bind(sandbox.instance);
+		sandbox.instance.exec = async (cmd, options) => {
+			if (cmd.includes('__MARIMOHUB_JOB_EXIT__')) {
+				running = await env.jobRuns.getRun(pid, nid, queued.job_id, queued.run_id);
+			}
+			return exec(cmd, options);
+		};
+		const queued = await enqueue({ parameters: { day: 'monday' } });
+
+		const run = await runner(sandbox, {
+			liveRuns: true,
+			sandbox: {
+				bucket: { name: 'b', endpoint: 'https://s3' },
+				workdir: WORKDIR,
+				assetUrl: 'https://hub.example/_marimo/{version}',
+			},
+		}).execute(queued);
+
+		expect(running).toMatchObject({
+			status: 'running',
+			live: { workdir: WORKDIR },
+			reconnect_reference: 'ref-1',
+		});
+		const command = sandbox.jobCommands[0];
+		expect(command).toContain('uv run --no-sync python -c ');
+		expect(command).toContain('marimo_state_dir');
+		expect(command).toContain("-o '__marimo__/job_output.html' --asset-url");
+		expect(command).toContain("--asset-url 'https://hub.example/_marimo/{version}' -- --day");
+		expect(command).not.toContain('marimo export html');
+		expect(run).toMatchObject({
+			status: 'failed',
+			exit_code: 1,
+			live: { workdir: WORKDIR },
+			error: { code: 'NOTEBOOK_FAILED' },
+			output: { html_bytes: 20 },
+		});
+	});
+
+	it('gives the live runner the job client launcher instead of wrapping an export', async () => {
+		const sandbox = makeJobSandbox({ html: '<html/>' });
+
+		const run = await runner(sandbox, {
+			liveRuns: true,
+			appBaseUrl: 'https://hub.test',
+			notebookBridge: {
+				launcher: 'marimo-bridge.py',
+				files: [{ name: 'marimo-bridge.py', content: 'launcher' }],
+			},
+		}).execute(await enqueue({ parameters: { day: 'monday' } }));
+
+		expect(run).toMatchObject({ status: 'succeeded', live: { workdir: WORKDIR } });
+		expect(sandbox.jobCommands[0]).toMatch(
+			/-o '__marimo__\/job_output\.html' --launcher '[^']*marimo-bridge\.py' -- --day 'monday'/,
+		);
+		expect(sandbox.jobCommands[0]).toContain('uv run --no-sync python -c ');
+	});
+
+	it('keeps the export when the provider cannot reattach to a sandbox', async () => {
+		const sandbox = makeJobSandbox({ html: '<html/>' });
+		const compute = fakeComputeFrom(sandbox.instance);
+		delete compute.connectExisting;
+
+		const run = await runner(sandbox, { liveRuns: true, compute }).execute(await enqueue());
+
+		expect(run.status).toBe('succeeded');
+		expect(run.live).toBeUndefined();
+		expect(sandbox.jobCommands[0]).toContain('marimo export html');
+	});
+
+	it('leaves a run unmarked when live runs are disabled', async () => {
+		const sandbox = makeJobSandbox({ html: '<html/>' });
+		Object.defineProperty(sandbox.instance, 'reconnectReference', { value: 'ref-1' });
+
+		const run = await runner(sandbox).execute(await enqueue());
+
+		expect(run.status).toBe('succeeded');
+		expect(run.live).toBeUndefined();
+		expect(run.reconnect_reference).toBeUndefined();
+		expect(sandbox.jobCommands[0]).toContain('marimo export html');
 	});
 
 	it('marks a timeout exit as timed_out', async () => {
@@ -763,6 +932,7 @@ describe('JobRunner unhappy paths', () => {
 			},
 		}).execute(await enqueue());
 		expect(lockedCompute.lastCreateOptions?.resources).toEqual({ cpu: 1 });
+		expect(lockedCompute.lastCreateOptions?.computeProfile).toBe('small');
 
 		const open = makeJobSandbox({ html: '<html/>' });
 		const openCompute = fakeComputeFrom(open.instance);
@@ -777,6 +947,7 @@ describe('JobRunner unhappy paths', () => {
 			},
 		}).execute(await enqueue());
 		expect(openCompute.lastCreateOptions?.resources).toEqual({ cpu: 4 });
+		expect(openCompute.lastCreateOptions?.computeProfile).toBe('large');
 		// The applied image and profile are recorded on the run, as on a session.
 		expect(openRun).toMatchObject({
 			image: 'ghcr.io/org/default:1',
@@ -799,6 +970,7 @@ describe('JobRunner unhappy paths', () => {
 			},
 		}).execute(await enqueue());
 		expect(fallbackCompute.lastCreateOptions?.resources).toEqual({ cpu: 1 });
+		expect(fallbackCompute.lastCreateOptions?.computeProfile).toBe('small');
 		const line = logSpy.mock.calls.find((c) =>
 			String(c[0]).includes('stored_config_fallback'),
 		)?.[0] as string;
@@ -839,7 +1011,12 @@ describe('JobRunner provenance', () => {
 	const enqueue = () => env.jobRuns.enqueue({ job, trigger: 'manual', timeoutSeconds: 60 });
 
 	it('boots the notebook’s stored base image and records it', async () => {
-		await env.notebooks.updateNotebook(pid, nid, { base_image: 'ghcr.io/org/gpu:1' }, ACTOR);
+		await env.notebooks.updateNotebook(
+			pid,
+			nid,
+			{ base_image: 'ghcr.io/org/gpu:1', app_base_image: 'ghcr.io/org/default:1' },
+			ACTOR,
+		);
 		const sandbox = makeJobSandbox({ html: '<html/>' });
 		const compute = fakeComputeFrom(sandbox.instance);
 		const run = await new JobRunner({
@@ -986,7 +1163,7 @@ describe('classifyExport', () => {
 			classifyExport({ result: failed(), exitCode: undefined, hasHtml: false, timeoutSeconds: 60 }),
 		).toEqual({
 			event: 'fail',
-			error: { code: 'RUN_FAILED', message: 'The export command failed (COMMAND_FAILED)' },
+			error: { code: 'RUN_FAILED', message: 'The run command failed (COMMAND_FAILED)' },
 		});
 		expect(
 			classifyExport({ result: ok, exitCode: undefined, hasHtml: true, timeoutSeconds: 60 }).error

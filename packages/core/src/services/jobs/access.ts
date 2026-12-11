@@ -8,6 +8,7 @@ export const MAX_ACTIVE_CONSUMER_RUNS_PER_JOB = 3;
 export interface JobCapabilities {
 	editor: boolean;
 	canTrigger: boolean;
+	canStop?: boolean;
 	history: 'none' | 'summary' | 'full';
 	canReadHtml: boolean;
 	canReadLogs: boolean;
@@ -30,6 +31,7 @@ export function jobCapabilities({
 	const full = run !== undefined && (editor || run.triggered_by === userId);
 	return {
 		editor,
+		canStop: run !== undefined && (editor || (run.triggered_by === userId && triggerAllowed)),
 		canTrigger: editor || (job.consumer_execution === true && triggerAllowed),
 		history: full ? 'full' : run && job.consumer_history === 'shared' ? 'summary' : 'none',
 		canReadHtml: full,
@@ -48,6 +50,8 @@ export function toSharedJobRunSummary(run: JobRun): PublicJobRun {
 		triggered_by: run.triggered_by,
 		source_version_id: run.source_version_id,
 		tags: run.tags,
+		metadata: run.metadata,
+		stop_request: run.stop_request,
 		...(isTerminalRunStatus(run.status) ? { parameters: run.parameters } : {}),
 		attempt: run.attempt,
 		retry_of: run.retry_of,

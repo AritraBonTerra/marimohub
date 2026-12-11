@@ -1,3 +1,4 @@
+import { asRecord } from '@marimo-hub/core/validation';
 import { afterEach, beforeEach, expect, vi } from 'vitest';
 import { screen, waitFor } from '@testing-library/react';
 import type userEvent from '@testing-library/user-event';
@@ -26,30 +27,30 @@ export const project = (): ProjectDetail => ({
 	your_role: 'manager',
 });
 
-export const notebook = (): NotebookEntry =>
-	({
-		id: 'nb-1',
-		title: 'Forecast',
-		description: '',
-		tags: [],
-		status: 'active',
-		author: 'me',
-		source_type: 'local',
-		created_at: '2025-03-05T14:00:00Z',
-		updated_at: '2025-03-05T14:00:00Z',
-		last_run_at: null,
-	}) as NotebookEntry;
+export const notebook = (): NotebookEntry => ({
+	id: 'nb-1',
+	title: 'Forecast',
+	description: '',
+	tags: [],
+	status: 'active',
+	author: 'me',
+	source_type: 'local',
+	created_at: '2025-03-05T14:00:00Z',
+	updated_at: '2025-03-05T14:00:00Z',
+	last_run_at: null,
+});
 
-export const runningSession = (): Session =>
-	({
-		session_id: 'sess-1',
-		project_id: PID,
-		notebook_id: 'nb-1',
-		status: 'running',
-		started_at: '2025-03-05T14:00:00Z',
-		last_heartbeat: '2025-03-05T14:00:00Z',
-		sandbox_url: 'https://sandbox.example/kernel',
-	}) as Session;
+export const runningSession = (): Session => ({
+	session_id: 'sess-1',
+	project_id: PID,
+	notebook_id: 'nb-1',
+	status: 'running',
+	mode: 'edit',
+	can: { attach: false, stop: false },
+	started_at: '2025-03-05T14:00:00Z',
+	last_heartbeat: '2025-03-05T14:00:00Z',
+	sandbox_url: 'https://sandbox.example/kernel',
+});
 
 export const stoppableSession = (): Session => ({
 	...runningSession(),
@@ -80,10 +81,7 @@ export function makeFetch(
 		const url = String(input);
 		const parsedUrl = new URL(url, 'http://localhost');
 		const method = init?.method ?? 'GET';
-		const body =
-			typeof init?.body === 'string'
-				? (JSON.parse(init.body) as Record<string, unknown>)
-				: undefined;
+		const body = typeof init?.body === 'string' ? asRecord(JSON.parse(init.body)) : undefined;
 		calls.push({ url, method, body });
 
 		if (method === 'DELETE' && url.endsWith(`/projects/${PID}`)) return jsonOk(null);

@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { signAppJobCredential, verifyAppJobCredential, UnavailableError } from '@marimo-hub/core';
 import { MAX_ACTIVE_CONSUMER_RUNS_PER_JOB } from '@marimo-hub/core/jobs';
@@ -48,7 +49,10 @@ describe('app job failure boundaries', () => {
 		const f = await fixture();
 		const expired = await signAppJobCredential(f.claims, f.secret, Date.now() - 300001);
 		expect((await f.call('trigger', undefined, expired)).status).toBe(401);
-		const renewed = await expectOk<{ credential: string }>(await f.call('refresh', {}, expired));
+		const renewed = await expectOk(
+			await f.call('refresh', {}, expired),
+			z.object({ credential: z.string() }).parse,
+		);
 		expect(
 			(await verifyAppJobCredential(renewed.credential, f.secret, endpoint))?.refreshUntil,
 		).toBe(f.claims.refreshUntil);
@@ -119,6 +123,24 @@ describe('app job failure boundaries', () => {
 		for (const operation of ['trigger', 'list_active_runs', 'refresh'])
 			expect((await f.call(operation)).status).toBe(403);
 		expect(await f.services.jobRuns.listActive()).toEqual([]);
+	});
+
+	it('rejects a previously authorized triggerer after membership is revoked', async () => {
+		const f = await fixture();
+		const run = await f.services.jobRuns.enqueue({
+			job: f.job,
+			triggeredBy: f.user,
+			trigger: 'manual',
+			timeoutSeconds: 60,
+		});
+		await f.services.projects.removeMember(f.project.id, f.user, ACTOR);
+		expect(
+			(await f.call('stop', { job_id: f.job.id, run_id: run.run_id, input: { grace_seconds: 30 } }))
+				.status,
+		).toBe(403);
+		expect(
+			await f.services.jobRuns.getRun(f.project.id, f.notebook.id, f.job.id, run.run_id),
+		).toEqual(run);
 	});
 
 	it('rechecks execution policy, and submission tags cannot grant access', async () => {

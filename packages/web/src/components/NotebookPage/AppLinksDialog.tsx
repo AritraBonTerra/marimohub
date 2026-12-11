@@ -1,3 +1,4 @@
+import { Protect } from '@/components/ui/Protect';
 import { useId, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { DeepLinkSlugSchema } from '@marimo-hub/core/deep-link-slug';
@@ -597,30 +598,33 @@ export function AppLinksDialog({
 												)}
 											</div>
 										</div>
-										{canManage && (publicLinksAvailable || isPublic) && (
-											<Button
-												variant="ghost"
-												size="sm"
-												// Making a link public depends on whether a publication exists.
-												isDisabled={
-													pending || (!isPublic && (hasSecurityLabels || publication === undefined))
-												}
-												onPress={() => {
-													resetChanges();
-													setIncludeProjectIntegrations(false);
-													const toggle: PendingToggle = {
-														kind: isPublic ? 'disable' : 'enable',
-														slug: link.slug,
-														registration_id: link.registration_id,
-													};
-													// The first public link needs a publication to serve.
-													if (!isPublic && publication === null) setReview({ enable: toggle });
-													else setPendingToggle(toggle);
-												}}
-											>
-												{isPublic ? 'Make private' : 'Make public'}
-											</Button>
-										)}
+										<Protect can={canManage}>
+											{(publicLinksAvailable || isPublic) && (
+												<Button
+													variant="ghost"
+													size="sm"
+													// Making a link public depends on whether a publication exists.
+													isDisabled={
+														pending ||
+														(!isPublic && (hasSecurityLabels || publication === undefined))
+													}
+													onPress={() => {
+														resetChanges();
+														setIncludeProjectIntegrations(false);
+														const toggle: PendingToggle = {
+															kind: isPublic ? 'disable' : 'enable',
+															slug: link.slug,
+															registration_id: link.registration_id,
+														};
+														// The first public link needs a publication to serve.
+														if (!isPublic && publication === null) setReview({ enable: toggle });
+														else setPendingToggle(toggle);
+													}}
+												>
+													{isPublic ? 'Make private' : 'Make public'}
+												</Button>
+											)}
+										</Protect>
 										<IconButton
 											label={`Copy ${link.slug}`}
 											onPress={() =>
@@ -631,7 +635,7 @@ export function AppLinksDialog({
 										>
 											<Copy className="size-4" />
 										</IconButton>
-										{canManage && (
+										<Protect can={canManage}>
 											<IconButton
 												label={`Rename ${link.slug}`}
 												// Renaming a public link issues a new public grant.
@@ -645,8 +649,8 @@ export function AppLinksDialog({
 											>
 												<Pencil className="size-4" />
 											</IconButton>
-										)}
-										{canManage && (
+										</Protect>
+										<Protect can={canManage}>
 											<IconButton
 												label={`Remove ${link.slug}`}
 												isDisabled={pending}
@@ -657,7 +661,7 @@ export function AppLinksDialog({
 											>
 												<Trash2 className="size-4" />
 											</IconButton>
-										)}
+										</Protect>
 									</div>
 									{renaming?.registration_id === link.registration_id && (
 										<form
@@ -803,11 +807,13 @@ export function AppLinksDialog({
 							</Button>
 						</p>
 					)}
-					{canManage && publicLinksAvailable && hasSecurityLabels && (
-						<p className="text-xs text-muted-foreground">
-							Public access is unavailable while this project or notebook has security labels.
-						</p>
-					)}
+					<Protect can={canManage}>
+						{publicLinksAvailable && hasSecurityLabels && (
+							<p className="text-xs text-muted-foreground">
+								Public access is unavailable while this project or notebook has security labels.
+							</p>
+						)}
+					</Protect>
 					{updateAccess.isError && (
 						<ChangeError
 							error={updateAccess.error}
@@ -824,7 +830,7 @@ export function AppLinksDialog({
 					{rename.isError && renameTeardownIncomplete && (
 						<ChangeError error={rename.error} onRetry={() => void retryRename()} />
 					)}
-					{canManage && (
+					<Protect can={canManage}>
 						<>
 							<p className="text-xs text-muted-foreground">
 								Removing a link makes its name available immediately. Old shared URLs may then open
@@ -868,7 +874,7 @@ export function AppLinksDialog({
 								</Button>
 							</form>
 						</>
-					)}
+					</Protect>
 				</div>
 			</DialogModal>
 

@@ -62,9 +62,11 @@ components:
                 - BAD_REQUEST
                 - PRECONDITION_FAILED
                 - NOT_FOUND
+                - HTML_SNAPSHOTS_DISABLED
                 - CONFLICT
                 - APP_ASSIGNMENT_EXPIRED
                 - PREVIEW_NOT_READY
+                - RUN_NOT_FOLLOWABLE
                 - PROPOSAL_RETRY_REQUIRED
                 - IMPORT_RESTART_REQUIRED
                 - EDIT_SESSION_OWNED
@@ -119,62 +121,6 @@ components:
       required:
         - success
         - error
-    PublicAppInfo:
-      type: object
-      properties:
-        slug:
-          type: string
-          minLength: 1
-          maxLength: 63
-          pattern: ^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?![\s\S])
-        title:
-          type: string
-        heartbeat_interval_seconds:
-          type: number
-          exclusiveMinimum: 0
-        startup_timeout_seconds:
-          type: number
-          exclusiveMinimum: 0
-      required:
-        - slug
-        - title
-        - heartbeat_interval_seconds
-        - startup_timeout_seconds
-      additionalProperties: false
-    PublicAppVisit:
-      type: object
-      properties:
-        slug:
-          type: string
-          minLength: 1
-          maxLength: 63
-          pattern: ^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?![\s\S])
-        status:
-          type: string
-          enum:
-            - starting
-            - running
-            - ended
-        sandbox_url:
-          type:
-            - string
-            - 'null'
-        visit_token:
-          type: string
-        heartbeat_interval_seconds:
-          type: number
-          exclusiveMinimum: 0
-        startup_timeout_seconds:
-          type: number
-          exclusiveMinimum: 0
-      required:
-        - slug
-        - status
-        - sandbox_url
-        - visit_token
-        - heartbeat_interval_seconds
-        - startup_timeout_seconds
-      additionalProperties: false
     Me:
       type: object
       properties:
@@ -474,6 +420,8 @@ components:
           type: object
           properties:
             available:
+              type: boolean
+            feedback:
               type: boolean
           required:
             - available
@@ -2990,6 +2938,8 @@ components:
               type: string
         base_image:
           type: string
+        app_base_image:
+          type: string
         compute_profile:
           type: string
         app_compute_profile:
@@ -4118,6 +4068,9 @@ components:
           type: string
           description: Version used to provision the session. Working-branch saves
             preserve this launch provenance.
+        pending_publish_request_id:
+          type: string
+          format: uuid
         working_branch_version_id:
           type: string
           description: Latest source version acknowledged by a working-branch save.
@@ -4543,6 +4496,10 @@ components:
             - activity
         can_take_over:
           type: boolean
+        recoverable_session_id:
+          type: string
+          description: The claimed editor with an unfinished stop the caller is authorized
+            to recover.
         transfer:
           type: object
           properties:
@@ -4776,10 +4733,10 @@ components:
             - private
             - shared
           description: Defaults to private (triggerer and editors). Shared exposes run
-            identity, status, triggerer, timestamps, tags and completed
-            parameters to other authorized app users and viewers. Active inputs
-            and diagnostics remain private. Disabling sharing restricts future
-            reads; viewed data cannot be recalled.
+            identity, status, triggerer, timestamps, tags, metadata and
+            completed parameters to other authorized app users and viewers.
+            Active inputs and diagnostics remain private. Disabling sharing
+            restricts future reads; viewed data cannot be recalled.
         enabled:
           type: boolean
         schedule:
@@ -4901,10 +4858,10 @@ components:
             - private
             - shared
           description: Defaults to private (triggerer and editors). Shared exposes run
-            identity, status, triggerer, timestamps, tags and completed
-            parameters to other authorized app users and viewers. Active inputs
-            and diagnostics remain private. Disabling sharing restricts future
-            reads; viewed data cannot be recalled.
+            identity, status, triggerer, timestamps, tags, metadata and
+            completed parameters to other authorized app users and viewers.
+            Active inputs and diagnostics remain private. Disabling sharing
+            restricts future reads; viewed data cannot be recalled.
         enabled:
           type: boolean
           default: true
@@ -4948,10 +4905,10 @@ components:
             - private
             - shared
           description: Defaults to private (triggerer and editors). Shared exposes run
-            identity, status, triggerer, timestamps, tags and completed
-            parameters to other authorized app users and viewers. Active inputs
-            and diagnostics remain private. Disabling sharing restricts future
-            reads; viewed data cannot be recalled.
+            identity, status, triggerer, timestamps, tags, metadata and
+            completed parameters to other authorized app users and viewers.
+            Active inputs and diagnostics remain private. Disabling sharing
+            restricts future reads; viewed data cannot be recalled.
         enabled:
           type: boolean
         schedule:
@@ -5033,6 +4990,33 @@ components:
     JobRun:
       type: object
       properties:
+        metadata:
+          type: object
+          additionalProperties:
+            anyOf:
+              - type: string
+                maxLength: 2048
+              - type: number
+              - type: boolean
+          maxProperties: 32
+        stop_request:
+          type: object
+          properties:
+            requested_at:
+              type: string
+              format: date-time
+            deadline_at:
+              type: string
+              format: date-time
+            requested_by:
+              type: string
+            acknowledged_at:
+              type: string
+              format: date-time
+          required:
+            - requested_at
+            - deadline_at
+            - requested_by
         tags:
           type: object
           additionalProperties:
@@ -5118,7 +5102,7 @@ components:
           description: Present after provisioning establishes the watchdog deadline.
         exit_code:
           type: integer
-          description: Process exit code when the export command reported one.
+          description: Process exit code when the run command reported one.
         error:
           type: object
           properties:
@@ -5145,6 +5129,11 @@ components:
           description: Captured write-once artifacts, present after execution.
         cancelled_by:
           type: string
+        live:
+          type: boolean
+          description: True when the run executes under a marimo server in its sandbox.
+            `jobs.runs.follow` returns a live view of such a run while it is
+            running.
       required:
         - run_id
         - job_id
@@ -5158,6 +5147,15 @@ components:
     JobRunTriggerBody:
       type: object
       properties:
+        metadata:
+          type: object
+          additionalProperties:
+            anyOf:
+              - type: string
+                maxLength: 2048
+              - type: number
+              - type: boolean
+          maxProperties: 32
         tags:
           type: object
           additionalProperties:
@@ -5186,6 +5184,19 @@ components:
       required:
         - items
         - next_cursor
+    JobRunFollowView:
+      type: object
+      properties:
+        html:
+          type: string
+          description: The live view document.
+        expires_at:
+          type: string
+          format: date-time
+          description: When the embedded credential expires. Request a new view before then.
+      required:
+        - html
+        - expires_at
     ProjectRunPage:
       type: object
       properties:
@@ -5260,6 +5271,16 @@ components:
                 type: array
                 items:
                   type: string
+              code_language:
+                type: string
+                enum:
+                  - json
+                  - toml
+              code_schema:
+                type: string
+                enum:
+                  - opencode
+                  - claude-settings
               group:
                 type: string
               order:
@@ -5567,6 +5588,8 @@ components:
         surfaces:
           type: object
           properties:
+            personal_sign_in:
+              type: boolean
             tables:
               type: object
               properties:
@@ -6902,580 +6925,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
-  /api/public/v1/apps/{slug}:
-    get:
-      operationId: public-apps.resolve
-      tags:
-        - Public apps
-      summary: Resolve metadata for a public app link
-      security: &a5 []
-      parameters:
-        - schema:
-            type: string
-            minLength: 1
-            maxLength: 63
-            pattern: ^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?![\s\S])
-          required: true
-          name: slug
-          in: path
-      responses:
-        '200':
-          description: Public app metadata
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  success:
-                    type: boolean
-                    enum:
-                      - true
-                  data:
-                    $ref: '#/components/schemas/PublicAppInfo'
-                required:
-                  - success
-                  - data
-        '404':
-          description: App link unavailable
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  success:
-                    type: boolean
-                    enum:
-                      - false
-                  error:
-                    type: object
-                    properties:
-                      code:
-                        type: string
-                        enum:
-                          - NOT_FOUND
-                          - BAD_REQUEST
-                          - RESOURCE_EXHAUSTED
-                          - SERVICE_UNAVAILABLE
-                          - START_FAILED
-                      message:
-                        type: string
-                    required:
-                      - code
-                      - message
-                required:
-                  - success
-                  - error
-        '429':
-          description: Rate limited
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  success:
-                    type: boolean
-                    enum:
-                      - false
-                  error:
-                    type: object
-                    properties:
-                      code:
-                        type: string
-                        enum:
-                          - NOT_FOUND
-                          - BAD_REQUEST
-                          - RESOURCE_EXHAUSTED
-                          - SERVICE_UNAVAILABLE
-                          - START_FAILED
-                      message:
-                        type: string
-                    required:
-                      - code
-                      - message
-                required:
-                  - success
-                  - error
-        '503':
-          description: App temporarily unavailable
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  success:
-                    type: boolean
-                    enum:
-                      - false
-                  error:
-                    type: object
-                    properties:
-                      code:
-                        type: string
-                        enum:
-                          - NOT_FOUND
-                          - BAD_REQUEST
-                          - RESOURCE_EXHAUSTED
-                          - SERVICE_UNAVAILABLE
-                          - START_FAILED
-                      message:
-                        type: string
-                    required:
-                      - code
-                      - message
-                required:
-                  - success
-                  - error
-  /api/public/v1/visits:
-    post:
-      operationId: public-apps.startVisit
-      tags:
-        - Public apps
-      summary: Start or attach to a public app visit
-      security: *a5
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                slug:
-                  type: string
-                  minLength: 1
-                  maxLength: 63
-                  pattern: ^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?![\s\S])
-              required:
-                - slug
-              additionalProperties: false
-      responses:
-        '200':
-          description: Active or starting public app visit
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  success:
-                    type: boolean
-                    enum:
-                      - true
-                  data:
-                    $ref: '#/components/schemas/PublicAppVisit'
-                required:
-                  - success
-                  - data
-        '404':
-          description: App link unavailable
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  success:
-                    type: boolean
-                    enum:
-                      - false
-                  error:
-                    type: object
-                    properties:
-                      code:
-                        type: string
-                        enum:
-                          - NOT_FOUND
-                          - BAD_REQUEST
-                          - RESOURCE_EXHAUSTED
-                          - SERVICE_UNAVAILABLE
-                          - START_FAILED
-                      message:
-                        type: string
-                    required:
-                      - code
-                      - message
-                required:
-                  - success
-                  - error
-        '429':
-          description: Capacity or rate limit reached
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  success:
-                    type: boolean
-                    enum:
-                      - false
-                  error:
-                    type: object
-                    properties:
-                      code:
-                        type: string
-                        enum:
-                          - NOT_FOUND
-                          - BAD_REQUEST
-                          - RESOURCE_EXHAUSTED
-                          - SERVICE_UNAVAILABLE
-                          - START_FAILED
-                      message:
-                        type: string
-                    required:
-                      - code
-                      - message
-                required:
-                  - success
-                  - error
-        '503':
-          description: App unavailable
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  success:
-                    type: boolean
-                    enum:
-                      - false
-                  error:
-                    type: object
-                    properties:
-                      code:
-                        type: string
-                        enum:
-                          - NOT_FOUND
-                          - BAD_REQUEST
-                          - RESOURCE_EXHAUSTED
-                          - SERVICE_UNAVAILABLE
-                          - START_FAILED
-                      message:
-                        type: string
-                    required:
-                      - code
-                      - message
-                required:
-                  - success
-                  - error
-  /api/public/v1/visits/current:
-    get:
-      operationId: public-apps.currentVisit
-      tags:
-        - Public apps
-      summary: Poll status of a public app visit
-      security: *a5
-      parameters:
-        - schema:
-            type:
-              - integer
-              - 'null'
-            minimum: 0
-            maximum: 20
-          required: false
-          name: wait
-          in: query
-      responses:
-        '200':
-          description: Current visit state
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  success:
-                    type: boolean
-                    enum:
-                      - true
-                  data:
-                    $ref: '#/components/schemas/PublicAppVisit'
-                required:
-                  - success
-                  - data
-        '404':
-          description: Visit invalid or revoked
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  success:
-                    type: boolean
-                    enum:
-                      - false
-                  error:
-                    type: object
-                    properties:
-                      code:
-                        type: string
-                        enum:
-                          - NOT_FOUND
-                          - BAD_REQUEST
-                          - RESOURCE_EXHAUSTED
-                          - SERVICE_UNAVAILABLE
-                          - START_FAILED
-                      message:
-                        type: string
-                    required:
-                      - code
-                      - message
-                required:
-                  - success
-                  - error
-        '429':
-          description: Rate limited
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  success:
-                    type: boolean
-                    enum:
-                      - false
-                  error:
-                    type: object
-                    properties:
-                      code:
-                        type: string
-                        enum:
-                          - NOT_FOUND
-                          - BAD_REQUEST
-                          - RESOURCE_EXHAUSTED
-                          - SERVICE_UNAVAILABLE
-                          - START_FAILED
-                      message:
-                        type: string
-                    required:
-                      - code
-                      - message
-                required:
-                  - success
-                  - error
-        '503':
-          description: App temporarily unavailable
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  success:
-                    type: boolean
-                    enum:
-                      - false
-                  error:
-                    type: object
-                    properties:
-                      code:
-                        type: string
-                        enum:
-                          - NOT_FOUND
-                          - BAD_REQUEST
-                          - RESOURCE_EXHAUSTED
-                          - SERVICE_UNAVAILABLE
-                          - START_FAILED
-                      message:
-                        type: string
-                    required:
-                      - code
-                      - message
-                required:
-                  - success
-                  - error
-  /api/public/v1/visits/heartbeat:
-    post:
-      operationId: public-apps.heartbeatVisit
-      tags:
-        - Public apps
-      summary: Renew a public app visit lease and token
-      security: *a5
-      responses:
-        '200':
-          description: Renewed visit token
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  success:
-                    type: boolean
-                    enum:
-                      - true
-                  data:
-                    $ref: '#/components/schemas/PublicAppVisit'
-                required:
-                  - success
-                  - data
-        '404':
-          description: Visit invalid or revoked
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  success:
-                    type: boolean
-                    enum:
-                      - false
-                  error:
-                    type: object
-                    properties:
-                      code:
-                        type: string
-                        enum:
-                          - NOT_FOUND
-                          - BAD_REQUEST
-                          - RESOURCE_EXHAUSTED
-                          - SERVICE_UNAVAILABLE
-                          - START_FAILED
-                      message:
-                        type: string
-                    required:
-                      - code
-                      - message
-                required:
-                  - success
-                  - error
-        '429':
-          description: Rate limited
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  success:
-                    type: boolean
-                    enum:
-                      - false
-                  error:
-                    type: object
-                    properties:
-                      code:
-                        type: string
-                        enum:
-                          - NOT_FOUND
-                          - BAD_REQUEST
-                          - RESOURCE_EXHAUSTED
-                          - SERVICE_UNAVAILABLE
-                          - START_FAILED
-                      message:
-                        type: string
-                    required:
-                      - code
-                      - message
-                required:
-                  - success
-                  - error
-        '503':
-          description: App temporarily unavailable
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  success:
-                    type: boolean
-                    enum:
-                      - false
-                  error:
-                    type: object
-                    properties:
-                      code:
-                        type: string
-                        enum:
-                          - NOT_FOUND
-                          - BAD_REQUEST
-                          - RESOURCE_EXHAUSTED
-                          - SERVICE_UNAVAILABLE
-                          - START_FAILED
-                      message:
-                        type: string
-                    required:
-                      - code
-                      - message
-                required:
-                  - success
-                  - error
-  /api/public/v1/visits/leave:
-    post:
-      operationId: public-apps.leaveVisit
-      tags:
-        - Public apps
-      summary: Release a public app visit slot
-      security: *a5
-      responses:
-        '200':
-          description: Visit released
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  success:
-                    type: boolean
-                    enum:
-                      - true
-                  data:
-                    type: 'null'
-                required:
-                  - success
-                  - data
-        '404':
-          description: Visit invalid
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  success:
-                    type: boolean
-                    enum:
-                      - false
-                  error:
-                    type: object
-                    properties:
-                      code:
-                        type: string
-                        enum:
-                          - NOT_FOUND
-                          - BAD_REQUEST
-                          - RESOURCE_EXHAUSTED
-                          - SERVICE_UNAVAILABLE
-                          - START_FAILED
-                      message:
-                        type: string
-                    required:
-                      - code
-                      - message
-                required:
-                  - success
-                  - error
-        '429':
-          description: Rate limited
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  success:
-                    type: boolean
-                    enum:
-                      - false
-                  error:
-                    type: object
-                    properties:
-                      code:
-                        type: string
-                        enum:
-                          - NOT_FOUND
-                          - BAD_REQUEST
-                          - RESOURCE_EXHAUSTED
-                          - SERVICE_UNAVAILABLE
-                          - START_FAILED
-                      message:
-                        type: string
-                    required:
-                      - code
-                      - message
-                required:
-                  - success
-                  - error
   /api/v1/me:
     get:
       operationId: me
@@ -8506,7 +7955,7 @@ paths:
         super-admin standing — no project role grants label authority — and the
         deployment must have resource security configured. Labels only add
         restrictions on top of role checks.
-      security: &a6
+      security: &a5
         - cookieAuth: []
       parameters:
         - schema:
@@ -8618,7 +8067,7 @@ paths:
       tags:
         - Projects
       summary: Remove project security labels
-      security: *a6
+      security: *a5
       parameters:
         - schema:
             type: string
@@ -10441,7 +9890,7 @@ paths:
       description: Super-admin and session authentication required. Saving is best
         effort and only applies when the session still owns its edits. Active
         sessions must be stopped first.
-      security: *a6
+      security: *a5
       parameters:
         - schema:
             type: string
@@ -10558,7 +10007,7 @@ paths:
       description: Read-only runtime snapshot, cached for 30 seconds per service
         instance. Super-admin and session authentication required. Recorded
         state is not a live compute health check.
-      security: *a6
+      security: *a5
       responses:
         '200':
           description: Runtime snapshot
@@ -10629,7 +10078,7 @@ paths:
       description: 'Every user who has signed in at least once, name-sorted. Currently
         a single page (`next_cursor` is always null). Super-admin only, and
         session-only: a PAT — even a super admin’s — is rejected with 403.'
-      security: *a6
+      security: *a5
       responses:
         '200':
           description: The user directory, name-sorted
@@ -10702,7 +10151,7 @@ paths:
       description: Blocks the user at authentication time, including personal access
         tokens. Super-admin only and session-only. A super admin cannot suspend
         their own account.
-      security: *a6
+      security: *a5
       parameters:
         - schema:
             type: string
@@ -10787,7 +10236,7 @@ paths:
       summary: Reactivate a suspended user
       description: Restores authentication for a known user. Super-admin only and
         session-only.
-      security: *a6
+      security: *a5
       parameters:
         - schema:
             type: string
@@ -10877,7 +10326,7 @@ paths:
         CPU limits, files.pythonhosted.org throughput, uv phase timings, and CPU
         throttling counters. The sandbox is always destroyed. Runtime failures
         are returned as a partial report. Super-admin only and session-only.
-      security: *a6
+      security: *a5
       requestBody:
         required: false
         description: Optional; omit to use the deployment defaults.
@@ -10976,7 +10425,7 @@ paths:
         auth, …) as resolved from the serving replica's environment at boot;
         secret values are never included, only whether they are set. Super-admin
         only, session-only.
-      security: *a6
+      security: *a5
       responses:
         '200':
           description: The deployment configuration, secrets redacted
@@ -11044,7 +10493,7 @@ paths:
       tags:
         - Admin
       summary: Inspect automatic migrations
-      security: *a6
+      security: *a5
       responses:
         '200':
           description: Saved migration progress
@@ -11112,7 +10561,7 @@ paths:
       tags:
         - Admin
       summary: Request a bounded migration attempt
-      security: *a6
+      security: *a5
       description: Registers one best-effort attempt with the host. Dependencies,
         leases and retry backoff remain in effect. Automatic continuation
         requires the host scheduler. Registration is not durable delivery.
@@ -11229,7 +10678,7 @@ paths:
       tags:
         - Admin
       summary: Describe policy analyzer inputs
-      security: *a6
+      security: *a5
       responses:
         '200':
           description: Policy analyzer metadata
@@ -11298,7 +10747,7 @@ paths:
       tags:
         - Admin
       summary: Evaluate a policy test suite
-      security: *a6
+      security: *a5
       requestBody:
         required: true
         content:
@@ -11383,7 +10832,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -11488,7 +10937,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -11623,7 +11072,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -11711,7 +11160,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -11832,7 +11281,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -11928,7 +11377,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -12041,7 +11490,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -12154,7 +11603,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -12270,7 +11719,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -12386,7 +11835,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -12522,7 +11971,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -12619,7 +12068,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -12688,7 +12137,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -12817,7 +12266,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -13087,7 +12536,13 @@ paths:
                 base_image:
                   type: string
                   minLength: 1
-                  example: ghcr.io/orgname/marimo-gpu:latest
+                  example: image-a:v1
+                app_base_image:
+                  type: string
+                  minLength: 1
+                  example: image-b:v1
+                  description: App session image. Inherits the resolved notebook base image when
+                    omitted on creation or cleared.
                 compute_profile:
                   type: string
                   minLength: 1
@@ -13329,7 +12784,13 @@ paths:
                 base_image:
                   type: string
                   minLength: 1
-                  example: ghcr.io/orgname/marimo-gpu:latest
+                  example: image-a:v1
+                app_base_image:
+                  type: string
+                  minLength: 1
+                  example: image-b:v1
+                  description: App session image. Inherits the resolved notebook base image when
+                    omitted on creation or cleared.
                 compute_profile:
                   type: string
                   minLength: 1
@@ -13624,6 +13085,12 @@ paths:
                 base_image:
                   type: string
                   minLength: 1
+                app_base_image:
+                  type: string
+                  minLength: 1
+                  example: image-b:v1
+                  description: App session image. Inherits the resolved notebook base image when
+                    omitted on creation or cleared.
                 compute_profile:
                   type: string
                   minLength: 1
@@ -13739,7 +13206,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -13835,7 +13302,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -14058,7 +13525,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -14157,7 +13624,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -14257,7 +13724,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -14362,7 +13829,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -14406,6 +13873,14 @@ paths:
                     - string
                     - 'null'
                   minLength: 1
+                app_base_image:
+                  type:
+                    - string
+                    - 'null'
+                  minLength: 1
+                  example: image-b:v1
+                  description: App session image. Inherits the resolved notebook base image when
+                    omitted on creation or cleared.
                 compute_profile:
                   type:
                     - string
@@ -14523,7 +13998,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -14613,7 +14088,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -14699,7 +14174,7 @@ paths:
       description: Sets an override enforced IN ADDITION to the project labels, so it
         can only add restrictions. Requires super-admin standing — no project
         role grants label authority.
-      security: *a6
+      security: *a5
       parameters:
         - schema:
             type: string
@@ -14710,7 +14185,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -14817,7 +14292,7 @@ paths:
       tags:
         - Notebooks
       summary: Remove a notebook security-label override
-      security: *a6
+      security: *a5
       parameters:
         - schema:
             type: string
@@ -14828,7 +14303,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -14940,7 +14415,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -15047,7 +14522,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -15140,11 +14615,10 @@ paths:
       tags:
         - Notebooks
       summary: Latest HTML snapshot of the notebook's outputs
-      description: Serves the newest version's HTML snapshot (captured best-effort at
-        session teardown) raw — the static outputs shown to viewers under
-        MARIMOHUB_VIEWER_MODE=static. `X-Marimohub-Version-Id` /
-        `X-Marimohub-Captured-At` identify the snapshot. 404 with code
-        `NO_HTML_SNAPSHOT` when no version has one.
+      description: Returns the latest available snapshot as HTML. The
+        X-Marimohub-Version-Id and X-Marimohub-Captured-At headers identify its
+        version and capture time. Returns `HTML_SNAPSHOTS_DISABLED` (403) when
+        disabled and `NO_HTML_SNAPSHOT` (404) when no snapshot is available.
       parameters:
         - schema:
             type: string
@@ -15155,7 +14629,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -15223,8 +14697,9 @@ paths:
       tags:
         - Notebooks
       summary: One version's HTML snapshot of the notebook's outputs
-      description: Serves the HTML snapshot captured for this specific version, raw.
-        404 with code `NO_HTML_SNAPSHOT` when the version captured none.
+      description: Returns the requested version’s snapshot as HTML. Returns
+        `HTML_SNAPSHOTS_DISABLED` (403) when disabled and `NO_HTML_SNAPSHOT`
+        (404) when no snapshot is available.
       parameters:
         - schema:
             type: string
@@ -15235,7 +14710,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -15321,7 +14796,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -15422,7 +14897,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -15535,7 +15010,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -15620,7 +15095,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -15872,7 +15347,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -15983,7 +15458,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -16101,7 +15576,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -16213,7 +15688,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -16457,7 +15932,7 @@ paths:
         public access does not cover, which disconnects their visitors on any of
         its links. A 503 `TEARDOWN_INCOMPLETE` means the change is saved but
         some sandboxes are still stopping. Repeat the request to retry.
-      security: *a6
+      security: *a5
       parameters:
         - schema:
             type: string
@@ -16468,7 +15943,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -16604,7 +16079,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -16720,7 +16195,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -16841,7 +16316,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -16936,7 +16411,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -17057,7 +16532,7 @@ paths:
         sizes and SHA-256 digests. Hidden, cache, and generated paths are never
         listed. Requires a browser session and the `deep-link.publish`
         permission.
-      security: *a6
+      security: *a5
       parameters:
         - schema:
             type: string
@@ -17068,7 +16543,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -17155,7 +16630,7 @@ paths:
       description: Returns the active publication, or null before the notebook is
         first published. Requires a browser session and the `deep-link.publish`
         permission.
-      security: *a6
+      security: *a5
       parameters:
         - schema:
             type: string
@@ -17166,7 +16641,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -17306,7 +16781,7 @@ paths:
         `TEARDOWN_INCOMPLETE` means the publication is active but some sandboxes
         are still stopping. Repeating the same request retries the teardown
         without publishing again.
-      security: *a6
+      security: *a5
       parameters:
         - schema:
             type: string
@@ -17317,7 +16792,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -17599,11 +17074,171 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/v1/projects/{pid}/conversations/{cid}/messages/{mid}/rating:
+    put:
+      operationId: conversations.rateMessage
+      x-cli-hidden: true
+      tags: &a6
+        - Conversations
+      summary: Set or clear your rating on an assistant reply
+      parameters:
+        - schema:
+            type: string
+            pattern: ^proj-[0-9a-z]{16}$
+            example: proj-7h2k9qm4xz7rp3w8
+          required: true
+          name: pid
+          in: path
+        - schema:
+            type: string
+            pattern: ^[0-9A-HJKMNP-TV-Z]{26}$
+          required: true
+          name: cid
+          in: path
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 80
+          required: true
+          name: mid
+          in: path
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                rating:
+                  type:
+                    - string
+                    - 'null'
+                  enum:
+                    - up
+                    - down
+                    - null
+              required:
+                - rating
+      responses:
+        '200':
+          description: Saved rating
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    enum:
+                      - true
+                  data:
+                    type: object
+                    properties:
+                      rating:
+                        type:
+                          - string
+                          - 'null'
+                        enum:
+                          - up
+                          - down
+                          - null
+                    required:
+                      - rating
+                required:
+                  - success
+                  - data
+        '400':
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Access forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Conflict
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/v1/projects/{pid}/conversations/{cid}/attachments/{fileId}:
+    get:
+      operationId: conversations.attachment
+      x-cli-hidden: true
+      tags: *a6
+      summary: Read a private conversation attachment
+      parameters:
+        - schema:
+            type: string
+            pattern: ^proj-[0-9a-z]{16}$
+            example: proj-7h2k9qm4xz7rp3w8
+          required: true
+          name: pid
+          in: path
+        - schema:
+            type: string
+            pattern: ^[0-9A-HJKMNP-TV-Z]{26}$
+          required: true
+          name: cid
+          in: path
+        - schema:
+            type: string
+            format: uuid
+          required: true
+          name: fileId
+          in: path
+      responses:
+        '200':
+          description: Attachment bytes
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Access forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/v1/projects/{pid}/conversations:
     get:
       operationId: conversations.list
-      tags: &a7
-        - Conversations
+      tags: *a6
       summary: List your conversations in a project
       parameters:
         - schema:
@@ -17668,7 +17303,7 @@ paths:
                               maxLength: 400
                             working_notebook:
                               type: string
-                              pattern: ^nb-[0-9a-z]{16}$
+                              pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
                             message_count:
                               type: integer
                               minimum: 0
@@ -17723,7 +17358,7 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
     post:
       operationId: conversations.create
-      tags: *a7
+      tags: *a6
       summary: Start a private conversation
       parameters:
         - schema:
@@ -17795,6 +17430,44 @@ paths:
                                 metadata:
                                   type: object
                                   properties:
+                                    rating:
+                                      type: string
+                                      enum:
+                                        - up
+                                        - down
+                                    attachments:
+                                      type: array
+                                      items:
+                                        type: object
+                                        properties:
+                                          name:
+                                            type: string
+                                            minLength: 1
+                                            maxLength: 180
+                                          mediaType:
+                                            type: string
+                                            enum:
+                                              - image/png
+                                              - image/jpeg
+                                              - image/webp
+                                              - text/csv
+                                              - application/json
+                                              - application/vnd.apache.parquet
+                                              - application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
+                                              - application/vnd.ms-excel
+                                          id:
+                                            type: string
+                                            format: uuid
+                                          size:
+                                            type: integer
+                                            exclusiveMinimum: 0
+                                            maximum: 1572864
+                                        required:
+                                          - name
+                                          - mediaType
+                                          - id
+                                          - size
+                                      maxItems: 4
                                     created_at:
                                       type: string
                                       format: date-time
@@ -18024,7 +17697,7 @@ paths:
                               - unresolved_calls
                           working_notebook:
                             type: string
-                            pattern: ^nb-[0-9a-z]{16}$
+                            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
                         required:
                           - schema_version
                           - id
@@ -18090,7 +17763,7 @@ paths:
   /api/v1/projects/{pid}/conversations/{cid}:
     get:
       operationId: conversations.get
-      tags: *a7
+      tags: *a6
       summary: Read a conversation
       parameters:
         - schema:
@@ -18157,6 +17830,44 @@ paths:
                                 metadata:
                                   type: object
                                   properties:
+                                    rating:
+                                      type: string
+                                      enum:
+                                        - up
+                                        - down
+                                    attachments:
+                                      type: array
+                                      items:
+                                        type: object
+                                        properties:
+                                          name:
+                                            type: string
+                                            minLength: 1
+                                            maxLength: 180
+                                          mediaType:
+                                            type: string
+                                            enum:
+                                              - image/png
+                                              - image/jpeg
+                                              - image/webp
+                                              - text/csv
+                                              - application/json
+                                              - application/vnd.apache.parquet
+                                              - application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
+                                              - application/vnd.ms-excel
+                                          id:
+                                            type: string
+                                            format: uuid
+                                          size:
+                                            type: integer
+                                            exclusiveMinimum: 0
+                                            maximum: 1572864
+                                        required:
+                                          - name
+                                          - mediaType
+                                          - id
+                                          - size
+                                      maxItems: 4
                                     created_at:
                                       type: string
                                       format: date-time
@@ -18386,7 +18097,7 @@ paths:
                               - unresolved_calls
                           working_notebook:
                             type: string
-                            pattern: ^nb-[0-9a-z]{16}$
+                            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
                         required:
                           - schema_version
                           - id
@@ -18452,7 +18163,7 @@ paths:
     patch:
       operationId: conversations.update
       x-cli-hidden: true
-      tags: *a7
+      tags: *a6
       summary: Choose the notebook shown beside a conversation
       parameters:
         - schema:
@@ -18479,7 +18190,7 @@ paths:
                   type:
                     - string
                     - 'null'
-                  pattern: ^nb-[0-9a-z]{16}$
+                  pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
                   description: Notebook shown beside the conversation; null closes the pane.
               required:
                 - working_notebook
@@ -18535,6 +18246,44 @@ paths:
                                 metadata:
                                   type: object
                                   properties:
+                                    rating:
+                                      type: string
+                                      enum:
+                                        - up
+                                        - down
+                                    attachments:
+                                      type: array
+                                      items:
+                                        type: object
+                                        properties:
+                                          name:
+                                            type: string
+                                            minLength: 1
+                                            maxLength: 180
+                                          mediaType:
+                                            type: string
+                                            enum:
+                                              - image/png
+                                              - image/jpeg
+                                              - image/webp
+                                              - text/csv
+                                              - application/json
+                                              - application/vnd.apache.parquet
+                                              - application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
+                                              - application/vnd.ms-excel
+                                          id:
+                                            type: string
+                                            format: uuid
+                                          size:
+                                            type: integer
+                                            exclusiveMinimum: 0
+                                            maximum: 1572864
+                                        required:
+                                          - name
+                                          - mediaType
+                                          - id
+                                          - size
+                                      maxItems: 4
                                     created_at:
                                       type: string
                                       format: date-time
@@ -18764,7 +18513,7 @@ paths:
                               - unresolved_calls
                           working_notebook:
                             type: string
-                            pattern: ^nb-[0-9a-z]{16}$
+                            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
                         required:
                           - schema_version
                           - id
@@ -18830,7 +18579,7 @@ paths:
     delete:
       operationId: conversations.delete
       x-cli-destructive: true
-      tags: *a7
+      tags: *a6
       summary: Delete a conversation
       parameters:
         - schema:
@@ -18897,7 +18646,7 @@ paths:
   /api/v1/projects/{pid}/conversations/{cid}/messages:
     post:
       operationId: conversations.send
-      tags: *a7
+      tags: *a6
       summary: Send a message and wait for the reply
       description: Runs one assistant turn and returns the saved conversation.
         Mutating tools that need consent are skipped on this endpoint; use the
@@ -18923,9 +18672,37 @@ paths:
             schema:
               type: object
               properties:
+                attachments:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      name:
+                        type: string
+                        minLength: 1
+                        maxLength: 180
+                      mediaType:
+                        type: string
+                        enum:
+                          - image/png
+                          - image/jpeg
+                          - image/webp
+                          - text/csv
+                          - application/json
+                          - application/vnd.apache.parquet
+                          - application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
+                          - application/vnd.ms-excel
+                      data:
+                        type: string
+                        minLength: 4
+                        maxLength: 2097152
+                    required:
+                      - name
+                      - mediaType
+                      - data
+                  maxItems: 4
                 content:
                   type: string
-                  minLength: 1
                   maxLength: 8000
               required:
                 - content
@@ -18981,6 +18758,44 @@ paths:
                                 metadata:
                                   type: object
                                   properties:
+                                    rating:
+                                      type: string
+                                      enum:
+                                        - up
+                                        - down
+                                    attachments:
+                                      type: array
+                                      items:
+                                        type: object
+                                        properties:
+                                          name:
+                                            type: string
+                                            minLength: 1
+                                            maxLength: 180
+                                          mediaType:
+                                            type: string
+                                            enum:
+                                              - image/png
+                                              - image/jpeg
+                                              - image/webp
+                                              - text/csv
+                                              - application/json
+                                              - application/vnd.apache.parquet
+                                              - application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
+                                              - application/vnd.ms-excel
+                                          id:
+                                            type: string
+                                            format: uuid
+                                          size:
+                                            type: integer
+                                            exclusiveMinimum: 0
+                                            maximum: 1572864
+                                        required:
+                                          - name
+                                          - mediaType
+                                          - id
+                                          - size
+                                      maxItems: 4
                                     created_at:
                                       type: string
                                       format: date-time
@@ -19210,7 +19025,7 @@ paths:
                               - unresolved_calls
                           working_notebook:
                             type: string
-                            pattern: ^nb-[0-9a-z]{16}$
+                            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
                         required:
                           - schema_version
                           - id
@@ -19276,7 +19091,7 @@ paths:
   /api/v1/projects/{pid}/conversations/{cid}/resume:
     post:
       operationId: conversations.resume
-      tags: *a7
+      tags: *a6
       summary: Continue an interrupted task and wait for the reply
       parameters:
         - schema:
@@ -19353,6 +19168,44 @@ paths:
                                 metadata:
                                   type: object
                                   properties:
+                                    rating:
+                                      type: string
+                                      enum:
+                                        - up
+                                        - down
+                                    attachments:
+                                      type: array
+                                      items:
+                                        type: object
+                                        properties:
+                                          name:
+                                            type: string
+                                            minLength: 1
+                                            maxLength: 180
+                                          mediaType:
+                                            type: string
+                                            enum:
+                                              - image/png
+                                              - image/jpeg
+                                              - image/webp
+                                              - text/csv
+                                              - application/json
+                                              - application/vnd.apache.parquet
+                                              - application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
+                                              - application/vnd.ms-excel
+                                          id:
+                                            type: string
+                                            format: uuid
+                                          size:
+                                            type: integer
+                                            exclusiveMinimum: 0
+                                            maximum: 1572864
+                                        required:
+                                          - name
+                                          - mediaType
+                                          - id
+                                          - size
+                                      maxItems: 4
                                     created_at:
                                       type: string
                                       format: date-time
@@ -19582,7 +19435,7 @@ paths:
                               - unresolved_calls
                           working_notebook:
                             type: string
-                            pattern: ^nb-[0-9a-z]{16}$
+                            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
                         required:
                           - schema_version
                           - id
@@ -19649,7 +19502,7 @@ paths:
     post:
       operationId: conversations.stream
       x-cli-hidden: true
-      tags: *a7
+      tags: *a6
       summary: Send a message and stream the reply
       description: Runs one turn and streams the assistant reply as an AI SDK UI
         message stream (server-sent events). The turn keeps running if the
@@ -19677,9 +19530,37 @@ paths:
               anyOf:
                 - type: object
                   properties:
+                    attachments:
+                      type: array
+                      items:
+                        type: object
+                        properties:
+                          name:
+                            type: string
+                            minLength: 1
+                            maxLength: 180
+                          mediaType:
+                            type: string
+                            enum:
+                              - image/png
+                              - image/jpeg
+                              - image/webp
+                              - text/csv
+                              - application/json
+                              - application/vnd.apache.parquet
+                              - application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
+                              - application/vnd.ms-excel
+                          data:
+                            type: string
+                            minLength: 4
+                            maxLength: 2097152
+                        required:
+                          - name
+                          - mediaType
+                          - data
+                      maxItems: 4
                     content:
                       type: string
-                      minLength: 1
                       maxLength: 8000
                     resume:
                       type: boolean
@@ -19759,7 +19640,7 @@ paths:
     get:
       operationId: conversations.reconnect
       x-cli-hidden: true
-      tags: *a7
+      tags: *a6
       summary: Re-attach to the running reply
       description: Replays the chunks streamed so far for the turn running on this
         instance and follows it live. Responds 204 when no turn runs here; the
@@ -19808,7 +19689,7 @@ paths:
   /api/v1/projects/{pid}/conversations/{cid}/stop:
     post:
       operationId: conversations.stop
-      tags: *a7
+      tags: *a6
       summary: Stop the running reply
       description: Stops the turn running for this conversation on any instance.
         Completed tool results stay saved and the task can be continued. Returns
@@ -19870,7 +19751,7 @@ paths:
   /api/v1/projects/{pid}/conversations/{cid}/continuation/dismiss:
     post:
       operationId: conversations.dismiss
-      tags: *a7
+      tags: *a6
       summary: Discard the saved task without continuing it
       parameters:
         - schema:
@@ -19937,6 +19818,44 @@ paths:
                                 metadata:
                                   type: object
                                   properties:
+                                    rating:
+                                      type: string
+                                      enum:
+                                        - up
+                                        - down
+                                    attachments:
+                                      type: array
+                                      items:
+                                        type: object
+                                        properties:
+                                          name:
+                                            type: string
+                                            minLength: 1
+                                            maxLength: 180
+                                          mediaType:
+                                            type: string
+                                            enum:
+                                              - image/png
+                                              - image/jpeg
+                                              - image/webp
+                                              - text/csv
+                                              - application/json
+                                              - application/vnd.apache.parquet
+                                              - application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
+                                              - application/vnd.ms-excel
+                                          id:
+                                            type: string
+                                            format: uuid
+                                          size:
+                                            type: integer
+                                            exclusiveMinimum: 0
+                                            maximum: 1572864
+                                        required:
+                                          - name
+                                          - mediaType
+                                          - id
+                                          - size
+                                      maxItems: 4
                                     created_at:
                                       type: string
                                       format: date-time
@@ -20166,7 +20085,7 @@ paths:
                               - unresolved_calls
                           working_notebook:
                             type: string
-                            pattern: ^nb-[0-9a-z]{16}$
+                            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
                         required:
                           - schema_version
                           - id
@@ -20233,7 +20152,7 @@ paths:
     post:
       operationId: conversations.permissions.decide
       x-cli-hidden: true
-      tags: *a7
+      tags: *a6
       summary: Answer a tool consent request
       parameters:
         - schema:
@@ -20323,7 +20242,7 @@ paths:
   /api/v1/projects/{pid}/chat-permissions:
     get:
       operationId: chat-permissions.list
-      tags: *a7
+      tags: *a6
       summary: List remembered tool permissions
       parameters:
         - schema:
@@ -20407,7 +20326,7 @@ paths:
   /api/v1/projects/{pid}/chat-permissions/{grant_id}:
     delete:
       operationId: chat-permissions.revoke
-      tags: *a7
+      tags: *a6
       summary: Forget a remembered tool permission
       parameters:
         - schema:
@@ -20490,7 +20409,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -20669,7 +20588,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -20799,7 +20718,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -21007,7 +20926,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -21128,7 +21047,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -21248,7 +21167,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -21359,7 +21278,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -21502,7 +21421,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -21768,7 +21687,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -21865,7 +21784,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -21973,6 +21892,435 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/v1/projects/{pid}/notebooks/{nid}/sessions/{sid}/publish-requests/{publish_request_id}:
+    get:
+      operationId: notebooks.publish-requests.get
+      tags: &a7
+        - Source control publishing
+      summary: Read the proposed PR text, branch, and file changes
+      parameters:
+        - schema:
+            type: string
+            pattern: ^proj-[0-9a-z]{16}$
+            example: proj-7h2k9qm4xz7rp3w8
+          required: true
+          name: pid
+          in: path
+        - schema:
+            type: string
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
+            example: nb-3w8h2k9qm4xz7rp3
+          required: true
+          name: nid
+          in: path
+        - schema:
+            type: string
+            pattern: ^sess-[0-9a-z]{16}$
+            example: sess-9qm4xz7rp3w8h2k9
+          required: true
+          name: sid
+          in: path
+        - schema:
+            type: string
+            format: uuid
+          required: true
+          name: publish_request_id
+          in: path
+      responses:
+        '200':
+          description: Reviewed changes
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    enum:
+                      - true
+                  data:
+                    anyOf:
+                      - type: object
+                        properties:
+                          state:
+                            type: string
+                            enum:
+                              - published
+                          pull_request_url:
+                            type: string
+                            format: uri
+                        required:
+                          - state
+                          - pull_request_url
+                      - type: object
+                        properties:
+                          state:
+                            type: string
+                            enum:
+                              - pending
+                              - confirmed
+                          title:
+                            type: string
+                          body:
+                            type: string
+                          repo:
+                            type: string
+                          base_branch:
+                            type: string
+                          head_branch:
+                            type: string
+                          baseline_commit:
+                            type: string
+                          working_branch:
+                            type: boolean
+                          files:
+                            type: array
+                            items:
+                              type: object
+                              properties:
+                                path:
+                                  type: string
+                                operation:
+                                  type: string
+                                  enum:
+                                    - add
+                                    - modify
+                                    - delete
+                                before:
+                                  type:
+                                    - string
+                                    - 'null'
+                                after:
+                                  type:
+                                    - string
+                                    - 'null'
+                                sha256:
+                                  type: string
+                              required:
+                                - path
+                                - operation
+                                - before
+                                - after
+                        required:
+                          - state
+                          - title
+                          - body
+                          - repo
+                          - base_branch
+                          - head_branch
+                          - baseline_commit
+                          - working_branch
+                          - files
+                required:
+                  - success
+                  - data
+        '400':
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Access forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Conflict
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          description: Request body too large
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Service unavailable
+          headers:
+            Retry-After:
+              schema:
+                type: string
+                description: Seconds to wait before retrying.
+                example: '5'
+              required: true
+              description: Seconds to wait before retrying.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      operationId: notebooks.publish-requests.dismiss
+      tags: *a7
+      summary: Dismiss a publish request
+      parameters:
+        - schema:
+            type: string
+            pattern: ^proj-[0-9a-z]{16}$
+            example: proj-7h2k9qm4xz7rp3w8
+          required: true
+          name: pid
+          in: path
+        - schema:
+            type: string
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
+            example: nb-3w8h2k9qm4xz7rp3
+          required: true
+          name: nid
+          in: path
+        - schema:
+            type: string
+            pattern: ^sess-[0-9a-z]{16}$
+            example: sess-9qm4xz7rp3w8h2k9
+          required: true
+          name: sid
+          in: path
+        - schema:
+            type: string
+            format: uuid
+          required: true
+          name: publish_request_id
+          in: path
+      responses:
+        '200':
+          description: Dismissed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    enum:
+                      - true
+                  data:
+                    type: object
+                    properties: {}
+                required:
+                  - success
+                  - data
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Access forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Conflict
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          description: Request body too large
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Service unavailable
+          headers:
+            Retry-After:
+              schema:
+                type: string
+                description: Seconds to wait before retrying.
+                example: '5'
+              required: true
+              description: Seconds to wait before retrying.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/v1/projects/{pid}/notebooks/{nid}/sessions/{sid}/publish-requests/{publish_request_id}/confirm:
+    post:
+      operationId: notebooks.publish-requests.confirm
+      tags: *a7
+      summary: Publish the reviewed changes with your connected GitHub account
+      description: Confirmation reserves one publication attempt. A reviewer can retry
+        or another authorized reviewer can take over after the attempt ends.
+        Working notebooks save the reviewed changes before opening or returning
+        their branch PR.
+      parameters:
+        - schema:
+            type: string
+            pattern: ^proj-[0-9a-z]{16}$
+            example: proj-7h2k9qm4xz7rp3w8
+          required: true
+          name: pid
+          in: path
+        - schema:
+            type: string
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
+            example: nb-3w8h2k9qm4xz7rp3
+          required: true
+          name: nid
+          in: path
+        - schema:
+            type: string
+            pattern: ^sess-[0-9a-z]{16}$
+            example: sess-9qm4xz7rp3w8h2k9
+          required: true
+          name: sid
+          in: path
+        - schema:
+            type: string
+            format: uuid
+          required: true
+          name: publish_request_id
+          in: path
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title:
+                  type: string
+                  minLength: 1
+                  maxLength: 256
+                body:
+                  type: string
+                  maxLength: 65536
+              required:
+                - title
+                - body
+      responses:
+        '200':
+          description: Published pull request
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    enum:
+                      - true
+                  data:
+                    type: object
+                    properties:
+                      pull_request_url:
+                        type: string
+                        format: uri
+                    required:
+                      - pull_request_url
+                required:
+                  - success
+                  - data
+        '400':
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Access forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Conflict
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          description: Request body too large
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Service unavailable
+          headers:
+            Retry-After:
+              schema:
+                type: string
+                description: Seconds to wait before retrying.
+                example: '5'
+              required: true
+              description: Seconds to wait before retrying.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/v1/projects/{pid}/notebooks/{nid}/sessions/{sid}/working-branch/saves:
     post:
       operationId: notebooks.working-branch.saves.create
@@ -21993,7 +22341,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -22121,7 +22469,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -22221,7 +22569,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -22332,7 +22680,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -22432,7 +22780,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -22541,7 +22889,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -22769,7 +23117,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -22875,7 +23223,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -23012,7 +23360,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -23101,7 +23449,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -23214,7 +23562,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -23349,7 +23697,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -23474,7 +23822,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -23583,7 +23931,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -23739,7 +24087,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -23851,7 +24199,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -23956,7 +24304,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -24060,7 +24408,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -24191,7 +24539,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -24299,7 +24647,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -24425,7 +24773,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -24525,7 +24873,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -24654,7 +25002,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -24805,7 +25153,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -24898,8 +25246,8 @@ paths:
       tags:
         - Jobs
       summary: Cancel a run
-      description: Marks the run cancelled and destroys its sandbox when one exists.
-        Runs are history and are never deleted individually.
+      description: Stops a run. Optional grace_seconds requests cooperative stopping
+        for up to 300 seconds. Cancellation does not imply results were saved.
       parameters:
         - schema:
             type: string
@@ -24910,7 +25258,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -24929,9 +25277,21 @@ paths:
           required: true
           name: rid
           in: path
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                grace_seconds:
+                  type: integer
+                  minimum: 1
+                  maximum: 300
+              additionalProperties: false
       responses:
         '200':
-          description: Run cancelled (or already terminal)
+          description: Stop requested, cancelled, or already terminal
           content:
             application/json:
               schema:
@@ -25015,7 +25375,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -25091,6 +25451,120 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/v1/projects/{pid}/notebooks/{nid}/jobs/{jid}/runs/{rid}/follow:
+    post:
+      operationId: jobs.runs.follow
+      x-cli-hidden: true
+      tags:
+        - Jobs
+      summary: Open a live view of a running run
+      description: 'Returns an HTML page that renders a `live` run while it is
+        `running`, for callers who can read the run output. The page embeds a
+        short-lived credential: show it in a sandboxed frame, never as a
+        document on this origin. Otherwise 409 with code `RUN_NOT_FOLLOWABLE`,
+        also in the first seconds of a live run; retry while it is running.'
+      parameters:
+        - schema:
+            type: string
+            pattern: ^proj-[0-9a-z]{16}$
+            example: proj-7h2k9qm4xz7rp3w8
+          required: true
+          name: pid
+          in: path
+        - schema:
+            type: string
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
+            example: nb-3w8h2k9qm4xz7rp3
+          required: true
+          name: nid
+          in: path
+        - schema:
+            type: string
+            pattern: ^job-[0-9a-z]{16}$
+            example: job-7h2k9qm4xz7rp3w8
+          required: true
+          name: jid
+          in: path
+        - schema:
+            type: string
+            pattern: ^run_[0-9A-HJKMNP-TV-Z]{26}$
+            example: run_01HXYZ33333RSTUVWXYZABCDEF
+          required: true
+          name: rid
+          in: path
+      responses:
+        '200':
+          description: Live view
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    enum:
+                      - true
+                  data:
+                    $ref: '#/components/schemas/JobRunFollowView'
+                required:
+                  - success
+                  - data
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Access forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Conflict
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          description: Request body too large
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Service unavailable
+          headers:
+            Retry-After:
+              schema:
+                type: string
+                description: Seconds to wait before retrying.
+                example: '5'
+              required: true
+              description: Seconds to wait before retrying.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/v1/projects/{pid}/notebooks/{nid}/jobs/{jid}/runs/{rid}/logs:
     get:
       operationId: jobs.runs.logs
@@ -25110,7 +25584,7 @@ paths:
           in: path
         - schema:
             type: string
-            pattern: ^nb-[0-9a-z]{16}$
+            pattern: ^(?:nb-[0-9a-z]{16}|nb_[A-Za-z0-9_]{1,128})$
             example: nb-3w8h2k9qm4xz7rp3
           required: true
           name: nid
@@ -26280,6 +26754,135 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '412':
           description: Precondition failed (If-Match did not match the current version)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          description: Request body too large
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Service unavailable
+          headers:
+            Retry-After:
+              schema:
+                type: string
+                description: Seconds to wait before retrying.
+                example: '5'
+              required: true
+              description: Seconds to wait before retrying.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/v1/projects/{pid}/integrations/{iid}/inherited-settings:
+    get:
+      operationId: integrations.project.inherited-settings
+      tags:
+        - Integrations
+      summary: Read active inherited agent settings (project manager only)
+      parameters:
+        - schema:
+            type: string
+            pattern: ^proj-[0-9a-z]{16}$
+            example: proj-7h2k9qm4xz7rp3w8
+          required: true
+          name: pid
+          in: path
+        - schema:
+            type: string
+            pattern: ^intg-[0-9a-z]{16}$
+            example: intg-7h2k9qm4xz7rp3w8
+          required: true
+          name: iid
+          in: path
+      responses:
+        '200':
+          description: Inherited settings
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    enum:
+                      - true
+                  data:
+                    oneOf:
+                      - type: object
+                        properties:
+                          kind:
+                            type: string
+                            enum:
+                              - agent_context
+                          instructions:
+                            type: string
+                          skills:
+                            type: array
+                            items:
+                              type: object
+                              properties:
+                                name:
+                                  type: string
+                                content:
+                                  type: string
+                              required:
+                                - name
+                                - content
+                        required:
+                          - kind
+                      - type: object
+                        properties:
+                          kind:
+                            type: string
+                            enum:
+                              - mcp_server
+                          allowed_tools:
+                            type: array
+                            items:
+                              type: object
+                              properties:
+                                name:
+                                  type: string
+                              required:
+                                - name
+                          send_user_identity:
+                            type: boolean
+                        required:
+                          - kind
+                required:
+                  - success
+                  - data
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Access forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Not found
           content:
             application/json:
               schema:
@@ -30184,7 +30787,7 @@ paths:
         scripts, the CLI): send it as `Authorization: Bearer mhub_pat_…`. The
         plaintext token is returned once, in this response, and never again.
         Requires session (SSO) auth — a token cannot mint tokens.'
-      security: *a6
+      security: *a5
       requestBody:
         required: true
         content:
@@ -30287,7 +30890,7 @@ paths:
         - Auth
       summary: List the caller's personal access tokens
       description: Metadata only — the secret is never retrievable after creation.
-      security: *a6
+      security: *a5
       responses:
         '200':
           description: Tokens, newest first
@@ -30360,7 +30963,7 @@ paths:
       description: Mint a v2 personal access token with an immutable action and
         project grant. Selected projects must be visible to the caller when the
         token is created.
-      security: *a6
+      security: *a5
       requestBody:
         required: true
         content:
@@ -30536,7 +31139,7 @@ paths:
         days. Requires session authentication and
         MARIMOHUB_MCP_MANUAL_TOKENS=on. The plaintext token is returned only
         once.
-      security: *a6
+      security: *a5
       requestBody:
         required: true
         content:
@@ -30711,7 +31314,7 @@ paths:
       description: Deletes the token; API requests using it fail within the
         verification-cache TTL (~30 seconds) on other replicas, immediately on
         this one.
-      security: *a6
+      security: *a5
       parameters:
         - schema:
             type: string
@@ -30786,7 +31389,7 @@ paths:
       summary: Approve a CLI login
       description: Creates a one-time code that is bound to the CLI PKCE challenge.
         Requires a browser session. Exchange creates the personal access token.
-      security: *a6
+      security: *a5
       requestBody:
         required: true
         content:
@@ -30924,7 +31527,7 @@ paths:
       tags:
         - Auth
       summary: Approve a scoped CLI login
-      security: *a6
+      security: *a5
       requestBody:
         required: true
         content:
@@ -31194,7 +31797,7 @@ paths:
       summary: Approve a CLI device login
       description: Approves a short-lived device code for the signed-in user. Requires
         a browser session. Personal access tokens cannot approve device logins.
-      security: *a6
+      security: *a5
       requestBody:
         required: true
         content:
@@ -31315,7 +31918,7 @@ paths:
       tags:
         - Auth
       summary: Preview a CLI device login
-      security: *a6
+      security: *a5
       parameters:
         - schema:
             type: string
@@ -31504,7 +32107,7 @@ paths:
       tags:
         - Auth
       summary: Approve a scoped CLI device login
-      security: *a6
+      security: *a5
       requestBody:
         required: true
         content:
@@ -31692,7 +32295,7 @@ paths:
       x-cli-hidden: true
       tags:
         - Auth
-      security: *a6
+      security: *a5
       parameters:
         - schema:
             type: string
@@ -31780,7 +32383,7 @@ paths:
       x-cli-hidden: true
       tags:
         - Auth
-      security: *a6
+      security: *a5
       parameters:
         - schema:
             type: string
@@ -31940,7 +32543,7 @@ paths:
       x-cli-hidden: true
       tags:
         - Auth
-      security: *a6
+      security: *a5
       parameters:
         - schema:
             type: string
@@ -32012,7 +32615,7 @@ paths:
     get:
       tags: &a9
         - Auth
-      security: *a6
+      security: *a5
       x-cli-hidden: true
       operationId: auth.github.status
       responses:
@@ -32032,6 +32635,11 @@ paths:
                     properties:
                       enabled:
                         type: boolean
+                      user_token_delivery:
+                        type: string
+                        enum:
+                          - off
+                          - endpoint
                       account:
                         type:
                           - object
@@ -32049,6 +32657,7 @@ paths:
                           - connected
                     required:
                       - enabled
+                      - user_token_delivery
                       - account
                 required:
                   - success
@@ -32067,7 +32676,7 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
     delete:
       tags: *a9
-      security: *a6
+      security: *a5
       x-cli-hidden: true
       operationId: auth.github.disconnect
       responses:
@@ -32113,7 +32722,7 @@ paths:
   /api/v1/me/github/connect:
     post:
       tags: *a9
-      security: *a6
+      security: *a5
       x-cli-hidden: true
       operationId: auth.github.connect
       responses:
@@ -32173,7 +32782,7 @@ paths:
   /api/v1/me/github/callback:
     get:
       tags: *a9
-      security: *a6
+      security: *a5
       x-cli-hidden: true
       operationId: auth.github.callback
       parameters:

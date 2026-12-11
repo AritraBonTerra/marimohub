@@ -10,7 +10,13 @@ import {
 	makeFakeSandbox,
 } from '@marimo-hub/core/testing';
 import type { MemoryBucket } from '@marimo-hub/core/testing';
-import { createInitializedBucket, createTestApi, expectError, expectOk } from '../testing';
+import {
+	createInitializedBucket,
+	createTestApi,
+	expectError,
+	expectOk,
+	expectCreatedSession,
+} from '../testing';
 
 const STRANGER = uid('launch-member');
 
@@ -27,13 +33,13 @@ describe('Session routes (app mode) — deletion, provisioning and cap races', (
 		bucket = await createInitializedBucket();
 		const services = createServices(bucket);
 		const project = await services.projects.createProject({ name: 'P', description: 'd' }, ACTOR);
-		pid = project.id as ProjectId;
+		pid = project.id;
 		const notebook = await services.notebooks.createNotebook(
 			pid,
 			{ title: 'NB', description: 'd', code: 'import marimo as mo' },
 			ACTOR,
 		);
-		nid = notebook.id as NotebookId;
+		nid = notebook.id;
 		owner = createTestApi({ bucket, userId: ACTOR, compute: makeFakeCompute() }).request;
 	});
 
@@ -70,13 +76,13 @@ describe('Session routes (app mode) — deletion, provisioning and cap races', (
 
 			const firstPending = api('POST', sessionsPath(), { mode });
 			await entered;
-			const second = await expectOk<any>(await api('POST', sessionsPath(), { mode }));
+			const second = await expectCreatedSession(await api('POST', sessionsPath(), { mode }));
 
 			expect(second).toMatchObject({ status: 'starting', reused: true });
 			expect(second.sandbox_url).toBeUndefined();
 
 			release();
-			const first = await expectOk<any>(await firstPending);
+			const first = await expectCreatedSession(await firstPending);
 			expect(second.session_id).toBe(first.session_id);
 			expect(calls.startProcess).toHaveLength(1);
 			expect(await createServices(bucket).sessions.listSessions(nid)).toHaveLength(1);
@@ -169,7 +175,9 @@ describe('Session routes (app mode) — deletion, provisioning and cap races', (
 			userId: ACTOR,
 			compute: fakeComputeFrom(fake.instance),
 		});
-		const app = await expectOk<any>(await api.request('POST', sessionsPath(), { mode: 'app' }));
+		const app = await expectCreatedSession(
+			await api.request('POST', sessionsPath(), { mode: 'app' }),
+		);
 		expect(app.sandbox_url).toBeTruthy();
 
 		await expectOk(await api.request('DELETE', `/projects/${pid}`));
@@ -212,7 +220,7 @@ describe('Session routes (app mode) — deletion, provisioning and cap races', (
 		// both clear the count check before either writes its session record.
 		const [a, b] = await Promise.all([
 			capped('POST', sessionsPath(), { mode: 'app' }),
-			capped('POST', sessionsPath('', nb2.id as NotebookId), { mode: 'app' }),
+			capped('POST', sessionsPath('', nb2.id), { mode: 'app' }),
 		]);
 
 		expect([a.status, b.status].sort((x, y) => x - y)).toEqual([200, 429]);
@@ -223,7 +231,7 @@ describe('Session routes (app mode) — deletion, provisioning and cap races', (
 		const services = createServices(bucket);
 		const p2 = await services.projects.createProject({ name: 'P2', description: 'd' }, ACTOR);
 		const nb2 = await services.notebooks.createNotebook(
-			p2.id as ProjectId,
+			p2.id,
 			{ title: 'NB2', description: 'd', code: 'import marimo' },
 			ACTOR,
 		);
@@ -246,7 +254,7 @@ describe('Session routes (app mode) — deletion, provisioning and cap races', (
 	describe('provision errors never carry secret material', () => {
 		/** Every place a failed provision's reason can surface to a caller or to storage. */
 		async function assertNoLeak(sessionId: string) {
-			const got = await expectOk<any>(await owner('GET', sessionsPath(`/${sessionId}`)));
+			const got = await expectOk(await owner('GET', sessionsPath(`/${sessionId}`)), 'sessions.get');
 			expect(JSON.stringify(got)).not.toContain(SECRET);
 			const stored = await createServices(bucket).sessions.getSession(pid, sessionId as never);
 			expect(JSON.stringify(stored)).not.toContain(SECRET);

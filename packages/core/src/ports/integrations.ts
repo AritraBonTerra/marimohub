@@ -1,6 +1,12 @@
+import type { PersonalOAuthProfiles } from '../services/integrations/personalOAuth';
 import type { TempS3Creds } from './credentialBroker';
 import type { IntegrationId, RunId, SessionId, UserId } from '../ids';
 import type { BrowseSurface, ObjectBrowseCapability } from './objectBrowser';
+
+export type {
+	PersonalOAuthProfile,
+	PersonalOAuthProfiles,
+} from '../services/integrations/personalOAuth';
 
 export type QueryDialect = 'duckdb' | 'postgresql';
 
@@ -31,6 +37,8 @@ export type FieldWidget =
  */
 export interface FieldHint {
 	widget?: FieldWidget;
+	code_language?: 'json' | 'toml';
+	code_schema?: 'opencode' | 'claude-settings';
 	/** File extensions accepted by the textarea's optional import control. */
 	file_accept?: string[];
 	placeholder?: string;
@@ -178,6 +186,7 @@ export interface BrowseCapabilityResult {
 	current_version: number;
 	updated_at: string;
 	surfaces: {
+		personal_sign_in?: boolean;
 		tables?: { available: boolean; preview: boolean; reason?: string };
 		objects?: ObjectBrowseCapability;
 		query?: { available: boolean; dialect: QueryDialect; reason?: string };
@@ -233,6 +242,16 @@ export interface IntegrationEntry {
 	shadowed?: boolean;
 	/** The config's `ambient_env` switch, for kinds that have one. */
 	ambient_env?: boolean;
+}
+
+export function hasInheritedSettings(
+	entry: Pick<IntegrationEntry, 'kind' | 'enabled' | 'shadowed'>,
+) {
+	return (
+		entry.enabled &&
+		!entry.shadowed &&
+		(entry.kind === 'agent_context' || entry.kind === 'mcp_server')
+	);
 }
 
 /** Detail projection whose secret fields are always redacted. */
@@ -323,12 +342,16 @@ export interface FederatedCredentialResolver<
 	sourceIdentity?: string;
 }
 
-export interface SessionRenderContext {
-	resolveFederatedCredentials?: FederatedCredentialResolver;
+export interface IntegrationWorkloadContext {
+	personalOAuth?: PersonalOAuthProfiles;
 	workload: WorkloadRef;
 	principal: { userId: UserId; email: string };
 	/** Defaults to `'all'` (project + org). Public apps use `'project-only'` so org integrations stay excluded. */
 	scope?: 'all' | 'project-only';
+}
+
+export interface SessionRenderContext extends IntegrationWorkloadContext {
+	resolveFederatedCredentials?: FederatedCredentialResolver;
 }
 
 export interface IntegrationVersionPin {

@@ -16,6 +16,8 @@ import {
 	RUN_TRIGGERS,
 	RunId,
 	RunTagsSchema,
+	RunMetadataSchema,
+	RunStopRequestSchema,
 } from '@marimo-hub/core';
 import { ComputeResourcesResponseSchema, extensibleResponseEnum } from '../shared';
 
@@ -43,7 +45,7 @@ const JobParametersShape = z
 		z.string().max(MAX_JOB_PARAMETER_VALUE_LENGTH),
 	)
 	.refine((parameters) => Object.keys(parameters).length <= MAX_JOB_PARAMETERS, {
-		message: `At most ${MAX_JOB_PARAMETERS} parameters are allowed`,
+		error: `At most ${MAX_JOB_PARAMETERS} parameters are allowed`,
 	})
 	.meta(JOB_PARAMETERS_JSON_SCHEMA);
 const JobParametersSchema = JobParametersShape.openapi('JobParameters', {
@@ -57,7 +59,7 @@ const JobNotificationsShape = z.object({
 		.array(z.enum(JOB_NOTIFICATION_EVENTS))
 		.min(1)
 		.refine((events) => new Set(events).size === events.length, {
-			message: 'Notification events must be unique',
+			error: 'Notification events must be unique',
 		})
 		.meta({ uniqueItems: true }),
 });
@@ -82,7 +84,7 @@ const ConsumerPolicyShape = {
 		.enum(['private', 'shared'])
 		.optional()
 		.describe(
-			'Defaults to private (triggerer and editors). Shared exposes run identity, status, triggerer, timestamps, tags and completed parameters to other authorized app users and viewers. Active inputs and diagnostics remain private. Disabling sharing restricts future reads; viewed data cannot be recalled.',
+			'Defaults to private (triggerer and editors). Shared exposes run identity, status, triggerer, timestamps, tags, metadata and completed parameters to other authorized app users and viewers. Active inputs and diagnostics remain private. Disabling sharing restricts future reads; viewed data cannot be recalled.',
 		),
 };
 
@@ -116,12 +118,13 @@ export const UpdateJobBody = z
 		notifications: JobNotificationsShape.nullable().optional(),
 	})
 	.refine((body) => Object.values(body).some((value) => value !== undefined), {
-		message: 'At least one field is required.',
+		error: 'At least one field is required.',
 	})
 	.openapi('JobUpdateBody');
 
 export const TriggerRunBody = z
 	.strictObject({
+		metadata: RunMetadataSchema.optional(),
 		tags: RunTagsSchema.optional().openapi({
 			description:
 				'Immutable submission tags. Exact-match history filters use these values; tags never grant access.',
@@ -156,6 +159,8 @@ const RunErrorSchema = z.object({ code: z.string(), message: z.string() });
 
 export const JobRunResponseSchema = z
 	.object({
+		metadata: RunMetadataSchema.optional(),
+		stop_request: RunStopRequestSchema.optional(),
 		tags: RunTagsSchema.optional(),
 		run_id: z.string().regex(RunId.regex),
 		job_id: z.string(),
@@ -191,7 +196,7 @@ export const JobRunResponseSchema = z
 			description: 'Present after provisioning establishes the watchdog deadline.',
 		}),
 		exit_code: z.number().int().optional().openapi({
-			description: 'Process exit code when the export command reported one.',
+			description: 'Process exit code when the run command reported one.',
 		}),
 		error: RunErrorSchema.optional().openapi({
 			description: 'Sanitized failure detail, present on failed, timed-out, or skipped runs.',
@@ -204,5 +209,9 @@ export const JobRunResponseSchema = z
 			.optional()
 			.openapi({ description: 'Captured write-once artifacts, present after execution.' }),
 		cancelled_by: z.string().optional(),
+		live: z.boolean().optional().openapi({
+			description:
+				'True when the run executes under a marimo server in its sandbox. `jobs.runs.follow` returns a live view of such a run while it is running.',
+		}),
 	})
 	.openapi('JobRun');

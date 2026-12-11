@@ -8,13 +8,17 @@ import { createRoute, z } from '@hono/zod-openapi';
 import type { Context } from 'hono';
 import {
 	JobId,
+	JobRunSchema,
 	ForbiddenError,
 	NotFoundError,
 	RunId,
+	RunNotFollowableError,
+	RunStopBodySchema,
 	toPublicJobDefinition,
 	toPublicJobRun,
 } from '@marimo-hub/core';
 import { appendJobRunFinishEvent, isTerminalRunStatus } from '@marimo-hub/core/jobs';
+import { utcTimestamp } from '@marimo-hub/core/string-formats';
 import type { JobRun } from '@marimo-hub/core';
 import type { HonoEnv } from '../context';
 import {
@@ -33,10 +37,13 @@ import {
 	authorizeJobNotebook,
 	listNotebookJobs,
 	loadJobRun,
+	loadReadableRun,
 	createNotebookJob,
 	updateNotebookJob,
 	triggerJobRun,
+	requestJobRunStop,
 } from '../jobs/operations';
+import { runFollowView } from '../jobs/follow';
 import { idempotentCreate } from '../idempotency';
 import { appendAudit, describeError, logEvent } from '../log';
 import { pageSchema, PaginationQuery } from '../pagination';
@@ -236,12 +243,15 @@ const cancelRun = createRoute({
 	tags: ['Jobs'],
 	summary: 'Cancel a run',
 	description:
-		'Marks the run cancelled and destroys its sandbox when one exists. Runs are history and are never deleted individually.',
-	request: { params: RunIdParam },
+		'Stops a run. Optional grace_seconds requests cooperative stopping for up to 300 seconds. Cancellation does not imply results were saved.',
+	request: {
+		params: RunIdParam,
+		body: { required: false, content: { 'application/json': { schema: RunStopBodySchema } } },
+	},
 	responses: {
 		200: jsonContent(
 			z.object({ success: z.literal(true), data: JobRunResponseSchema }),
-			'Run cancelled (or already terminal)',
+			'Stop requested, cancelled, or already terminal',
 		),
 		...commonErrors(),
 		...errorResponses(403, 404),
@@ -264,6 +274,37 @@ const getRunHtml = createRoute({
 		},
 		...commonErrors(),
 		...errorResponses(404),
+	},
+});
+
+const followRun = createRoute({
+	method: 'post',
+	path: '/projects/{pid}/notebooks/{nid}/jobs/{jid}/runs/{rid}/follow',
+	operationId: 'jobs.runs.follow',
+	// A browser view: the response is a page with an embedded credential.
+	'x-cli-hidden': true,
+	tags: ['Jobs'],
+	summary: 'Open a live view of a running run',
+	description:
+		'Returns an HTML page that renders a `live` run while it is `running`, for callers who can read the run output. The page embeds a short-lived credential: show it in a sandboxed frame, never as a document on this origin. Otherwise 409 with code `RUN_NOT_FOLLOWABLE`, also in the first seconds of a live run; retry while it is running.',
+	request: { params: RunIdParam },
+	responses: {
+		200: jsonContent(
+			z.object({
+				success: z.literal(true),
+				data: z
+					.object({
+						html: z.string().openapi({ description: 'The live view document.' }),
+						expires_at: utcTimestamp().openapi({
+							description: 'When the embedded credential expires. Request a new view before then.',
+						}),
+					})
+					.openapi('JobRunFollowView'),
+			}),
+			'Live view',
+		),
+		...commonErrors(),
+		...errorResponses(404, 409),
 	},
 });
 
@@ -322,10 +363,15 @@ app.openapi(createJob, async (c) => {
 	const { pid, nid } = c.req.valid('param');
 	const target = await authorizeJobNotebook(deps, user, pid, nid, 'notebook.write');
 	const body = c.req.valid('json');
-	const data = await idempotentCreate(c, 'POST /projects/{pid}/notebooks/{nid}/jobs', async () => {
-		const job = await createNotebookJob(deps, target, body);
-		return toPublicJobDefinition(job);
-	});
+	const data = await idempotentCreate(
+		c,
+		'POST /projects/{pid}/notebooks/{nid}/jobs',
+		JobResponseSchema.parse,
+		async () => {
+			const job = await createNotebookJob(deps, target, body);
+			return toPublicJobDefinition(job);
+		},
+	);
 	c.header('ETag', etagFor(data.updated_at));
 	return c.json({ success: true, data }, 201);
 });
@@ -439,7 +485,12 @@ app.openapi(triggerRun, async (c) => {
 			{ requestId: c.get('requestId'), method: c.req.method, path: c.req.path },
 			undefined,
 			(enqueue) =>
-				idempotentCreate(c, 'POST /projects/{pid}/notebooks/{nid}/jobs/{jid}/runs', enqueue),
+				idempotentCreate(
+					c,
+					'POST /projects/{pid}/notebooks/{nid}/jobs/{jid}/runs',
+					JobRunSchema.parse,
+					enqueue,
+				),
 		),
 	);
 	return c.json({ success: true, data }, 201);
@@ -489,17 +540,17 @@ app.openapi(cancelRun, async (c) => {
 	const deps = c.get('deps');
 	const user = c.get('user');
 	const { pid, nid, jid, rid } = c.req.valid('param');
-	const { job } = await loadAuthorizedJob(
-		c.get('deps'),
-		c.get('user'),
-		pid,
-		nid,
-		jid,
-		'notebook.write',
+	const { target } = await resolveJobAccess('job.trigger', (action) =>
+		loadAuthorizedJob(deps, user, pid, nid, jid, action),
 	);
-	const existing = await loadJobRun(deps, job, rid);
-	const { run, transitioned } = await deps.services.jobRuns.cancel(existing, user.id);
-	if (transitioned) {
+	const existing = await loadJobRun(deps, target.job, rid);
+	const { run, transitioned } = await requestJobRunStop(
+		deps,
+		target,
+		existing,
+		c.req.valid('json')?.grace_seconds,
+	);
+	if (transitioned && isTerminalRunStatus(run.status)) {
 		if (run.sandbox_id) {
 			await destroySandboxes(deps, [run.sandbox_id], {
 				project_id: pid,
@@ -535,11 +586,7 @@ app.openapi(cancelRun, async (c) => {
 app.openapi(getRunHtml, async (c) => {
 	const deps = c.get('deps');
 	const { pid, nid, jid, rid } = c.req.valid('param');
-	const target = await loadAuthorizedJob(c.get('deps'), c.get('user'), pid, nid, jid);
-	const { job } = target;
-	const run = await loadJobRun(deps, job, rid);
-	if (!(await getJobCapabilities(deps, target, job, run)).canReadHtml)
-		throw new NotFoundError('Run output not found');
+	const { run } = await loadReadableRun(deps, c.get('user'), pid, nid, jid, rid);
 	const html = await deps.services.jobRuns.readHtml(run);
 	if (html === null) return fail(c, 'NO_RUN_OUTPUT', 'This run captured no output', 404);
 	rawOutputHeaders(c, run);
@@ -547,6 +594,16 @@ app.openapi(getRunHtml, async (c) => {
 	// same-origin with the app — the same containment as the version snapshots.
 	c.header('Content-Security-Policy', 'sandbox allow-scripts');
 	return c.html(html, 200);
+});
+
+app.openapi(followRun, async (c) => {
+	const deps = c.get('deps');
+	const { pid, nid, jid, rid } = c.req.valid('param');
+	const { run } = await loadReadableRun(deps, c.get('user'), pid, nid, jid, rid);
+	const view = await runFollowView(deps, c.get('user'), run, c.req.raw);
+	if (!view) throw new RunNotFollowableError();
+	c.header('Cache-Control', 'private, no-store');
+	return c.json({ success: true, data: view }, 200);
 });
 
 // Registered for the OpenAPI document but served by a plain handler: a raw

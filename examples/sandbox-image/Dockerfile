@@ -11,7 +11,7 @@ FROM python:3.13-slim
 
 # marimo version baked into the image. Pinned (not `latest`) so rebuilds don't
 # silently upgrade marimo; bump it to upgrade.
-ARG MARIMO_VERSION=0.23.10
+ARG MARIMO_VERSION=0.26.1
 ENV MARIMO_VERSION=${MARIMO_VERSION}
 
 # uv (+uvx) on PATH — the launch is `uv sync` / `uv run`.
@@ -67,4 +67,4 @@ WORKDIR /workspace
 
 # Not used in production; the provisioner supplies its own launch command and token.
 # The standalone command keeps its generated credential in the container filesystem.
-CMD ["sh", "-lc", "umask 077; python3 -c \"import secrets; print('mhub_kernel_' + secrets.token_urlsafe(32))\" > /tmp/.marimohub-kernel-token; exec uv run --no-sync marimo --quiet edit notebook.py --convert --headless --token --token-password-file /tmp/.marimohub-kernel-token --host 0.0.0.0 --port 2718"]
+CMD ["sh", "-lc", "umask 077; python3 -c \"import secrets; print('mhub_kernel_' + secrets.token_urlsafe(32))\" > /tmp/.marimohub-kernel-token; exec \"$VIRTUAL_ENV/bin/marimo\" --quiet edit notebook.py --convert --headless --token --token-password-file /tmp/.marimohub-kernel-token --host 0.0.0.0 --port 2718"]

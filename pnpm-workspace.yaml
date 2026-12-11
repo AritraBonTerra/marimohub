@@ -6,8 +6,8 @@ packages:
 blockExoticSubdeps: true
 
 catalog:
-  parse5: ^8.0.1
   '@ai-sdk/amazon-bedrock': ^5.0.120
+  '@ai-sdk/openai': ^4.0.98
   '@ai-sdk/openai-compatible': ^3.0.74
   '@ai-sdk/provider': ^4.0.31
   '@ai-sdk/react': ^4.0.151
@@ -19,12 +19,15 @@ catalog:
   '@azure/core-auth': ^1.11.0
   '@azure/identity': ^4.13.1
   '@azure/storage-blob': ^12.33.0
+  '@cloudflare/oxlint-config': 0.2.0
   '@cloudflare/sandbox': ^0.12.1
   '@cloudflare/workers-types': ^4.20260610.1
   '@codemirror/autocomplete': ^6.20.3
   '@codemirror/commands': ^6.10.4
+  '@codemirror/lang-json': ^6.0.2
   '@codemirror/lang-sql': ^6.10.0
   '@codemirror/language': ^6.12.4
+  '@codemirror/legacy-modes': 6.5.1
   '@codemirror/lint': ^6.9.7
   '@codemirror/search': ^6.7.1
   '@codemirror/state': ^6.7.1
@@ -49,12 +52,12 @@ catalog:
   '@opentelemetry/exporter-metrics-otlp-http': ^0.220.0
   '@opentelemetry/exporter-prometheus': ^0.220.0
   '@opentelemetry/exporter-trace-otlp-http': ^0.220.0
+  '@opentelemetry/otlp-transformer': ^0.220.0
   '@opentelemetry/resources': ^2.9.0
   '@opentelemetry/sdk-logs': ^0.220.0
   '@opentelemetry/sdk-metrics': ^2.9.0
   '@opentelemetry/sdk-trace-base': ^2.9.0
   '@opentelemetry/sdk-trace-node': ^2.9.0
-  '@oxlint/plugins': 1.67.0
   '@smithy/node-http-handler': ^4.9.1
   '@smithy/signature-v4': ^5.6.0
   '@smithy/types': ^4.15.0
@@ -69,8 +72,10 @@ catalog:
   '@types/pg': ^8.15.5
   '@types/pg-cursor': ^2.7.2
   '@vitejs/plugin-react': ^6.1.0
-  '@vitest/coverage-v8': 5.0.5
+  '@vitest/coverage-v8': 5.1.2
   ai: ^7.0.147
+  ajv: ^8.20.0
+  apache-arrow: ^17.0.0
   better-all: ^0.0.7
   class-variance-authority: ^0.7.1
   clsx: ^2.1.1
@@ -87,17 +92,18 @@ catalog:
   isomorphic-git: ^1.40.0
   jose: ^6.1.3
   jsdom: ^29.1.1
-  lucide-react: ^1.17.0
   lru-cache: ^11.5.1
+  lucide-react: ^1.17.0
   modal: ^0.9.0
   oauth4webapi: ^3.8.6
   ofetch: ^1.5.1
   openapi-fetch: ^0.17.0
   oxc-transform-react: ^0.145.0
-  oxlint: 1.67.0
+  parse5: ^8.0.1
   pg: ^8.23.0
   pg-cursor: ^2.22.0
   postject: 1.0.0-alpha.6
+  protobufjs: 7.6.5
   react-aria-components: ^1.20.0
   react-doctor: 0.9.12
   react-image-crop: ^11.1.2
@@ -111,14 +117,17 @@ catalog:
   tailwindcss: ^4.3.0
   tailwindcss-react-aria-components: ^2.1.1
   tldts: 7.4.2
+  tsrs: 7.1.0-rc.1
   tsx: ^4.23.1
   tw-animate-css: ^1.4.0
   typescript: ^6.0.3
   ulidx: ^2.4.1
-  vite: npm:@voidzero-dev/vite-plus-core@1.3.0
-  vite-plus: 1.3.0
+  undici: 7.30.1
+  vite: npm:@voidzero-dev/vite-plus-core@8.4.2000
+  vite-plus: 1.10.0
   vitepress-plugin-llms: ^1.13.2
-  vitest: 5.0.5
+  vitest: 5.1.2
+  vscode-json-languageservice: ^5.7.2
   yaml: ^2.9.0
   zod: ^4.6.6
 
@@ -156,8 +165,10 @@ minimumReleaseAgeExclude:
   - protobufjs@7.6.5
   - proxy-addr@2.0.8
   - source-map-js@1.2.2
-  - react-router@7.18.2
-  - react-router-dom@7.18.2
+  - cross-spawn@7.1.1
+  - ws@8.23.1
+  - react-router@7.18.7
+  - react-router-dom@7.18.7
   # Renovate security update: shell-quote@1.11.0
   - shell-quote@1.9.0 || 1.11.0
   - tar
@@ -168,45 +179,35 @@ minimumReleaseAgeExclude:
   - csv-parse@7.0.2
   - markdown-it@14.3.1 || 14.3.3
   - '@modelcontextprotocol/sdk@1.31.0 || 1.32.0'
-  # Vite+ pins compiler and test packages that must upgrade with its security release.
-  - vite-plus@1.1.0 || 1.3.0
-  - '@voidzero-dev/vite-plus-core@1.1.0 || 1.3.0'
-  - '@voidzero-dev/vite-plus-darwin-x64@1.3.0'
-  - '@voidzero-dev/vite-plus-darwin-arm64@1.3.0'
-  - '@voidzero-dev/vite-plus-linux-x64-gnu@1.3.0'
-  - '@voidzero-dev/vite-plus-linux-x64-musl@1.3.0'
-  - '@voidzero-dev/vite-plus-win32-x64-msvc@1.3.0'
-  - '@voidzero-dev/vite-plus-linux-arm64-gnu@1.3.0'
-  - '@voidzero-dev/vite-plus-linux-arm64-musl@1.3.0'
-  - '@voidzero-dev/vite-plus-win32-arm64-msvc@1.3.0'
-  - 'vitest@5.0.5'
-  - '@vitest/coverage-v8@5.0.5'
-  - '@vitest/spy@5.0.5'
-  - '@vitest/utils@5.0.5'
-  - '@vitest/mocker@5.0.5'
-  - '@vitest/browser@5.0.5'
-  - '@vitest/snapshot@5.0.5'
-  - '@vitest/pretty-format@5.0.5'
-  - '@vitest/browser-preview@5.0.5'
-  - '@vitest/ui@5.0.5'
-  - tinybench@6.2.2
-  - yuku-parser@0.19.0
-  - '@oxc-project/types@0.154.0'
-  - '@oxc-project/runtime@0.154.0'
-  - 'yuku-core@0.19.0'
-  - '@yuku-toolchain/types@0.19.0'
-  - '@yuku-core/binding-win32-x64@0.19.0'
-  - '@yuku-core/binding-darwin-x64@0.19.0'
-  - '@yuku-core/binding-freebsd-x64@0.19.0'
-  - '@yuku-core/binding-win32-arm64@0.19.0'
-  - '@yuku-core/binding-darwin-arm64@0.19.0'
-  - '@yuku-core/binding-android-arm64@0.19.0'
-  - '@yuku-core/binding-linux-arm-gnu@0.19.0'
-  - '@yuku-core/binding-linux-x64-gnu@0.19.0'
-  - '@yuku-core/binding-linux-arm-musl@0.19.0'
-  - '@yuku-core/binding-linux-x64-musl@0.19.0'
-  - '@yuku-core/binding-linux-arm64-gnu@0.19.0'
-  - '@yuku-core/binding-linux-arm64-musl@0.19.0'
+  # Install the coordinated Vite+ release with the upstream task-cache fix.
+  - '@oxc-project/runtime@0.162.0'
+  - '@oxc-project/types@0.162.0'
+  - '@tsrs/darwin-arm64@7.1.0-rc.1'
+  - '@tsrs/darwin-x64@7.1.0-rc.1'
+  - '@tsrs/linux-arm64-gnu@7.1.0-rc.1'
+  - '@tsrs/linux-arm64-musl@7.1.0-rc.1'
+  - '@tsrs/linux-x64-gnu@7.1.0-rc.1'
+  - '@tsrs/linux-x64-musl@7.1.0-rc.1'
+  - '@tsrs/win32-arm64@7.1.0-rc.1'
+  - '@tsrs/win32-x64@7.1.0-rc.1'
+  - '@voidzero-dev/vite-plus-core@8.4.2000'
+  - '@voidzero-dev/vite-plus-darwin-arm64@1.10.0'
+  - '@voidzero-dev/vite-plus-darwin-x64@1.10.0'
+  - '@voidzero-dev/vite-plus-linux-arm64-gnu@1.10.0'
+  - '@voidzero-dev/vite-plus-linux-arm64-musl@1.10.0'
+  - '@voidzero-dev/vite-plus-linux-x64-gnu@1.10.0'
+  - '@voidzero-dev/vite-plus-linux-x64-musl@1.10.0'
+  - '@voidzero-dev/vite-plus-win32-arm64-msvc@1.10.0'
+  - '@voidzero-dev/vite-plus-win32-x64-msvc@1.10.0'
+  - '@yuku-toolchain/darwin-arm64@0.30.1'
+  - '@yuku-toolchain/darwin-x64@0.30.1'
+  - '@yuku-toolchain/linux-arm64@0.30.1'
+  - '@yuku-toolchain/linux-x64@0.30.1'
+  - '@yuku-toolchain/win32-arm64@0.30.1'
+  - '@yuku-toolchain/win32-x64@0.30.1'
+  - 'tsrs@7.1.0-rc.1'
+  - 'vite-plus@1.10.0'
+  - 'yuku@0.30.1'
   # Renovate security update: @hono/node-server@2.1.3
   - '@hono/node-server@2.1.3'
 

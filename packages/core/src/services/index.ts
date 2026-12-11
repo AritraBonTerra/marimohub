@@ -40,6 +40,9 @@ import { DeepLinkService } from './content/DeepLinkService';
 import { PublicPublicationService } from './content/PublicPublicationService';
 import { WorkingBranchService } from './content/WorkingBranchService';
 import type { SourceControlRegistry } from '../ports/sourceControl';
+export { assertActivePublishSession } from './runtime/SessionService';
+export { computeChangesDigest } from './content/proposalCapture';
+export { inspectPublishRequest } from './content/publishRequestReview';
 import { NotebookProposalService } from './content/NotebookProposalService';
 import { ProjectService } from './content/ProjectService';
 import { HostRetryStore } from './runtime/HostRetryStore';
@@ -177,6 +180,8 @@ export type {
 	IntegrationsStoreOptions,
 } from './integrations/ProjectIntegrationsStore';
 export type {
+	ChatMcpServer,
+	ChatTraceDestination,
 	IntegrationTestOptions,
 	OrgIntegrationsService,
 	ProjectIntegrationsService,
@@ -319,7 +324,6 @@ export type {
 	PreparedSandbox,
 	ProvisionOptions,
 	ProvisionResult,
-	SessionEnv,
 	WorkspaceLoadContext,
 	WorkspaceLoadStrategies,
 	WorkspaceLoadStrategy,
@@ -360,6 +364,7 @@ export {
 	type SessionAction,
 	type SessionActor,
 	sessionCan,
+	isPersonalOAuthCredential,
 	sessionGrants,
 } from './runtime/sessionAuthz';
 export { AuthorizationService } from './authorization/AuthorizationService';
@@ -408,7 +413,7 @@ export { effectivePersistenceMode } from './runtime/sessionPersistence';
 export type { PersistenceMode } from './runtime/sessionPersistence';
 export * from './runtime/sandboxEnvironment';
 export { kernelBasePathFromUrl, localKernelBasePath } from './runtime/sandboxExposure';
-export { resolveBaseImage } from './runtime/resolveBaseImage';
+export { resolveBaseImage, resolveImageOverride } from './runtime/resolveBaseImage';
 export {
 	resolveComputeProfile,
 	storedComputeProfile,
@@ -463,6 +468,15 @@ export type {
 	WifCredentialsSubject,
 	WifCredentialsTokenClaims,
 } from './identity/containerCredentials';
+export { sessionCredentialSubject, sessionCredentialDeadline } from './identity/sessionCredential';
+export type { SessionCredentialSubject } from './identity/sessionCredential';
+export {
+	githubTokenEnv,
+	mintGitHubTokenCredential,
+	validateGitHubTokenUrl,
+	verifyGitHubTokenCredential,
+} from './identity/githubTokenCredential';
+export type { GitHubTokenCredentialClaims } from './identity/githubTokenCredential';
 export {
 	exchangeFederatedStorageCredentials,
 	exchangeFederatedStorageEnv,
@@ -557,6 +571,7 @@ const bucketAttrs: AttrExtractors<Bucket> = {
 
 export interface CreateServicesOptions {
 	backgroundWork?: BackgroundWork;
+	htmlSnapshots?: boolean;
 	workspaceLimits?: WorkspaceLimits;
 	repositoryHosts?: GitProviderHosts;
 	sourceControl?: SourceControlRegistry;
@@ -684,6 +699,7 @@ export function createServices(
 			options?.repositoryHosts,
 			options?.workspaceLimits,
 			options?.backgroundWork,
+			options?.htmlSnapshots,
 		),
 		{
 			listNotebooks: project,

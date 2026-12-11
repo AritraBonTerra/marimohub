@@ -1,6 +1,9 @@
+import { asRecord } from '../../internal/validation';
 import { CaptureTelemetry } from '../../internal/captureTelemetry';
 import type { LocalPublicationToken } from '../content/localPublication';
 import { EmailAddressSchema } from '../../schema';
+import type { Session, FsSnapshot } from '../../schema';
+import type { NotebookAgentHistory } from './NotebookAgentHistory';
 import type { CriticalCaptureResult, SessionCaptureResult } from './sessionCapture';
 import {
 	SessionArtifactCache,
@@ -9,6 +12,8 @@ import {
 	sameArtifactFingerprints,
 } from './sessionArtifactCache';
 import { mergeRuntimeContributions } from './runtimeContributions';
+import { sandboxContextEnv, publishRequestFilePath } from './sandboxContext';
+import { INTEGRATIONS_DIR, INTEGRATIONS_DIR_ENV } from '../integrations/bundle';
 import { AGENT_CONTEXT_DIR_ENV } from './sandboxEnvironment';
 import type { SessionEnv } from './sandboxEnvironment';
 import { prepareMarimoPresentation } from '../marimoConfig';
@@ -39,6 +44,11 @@ import {
 } from '../../integrations/remoteWorkspace';
 
 import { logEvent } from '../../logs';
+import {
+	disableHtmlAutoExport,
+	HTML_SNAPSHOT_POLICY_DIR,
+	htmlSnapshotPolicyFiles,
+} from './htmlSnapshotPolicy';
 import { LOGGING_DIR, loggingFiles } from './logging';
 import { paths } from '../../paths';
 import { logOperationalError } from '../../operationalLog';
@@ -69,6 +79,7 @@ import { assertValidKernelAuthToken, KERNEL_AUTH_TOKEN_FILE } from './kernelAuth
 import { shellQuote } from './shell';
 import type { CapturePublicationAuthority, NotebookService } from '../content/NotebookService';
 import {
+	SESSION_ARTIFACT_FIELDS,
 	captureWorkspace,
 	loadWorkspaceOverlay,
 	readSessionArtifacts,
@@ -203,7 +214,16 @@ function pythonEnvironmentSetupFailure(
 	}
 	const output = `${result.stdout}\n${result.stderr}`;
 	let reason = 'uv exited unsuccessfully';
-	if (/permission denied/i.test(output)) {
+	if (
+		/could not read (?:Username|Password)|terminal prompts disabled|authentication failed for|permission denied \(publickey\)/i.test(
+			output,
+		)
+	) {
+		reason =
+			'Git dependency authentication failed. Check the repository access configured inside the sandbox';
+	} else if (/fatal: repository .* not found/i.test(output)) {
+		reason = 'a Git dependency repository was missing or inaccessible to the sandbox';
+	} else if (/permission denied/i.test(output)) {
 		reason = 'the sandbox image does not allow replacing its Python environment';
 	} else if (/TOMLDecodeError/i.test(output)) {
 		reason = 'pyproject.toml could not be parsed';
@@ -214,8 +234,14 @@ function pythonEnvironmentSetupFailure(
 	} else if (/no solution found|resolution failed|requirements are unsatisfiable/i.test(output)) {
 		reason = 'the notebook dependency constraints could not be resolved';
 	}
+	const layer =
+		failedStep === 'pyproject_layer'
+			? ' (workspace pyproject.toml)'
+			: failedStep === 'export_script_pins' || failedStep === 'install_script_pins'
+				? ' (entry notebook PEP 723 dependencies)'
+				: '';
 	return new PythonEnvironmentSetupError(
-		`Failed to prepare the notebook Python environment: ${reason}`,
+		`Failed to prepare the notebook Python environment${layer}: ${reason}`,
 	);
 }
 
@@ -241,6 +267,7 @@ export type BootOptions = Pick<
 	| 'userId'
 	| 'image'
 	| 'resources'
+	| 'computeProfile'
 	| 'userHome'
 	| 'sessionIdleTimeoutMs'
 	| 'maxLifetimeMs'
@@ -263,6 +290,11 @@ export interface WorkspacePrefetch {
 }
 
 export interface ProvisionOptions {
+	personalAgentHistory?: {
+		store: Pick<NotebookAgentHistory, 'restoreAndClaim'>;
+		snapshot?: FsSnapshot;
+		session: Session;
+	};
 	onProgress?: (progress: SandboxStartupProgress) => void;
 	workspaceLimits?: WorkspaceLimits;
 	existingSandbox?: SandboxInstance;
@@ -294,6 +326,7 @@ export interface ProvisionOptions {
 	 * Config: MARIMOHUB_COMPUTE_ASSET_URL. Omit to use the image's bundled assets.
 	 */
 	assetUrl?: string;
+	htmlSnapshots?: boolean;
 	notebookBridge?: NotebookBridgeRuntime;
 	runtimeCapture?: boolean;
 	bridgeParentOrigin?: string;
@@ -322,6 +355,8 @@ export interface ProvisionOptions {
 	image?: string;
 	/** Backend-neutral resources resolved from the deployment's default compute profile. */
 	resources?: ComputeResources;
+	/** Name of the compute profile `resources` came from. */
+	computeProfile?: string;
 	/** Personal directory selected for an owner-isolated editor sandbox. */
 	userHome?: SandboxUserHome;
 	/**
@@ -345,6 +380,7 @@ export interface ProvisionOptions {
 	kernelAuthToken?: string;
 	/** Known content joins pre-launch file writes; otherwise published after exposure resolves. */
 	contextFile?: { path: string; content?: string };
+	publishRequest?: { url: string; key: string };
 	/** Workspace-relative notebook file marimo should open. Defaults to `notebook.py`. */
 	entryNotebook?: string;
 	/**
@@ -363,12 +399,13 @@ export interface ProvisionOptions {
 	 * workspace would let notebook code write through to the bucket.
 	 */
 	launchMode?: MarimoLaunchMode;
+	/** Job mode: runner source executed in place of `marimo export html`. */
+	jobRunner?: string;
 	/** How to load the cached workspace into the sandbox. Defaults to mount-or-copy. */
 	workspaceLoadMode?: WorkspaceLoadMode;
 	/**
-	 * Bucket prefix to load the workspace from. Defaults to the notebook's mutable
-	 * `workspace/` mirror; synced sources pass their current immutable
-	 * `versions/{vid}/workspace/` prefix instead.
+	 * Bucket prefix for the current local workspace or immutable synced version.
+	 * The default is the original local workspace of a notebook that has never moved.
 	 */
 	workspacePrefix?: string;
 	/** Overrides workspace files. Object restores include these files in the first batch. */
@@ -476,12 +513,12 @@ function formatKernelLogs(stdout: string, stderr: string): string {
  * the server-side structured log.
  */
 function provisionFailure(step: string, err: unknown): UnavailableError {
-	const e = err as { name?: string; code?: string; transportCode?: string };
+	const e = asRecord(err);
 	const parts = [`Failed to start sandbox while ${step}`];
-	if (e?.name) parts.push(e.name);
+	if (typeof e?.name === 'string' && e.name) parts.push(e.name);
 	// gRPC status (e.g. INTERNAL, UNAVAILABLE) or SDK code — operational, not sensitive.
 	const code = e?.transportCode ?? e?.code;
-	if (code) parts.push(`[${code}]`);
+	if ((typeof code === 'string' || typeof code === 'number') && code) parts.push(`[${code}]`);
 	// The vendor message is deliberately dropped: an SDK can echo the request it
 	// failed on, credentials included, and this string is shown to the caller and
 	// persisted on the session record.
@@ -489,6 +526,8 @@ function provisionFailure(step: string, err: unknown): UnavailableError {
 }
 
 function notebookBridgeFailure(options: ProvisionOptions, error: unknown): void {
+	if (options.launchMode === 'job')
+		throw provisionFailure('preparing the job execution client', error);
 	// Capture is required for safe publication and stop; the UI extension is optional.
 	if (options.runtimeCapture)
 		throw error instanceof RuntimeCaptureSetupError
@@ -699,7 +738,7 @@ class CopyWorkspaceLoadStrategy implements WorkspaceLoadStrategy {
 class MountOrCopyWorkspaceLoadStrategy implements WorkspaceLoadStrategy {
 	readonly supportsPrefetch = true;
 
-	constructor(private copyFallback: WorkspaceLoadStrategy) {}
+	constructor(private readonly copyFallback: WorkspaceLoadStrategy) {}
 
 	async load(ctx: WorkspaceLoadContext): Promise<WorkspaceLoadResult> {
 		if (ctx.bucket.mountable === false || ctx.sandbox.supportsBucketMount === false) {
@@ -770,6 +809,10 @@ function normalizeAbsoluteSandboxPath(value: string): string {
 	return `/${segments.join('/')}`;
 }
 
+function disableEditorHtmlSnapshots(options: ProvisionOptions): boolean {
+	return options.htmlSnapshots === false && (options.launchMode ?? 'edit') === 'edit';
+}
+
 async function writeSessionFiles(
 	writeFiles: SandboxInstance['writeFiles'],
 	files: NonNullable<SessionEnv['files']>,
@@ -810,8 +853,8 @@ export class SandboxProvisioner {
 	private readonly artifactCache = new SessionArtifactCache();
 
 	constructor(
-		private provider: SandboxProvider,
-		private workspaceLoadStrategies: WorkspaceLoadStrategies = createWorkspaceLoadStrategies(),
+		private readonly provider: SandboxProvider,
+		private readonly workspaceLoadStrategies: WorkspaceLoadStrategies = createWorkspaceLoadStrategies(),
 		options: { prefetchBudget?: ByteBudget } = {},
 	) {
 		this.prefetchBudget = options.prefetchBudget ?? DEFAULT_PREFETCH_BUDGET;
@@ -896,7 +939,7 @@ export class SandboxProvisioner {
 		try {
 			sandbox = this.createSandbox(options);
 			const createMs = Date.now() - createStart;
-			const { load, startup, sw, mountPath } = await this.prepareInto(sandbox, options);
+			const { load, startup, sw, layout } = await this.prepareInto(sandbox, options);
 			const counters = loadCounters(load);
 			Object.assign(counters, sandbox.drainCounters?.() ?? {});
 			Object.assign(sw.timings, sandbox.drainTimings?.() ?? {});
@@ -905,7 +948,7 @@ export class SandboxProvisioner {
 			return {
 				sandbox,
 				launch: startup.plan,
-				workdir: mountPath,
+				workdir: layout.workdir,
 				usedFallback: load.usedFallback,
 				timings: sw.timings,
 				counters,
@@ -928,6 +971,7 @@ export class SandboxProvisioner {
 					: {}),
 				image: options.image,
 				resources: options.resources,
+				computeProfile: options.computeProfile,
 				userHome: options.userHome,
 				sessionIdleTimeoutMs: options.sessionIdleTimeoutMs,
 				maxLifetimeMs: options.maxLifetimeMs,
@@ -957,12 +1001,15 @@ export class SandboxProvisioner {
 		sandbox: SandboxInstance,
 		options: ProvisionOptions,
 	): Promise<ProvisionResult> {
-		const { load, startup, sw, mountPath, exposedUrl } = await this.prepareInto(
+		const { load, startup, sw, layout, exposedUrl } = await this.prepareInto(
 			sandbox,
 			options,
 			true,
 		);
-		await this.launchKernel(sandbox, mountPath, sw, startup);
+		const history = options.personalAgentHistory;
+		if (history)
+			await history.store.restoreAndClaim(history.session, sandbox, layout, history.snapshot);
+		await this.launchKernel(sandbox, layout.workdir, sw, startup);
 		const expose = await this.exposeKernel(sandbox, options, sw);
 		if (exposedUrl && new URL(expose).origin !== new URL(exposedUrl).origin) {
 			throw provisionFailure(
@@ -987,7 +1034,7 @@ export class SandboxProvisioner {
 		load: WorkspaceLoadResult;
 		startup: MarimoStartup;
 		sw: Stopwatch;
-		mountPath: string;
+		layout: SandboxWorkspaceLayout;
 		exposedUrl?: string;
 	}> {
 		const launchStrategy = Promise.resolve(options.launchStrategy ?? DEFAULT_LAUNCH_STRATEGY);
@@ -1238,7 +1285,7 @@ export class SandboxProvisioner {
 			load: prepared.load.value,
 			startup: prepared.setup.value,
 			sw,
-			mountPath,
+			layout,
 			exposedUrl: prepared.exposure.value,
 		};
 	}
@@ -1250,8 +1297,9 @@ export class SandboxProvisioner {
 		launchStrategy: MarimoLaunchStrategyName,
 		writeFiles = sandbox.writeFiles.bind(sandbox),
 	): Promise<string | undefined> {
-		if (options.launchMode === 'job' || launchStrategy === 'uv-sandbox') return;
-		if (!options.bridgeParentOrigin && !options.runtimeCapture) return;
+		if (launchStrategy === 'uv-sandbox') return;
+		if (!options.bridgeParentOrigin && !options.runtimeCapture && options.launchMode !== 'job')
+			return;
 		const payload = options.notebookBridge;
 		if (!payload) {
 			if (options.runtimeCapture)
@@ -1277,6 +1325,8 @@ export class SandboxProvisioner {
 				sandboxId: options.sandboxId,
 				launcher: payload.launcher,
 			});
+			if (options.launchMode === 'job' && !launcher)
+				throw new Error('The sandbox cannot resolve the job execution client');
 			if (options.runtimeCapture && !launcher)
 				throw new RuntimeCaptureSetupError(
 					`the sandbox cannot resolve the bridge launcher ${payload.launcher}`,
@@ -1294,16 +1344,17 @@ export class SandboxProvisioner {
 		startup: MarimoStartup,
 		launcher: string,
 	): Promise<void> {
-		if (!options.bridgeParentOrigin && !options.runtimeCapture) return;
+		if (!options.bridgeParentOrigin && !options.runtimeCapture && options.launchMode !== 'job')
+			return;
 		try {
 			const budget = startup.deadline.timeoutMs === 0 ? 10_000 : remainingStartupMs(startup);
 			if (budget <= 0) throw new Error('Bridge configuration deadline exceeded');
 			await withDeadline(
 				sandbox.setEnvVars({
-					...(options.bridgeParentOrigin
+					...(options.bridgeParentOrigin && options.launchMode !== 'job'
 						? { MARIMOHUB_BRIDGE_PARENT_ORIGIN: options.bridgeParentOrigin }
 						: {}),
-					...(options.runtimeCapture
+					...(options.runtimeCapture && options.launchMode !== 'job'
 						? {
 								MARIMOHUB_LIFECYCLE_DIR:
 									sandbox.resolveProcessPath?.(
@@ -1326,11 +1377,15 @@ export class SandboxProvisioner {
 					timeoutError: () => new Error('Bridge configuration timed out'),
 				},
 			);
-			const start = startup.plan.start.replace(
-				/(?:python -m )?marimo --quiet /,
-				`python ${shellQuote(launcher)} --quiet `,
-			);
-			if (options.runtimeCapture && start === startup.plan.start)
+			// A job runner starts marimo itself, so it takes the launcher as its last option.
+			const start =
+				options.launchMode === 'job' && options.jobRunner !== undefined
+					? `${startup.plan.start} --launcher ${shellQuote(launcher)}`
+					: startup.plan.start.replace(
+							/(?:python -m )?marimo (?=--quiet |export html )/,
+							`python ${shellQuote(launcher)} `,
+						);
+			if ((options.runtimeCapture || options.launchMode === 'job') && start === startup.plan.start)
 				throw new RuntimeCaptureSetupError(
 					'the sandbox start command does not launch marimo, so the bridge launcher cannot wrap it',
 				);
@@ -1644,14 +1699,6 @@ export class SandboxProvisioner {
 			);
 		const gitIdentity = invalidGitIdentity ? undefined : requestedGitIdentity;
 		const kernelAuthToken = options.kernelAuthToken;
-		if (
-			!resolvedEnv &&
-			!gitIdentity &&
-			kernelAuthToken === undefined &&
-			!options.contextFile &&
-			!options.restoreFilesystemSnapshotId
-		)
-			return;
 		await time(async () => {
 			try {
 				const sessionEnv = prepareMarimoPresentation(
@@ -1660,6 +1707,7 @@ export class SandboxProvisioner {
 					{ restored: options.restoreFilesystemSnapshotId !== undefined, mode: options.launchMode },
 				);
 				const files = [...(sessionEnv?.files ?? [])];
+				if (disableEditorHtmlSnapshots(options)) files.push(...htmlSnapshotPolicyFiles);
 				if (resolvedEnv?.logging?.length) {
 					files.push(
 						...loggingFiles(resolvedEnv.logging, {
@@ -1673,6 +1721,19 @@ export class SandboxProvisioner {
 					files.push({ path: options.contextFile.path, content: options.contextFile.content });
 				}
 				const vars = { ...sessionEnv?.vars };
+				if (sandbox.resolveProcessPath && vars[INTEGRATIONS_DIR_ENV] === INTEGRATIONS_DIR) {
+					const integrationFiles = new Set(
+						files
+							.filter((file) => file.path.startsWith(`${INTEGRATIONS_DIR}/`))
+							.map((file) => file.path),
+					);
+					vars[INTEGRATIONS_DIR_ENV] = sandbox.resolveProcessPath(INTEGRATIONS_DIR);
+					for (const [name, value] of Object.entries(vars)) {
+						if (name.startsWith('MARIMOHUB_') && integrationFiles.has(value)) {
+							vars[name] = sandbox.resolveProcessPath(value);
+						}
+					}
+				}
 				if (gitIdentity) {
 					Object.assign(vars, {
 						GIT_AUTHOR_NAME: gitIdentity.name.trim(),
@@ -1685,10 +1746,20 @@ export class SandboxProvisioner {
 					vars[AGENT_CONTEXT_DIR_ENV] = '';
 				}
 				if (options.contextFile) {
-					vars.MARIMOHUB_CONTEXT_FILE =
-						sandbox.resolveProcessPath?.(options.contextFile.path) ?? options.contextFile.path;
+					const keyPath = publishRequestFilePath(options.sandboxId);
+					if (options.publishRequest) {
+						files.push({ path: keyPath, content: JSON.stringify(options.publishRequest) });
+					}
+					Object.assign(
+						vars,
+						sandboxContextEnv(
+							sandbox,
+							options.contextFile.path,
+							options.publishRequest ? keyPath : undefined,
+						),
+					);
 				}
-				const defaults = sessionEnv?.defaults;
+				const defaults = { MARIMO_SERVER_TRANSPORT: 'sse', ...sessionEnv?.defaults };
 				const writeFiles = async () => {
 					if (
 						!options.restoreFilesystemSnapshotId &&
@@ -1792,6 +1863,7 @@ export class SandboxProvisioner {
 					port: MARIMO_PORT,
 					host: '0.0.0.0',
 					mode: options.launchMode,
+					jobRunner: options.jobRunner,
 					assetUrl: options.assetUrl,
 					baseUrl: options.baseUrl,
 					cookiePartitioned: options.cookiePartitioned && publicUrl?.protocol === 'https:',
@@ -1815,6 +1887,11 @@ export class SandboxProvisioner {
 		// command shares one environment file.
 		if (prepared.bridgeLauncher) {
 			await this.configureNotebookBridge(sandbox, options, startup, prepared.bridgeLauncher);
+		}
+		if (disableEditorHtmlSnapshots(options)) {
+			const directory =
+				sandbox.resolveProcessPath?.(HTML_SNAPSHOT_POLICY_DIR) ?? HTML_SNAPSHOT_POLICY_DIR;
+			startup.plan.start = disableHtmlAutoExport(directory, startup.plan.start);
 		}
 		const { pythonPath } = prepared;
 		if (pythonPath) {
@@ -2031,10 +2108,16 @@ export class SandboxProvisioner {
 		if (opts?.persistEdits === false)
 			return { critical: { status: 'not_required', reason: 'discard' }, workspace: skipped };
 		let source;
+		let workspaceGeneration: string | undefined;
 		try {
-			source =
-				opts?.publicationToken?.source ??
-				(await notebooks.getNotebook(projectId, notebookId)).source;
+			if (opts?.publicationToken) {
+				source = opts.publicationToken.source;
+				workspaceGeneration = opts.publicationToken.workspaceGeneration;
+			} else {
+				const notebook = await notebooks.getNotebook(projectId, notebookId);
+				source = notebook.source;
+				workspaceGeneration = notebook.meta.workspace_generation;
+			}
 		} catch (cause) {
 			return {
 				critical: { status: 'failed', code: 'SOURCE_UNAVAILABLE', retryable: true, cause },
@@ -2057,30 +2140,40 @@ export class SandboxProvisioner {
 				workspace: skipped,
 			};
 
+		const { htmlSnapshots } = notebooks;
 		const mountPath = workdir;
 		const listing = sharedWorkspaceListing(sandbox, mountPath);
 		const cacheKey = opts?.sandboxId
 			? JSON.stringify([projectId, notebookId, opts.sandboxId, mountPath, policy.entryNotebook])
 			: undefined;
 		const previous = cacheKey ? this.artifactCache.get(cacheKey) : undefined;
-		const fingerprints = cacheKey
-			? await probeSessionArtifacts(sandbox, mountPath, policy.entryNotebook)
-			: undefined;
+		const probe = () =>
+			probeSessionArtifacts(sandbox, mountPath, policy.entryNotebook, htmlSnapshots);
+		const fingerprints = cacheKey ? await probe() : undefined;
 		const reusable = fingerprints ? reusableSessionArtifacts(fingerprints, previous) : undefined;
 		const artifactPaths = sessionArtifactPaths(mountPath, policy.entryNotebook);
 		const hints =
 			fingerprints && reusable
 				? {
 						sizes: new Map(
-							Object.entries(fingerprints).flatMap(([field, value]) =>
-								value
-									? [[artifactPaths[field as keyof typeof artifactPaths], value.size] as const]
-									: [],
-							),
+							SESSION_ARTIFACT_FIELDS.flatMap((field) => {
+								const value = fingerprints[field];
+								return value ? [[artifactPaths[field], value.size] as const] : [];
+							}),
 						),
 						reusable,
 					}
 				: undefined;
+		const readArtifacts = (reuse?: typeof hints) =>
+			readSessionArtifacts(
+				sandbox,
+				mountPath,
+				listing,
+				policy.entryNotebook,
+				reuse,
+				true,
+				htmlSnapshots,
+			);
 		const cache = this.artifactCache;
 		let publicationDispatched = false;
 		// The optional workspace projection cannot mask a critical publication result.
@@ -2089,26 +2182,18 @@ export class SandboxProvisioner {
 				const token =
 					opts?.publicationToken ?? (await notebooks.beginSessionCapture(projectId, notebookId));
 				await opts?.assertOwnership?.();
-				let artifacts = await telemetry.time('artifact_read', () =>
-					readSessionArtifacts(sandbox, mountPath, listing, policy.entryNotebook, hints, true),
-				);
+				let artifacts = await telemetry.time('artifact_read', () => readArtifacts(hints));
 				let verified = fingerprints;
 				if (fingerprints && reusable && Object.keys(reusable).length > 0) {
-					verified = await probeSessionArtifacts(sandbox, mountPath, policy.entryNotebook);
+					verified = await probe();
 					if (!verified || !sameArtifactFingerprints(verified, fingerprints)) {
-						artifacts = await readSessionArtifacts(
-							sandbox,
-							mountPath,
-							listing,
-							policy.entryNotebook,
-							undefined,
-							true,
-						);
+						artifacts = await readArtifacts();
 						verified = undefined;
 					}
 				}
 				await opts?.onArtifactsRead?.();
-				for (const [artifact, content] of Object.entries(artifacts)) {
+				for (const artifact of SESSION_ARTIFACT_FIELDS) {
+					const content = artifacts[artifact];
 					if (content !== undefined) telemetry.bytes('artifact_bytes', content, artifact);
 				}
 				if (artifacts.code === undefined) {
@@ -2140,13 +2225,15 @@ export class SandboxProvisioner {
 					} satisfies CriticalCaptureResult;
 				}
 				if (cacheKey && verified)
-					await cache.remember(cacheKey, { fingerprints: verified, artifacts }).catch((error) => {
-						logOperationalError(
-							'session_capture_cache_failed',
-							{ operation: 'sandbox.capture_cache', notebook_id: notebookId },
-							error,
-						);
-					});
+					await cache
+						.remember(cacheKey, { fingerprints: verified, artifacts })
+						.catch((error: unknown) => {
+							logOperationalError(
+								'session_capture_cache_failed',
+								{ operation: 'sandbox.capture_cache', notebook_id: notebookId },
+								error,
+							);
+						});
 				return {
 					status: 'durable',
 					publication: result,
@@ -2165,10 +2252,13 @@ export class SandboxProvisioner {
 					listing,
 					policy.entryNotebook,
 					notebooks.workspace.limits,
+					htmlSnapshots,
+					workspaceGeneration,
 				);
 			},
 		});
-		const exceedsLimit = commit.status === 'rejected' && commit.reason?.reason === 'size_limit';
+		const exceedsLimit =
+			commit.status === 'rejected' && asRecord(commit.reason)?.reason === 'size_limit';
 		return {
 			critical:
 				commit.status === 'fulfilled'

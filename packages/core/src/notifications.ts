@@ -2,15 +2,7 @@ import { z } from 'zod';
 import { SupportDiagnosticsSchema, SupportRequestSchema } from './support';
 import type { SupportDiagnostics } from './support';
 import { ASSIGNABLE_ROLES, ROLES } from './constants';
-import type {
-	AlertDestinationId,
-	JobId,
-	NotebookId,
-	ProjectId,
-	RunId,
-	SessionId,
-	UserId,
-} from './ids';
+import type { AlertDestinationId, NotebookId, ProjectId, SessionId, UserId } from './ids';
 import type { AuthUser } from './ports/auth';
 import {
 	AlertDestinationIdSchema,
@@ -390,9 +382,9 @@ function jobRunContent(
 		},
 		data: {
 			...notebookData(input),
-			job_id: input.job.id as JobId,
+			job_id: input.job.id,
 			job_name: input.job.name,
-			run_id: input.run.run_id as RunId,
+			run_id: input.run.run_id,
 			status: input.run.status,
 			trigger: input.run.trigger,
 			attempt: input.run.attempt,
@@ -857,12 +849,18 @@ const NotificationEnvelopeSchema = z.object({
 	dedupe_key: z.string().min(1),
 });
 
-export const NotificationSchema = NotificationEnvelopeSchema.transform((value, context) => {
-	if (!Object.hasOwn(NOTIFICATION_KIND_REGISTRY, value.kind)) {
+function isNotificationKind(kind: string): kind is NotificationKind {
+	return Object.hasOwn(NOTIFICATION_KIND_REGISTRY, kind);
+}
+function validateNotification(
+	value: z.output<typeof NotificationEnvelopeSchema>,
+	context: z.RefinementCtx,
+): value is Notification {
+	if (!isNotificationKind(value.kind)) {
 		context.addIssue({ code: 'custom', path: ['kind'], message: 'Unknown notification kind' });
-		return z.NEVER;
+		return false;
 	}
-	const kind = value.kind as NotificationKind;
+	const kind = value.kind;
 	const definition = NOTIFICATION_KIND_REGISTRY[kind];
 	if (value.severity !== definition.severity) {
 		context.addIssue({
@@ -870,7 +868,7 @@ export const NotificationSchema = NotificationEnvelopeSchema.transform((value, c
 			path: ['severity'],
 			message: `Expected ${definition.severity} severity for ${kind}`,
 		});
-		return z.NEVER;
+		return false;
 	}
 	if (!Object.hasOwn(definition.render, value.audience)) {
 		context.addIssue({
@@ -878,18 +876,21 @@ export const NotificationSchema = NotificationEnvelopeSchema.transform((value, c
 			path: ['audience'],
 			message: `Unsupported ${value.audience} audience for ${kind}`,
 		});
-		return z.NEVER;
+		return false;
 	}
 	const data = definition.dataSchema.safeParse(value.data);
 	if (!data.success) {
 		for (const issue of data.error.issues) {
 			context.addIssue({ ...issue, path: ['data', ...issue.path] });
 		}
-		return z.NEVER;
+		return false;
 	}
-	const notification = { ...value, kind, data: data.data };
-	return notification as Notification;
-});
+	value.data = data.data;
+	return true;
+}
+export const NotificationSchema = NotificationEnvelopeSchema.transform((value, context) =>
+	validateNotification(value, context) ? value : z.NEVER,
+);
 
 export function recipientFromIdentity(
 	identity: Identity | null | undefined,
@@ -922,17 +923,21 @@ type DefinitionInput<T> = T extends { render: infer R }
 	? RendererInput<Extract<R[keyof R], Renderer>>
 	: never;
 
-export type NotificationRenderInput = {
+type RenderInputs = {
 	[K in NotificationKind]: { kind: K } & DefinitionInput<DefinitionFor<K>>;
-}[NotificationKind];
+};
+export type NotificationRenderInput = RenderInputs[NotificationKind];
+const renderDefinitions: {
+	[K in NotificationKind]: {
+		severity: DefinitionFor<K>['severity'];
+		render: Record<string, (input: RenderInputs[K]) => NotificationContent<unknown>>;
+	};
+} = NOTIFICATION_KIND_REGISTRY;
 
 export class NotificationRouter {
-	render(input: NotificationRenderInput): Notification[] {
-		const definition = NOTIFICATION_KIND_REGISTRY[input.kind];
-		const renderers = definition.render as Record<
-			string,
-			(input: NotificationRenderInput) => NotificationContent<unknown>
-		>;
+	render<K extends NotificationKind>(input: RenderInputs[K] & { kind: K }): Notification[] {
+		const definition = renderDefinitions[input.kind];
+		const renderers = definition.render;
 		return Object.entries(renderers).map(([audience, render]) => {
 			const content = render(input);
 			return NotificationSchema.parse({

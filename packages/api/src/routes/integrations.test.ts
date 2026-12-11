@@ -11,7 +11,7 @@ import {
 import type { IntegrationsStoreOptions, UserId } from '@marimo-hub/core';
 import type { MemoryBucket } from '@marimo-hub/core/testing';
 import { ACTOR, uid } from '@marimo-hub/core/testing';
-import type { Page } from '../pagination';
+
 import { createInitializedBucket, createTestApi, expectError, expectOk } from '../testing';
 import { trackedTestBudgets } from './integrations';
 
@@ -42,32 +42,35 @@ describe('Integrations routes', () => {
 	});
 
 	async function createProject() {
-		const data = await expectOk<{ id: string }>(
+		const data = await expectOk(
 			await request('POST', '/projects', { name: 'P', description: 'd' }),
+			'projects.create',
 			201,
 		);
 		return data.id;
 	}
 
 	async function createPg(pid: string, name = 'prod') {
-		return expectOk<{ id: string }>(
+		return expectOk(
 			await request('POST', `/projects/${pid}/integrations`, {
 				kind: 'postgres',
 				name,
 				config: PG_CONFIG,
 			}),
+			'integrations.project.create',
 			201,
 		);
 	}
 
 	it('lists kinds with serializable JSON Schemas and ui hints', async () => {
-		const kinds = await expectOk<Record<string, unknown>[]>(
+		const kinds = await expectOk(
 			await request('GET', '/integrations/kinds'),
+			'integrations.kinds.list',
 		);
 		// The shipped set is pinned by name in core's own registry test; what this
 		// one adds is that every registered kind survives the route's serialization.
 		expect(kinds.length).toBeGreaterThan(0);
-		expect(kinds.map((k) => String(k.kind)).sort((a, b) => a.localeCompare(b))).toEqual(
+		expect(kinds.map((k) => k.kind).sort((a, b) => a.localeCompare(b))).toEqual(
 			defaultRegistry()
 				.list()
 				.map((def) => def.kind)
@@ -88,8 +91,9 @@ describe('Integrations routes', () => {
 		const pid = await createProject();
 		const created = await createPg(pid);
 
-		const detail = await expectOk<Record<string, unknown>>(
+		const detail = await expectOk(
 			await request('GET', `/projects/${pid}/integrations/${created.id}`),
+			'integrations.project.get',
 		);
 		expect(detail).toMatchObject({
 			kind: 'postgres',
@@ -104,8 +108,9 @@ describe('Integrations routes', () => {
 		});
 		expect(JSON.stringify(detail)).not.toContain('sup3r-secret');
 
-		const events = await expectOk<Record<string, unknown>[]>(
+		const events = await expectOk(
 			await request('GET', `/projects/${pid}/events`),
+			'projects.audit.list',
 		);
 		expect(events.map((e) => e.event)).toContain('integration.create');
 		expect(JSON.stringify(events)).not.toContain('sup3r-secret');
@@ -143,11 +148,12 @@ describe('Integrations routes', () => {
 		const pid = await createProject();
 		const created = await createPg(pid);
 
-		const updated = await expectOk<Record<string, unknown>>(
+		const updated = await expectOk(
 			await request('PATCH', `/projects/${pid}/integrations/${created.id}`, {
 				config: { ...PG_CONFIG, host: 'db2.internal', password: { $secret: { set: true } } },
 				change_note: 'moved hosts',
 			}),
+			'integrations.project.update',
 		);
 		expect(updated).toMatchObject({
 			current_version: 2,
@@ -155,8 +161,9 @@ describe('Integrations routes', () => {
 			change_note: 'moved hosts',
 		});
 
-		const versions = await expectOk<{ items: { version: number }[]; next_cursor: string | null }>(
+		const versions = await expectOk(
 			await request('GET', `/projects/${pid}/integrations/${created.id}/versions`),
+			'integrations.project.versions',
 		);
 		expect(versions.items.map((v) => v.version)).toEqual([2, 1]);
 		expect(versions.next_cursor).toBeNull();
@@ -172,8 +179,9 @@ describe('Integrations routes', () => {
 			}),
 		);
 
-		const events = await expectOk<Record<string, unknown>[]>(
+		const events = await expectOk(
 			await request('GET', `/projects/${pid}/events`),
+			'projects.audit.list',
 		);
 		expect(events.map((event) => event.event)).toContain('integration.update');
 		expect(JSON.stringify(events)).not.toContain(replacement);
@@ -212,16 +220,18 @@ describe('Integrations routes', () => {
 				}),
 			);
 		}
-		const first = await expectOk<{ items: { version: number }[]; next_cursor: string | null }>(
+		const first = await expectOk(
 			await request('GET', `/projects/${pid}/integrations/${created.id}/versions?limit=2`),
+			'integrations.project.versions',
 		);
 		expect(first.items.map((v) => v.version)).toEqual([4, 3]);
 		expect(first.next_cursor).not.toBeNull();
-		const rest = await expectOk<{ items: { version: number }[]; next_cursor: string | null }>(
+		const rest = await expectOk(
 			await request(
 				'GET',
 				`/projects/${pid}/integrations/${created.id}/versions?limit=2&cursor=${encodeURIComponent(first.next_cursor ?? '')}`,
 			),
+			'integrations.project.versions',
 		);
 		expect(rest.items.map((v) => v.version)).toEqual([2, 1]);
 	});
@@ -253,8 +263,9 @@ describe('Integrations routes', () => {
 			),
 			412,
 		);
-		const fresh = await expectOk<{ updated_at: string }>(
+		const fresh = await expectOk(
 			await request('GET', `/projects/${pid}/integrations/${created.id}`),
+			'integrations.project.get',
 		);
 		await expectOk(
 			await request(
@@ -275,8 +286,9 @@ describe('Integrations routes', () => {
 			}),
 			412,
 		);
-		const fresh = await expectOk<{ updated_at: string }>(
+		const fresh = await expectOk(
 			await request('GET', `/projects/${pid}/integrations/${created.id}`),
+			'integrations.project.get',
 		);
 		await expectOk(
 			await request('DELETE', `/projects/${pid}/integrations/${created.id}`, undefined, {
@@ -289,11 +301,12 @@ describe('Integrations routes', () => {
 	it('enabled toggle and rename append no version', async () => {
 		const pid = await createProject();
 		const created = await createPg(pid);
-		const updated = await expectOk<Record<string, unknown>>(
+		const updated = await expectOk(
 			await request('PATCH', `/projects/${pid}/integrations/${created.id}`, {
 				enabled: false,
 				name: 'staging',
 			}),
+			'integrations.project.update',
 		);
 		expect(updated).toMatchObject({ enabled: false, name: 'staging', current_version: 1 });
 	});
@@ -332,9 +345,10 @@ describe('Integrations routes', () => {
 		const created = await createPg(pid);
 		await expectOk(await request('DELETE', `/projects/${pid}/integrations/${created.id}`));
 		await expectOk(await request('DELETE', `/projects/${pid}/integrations/${created.id}`));
-		expect(
-			await expectOk<Page<unknown>>(await request('GET', `/projects/${pid}/integrations`)),
-		).toEqual({ items: [], next_cursor: null });
+		expect(await expectOk(await request('GET', `/projects/${pid}/integrations`))).toEqual({
+			items: [],
+			next_cursor: null,
+		});
 		await expectError(await request('GET', `/projects/${pid}/integrations/${created.id}`), 404);
 	});
 
@@ -342,18 +356,20 @@ describe('Integrations routes', () => {
 		const pid = await createProject();
 		for (const name of ['alpha', 'bravo', 'charlie']) await createPg(pid, name);
 
-		const first = await expectOk<Page<{ id: string; scope: string }>>(
+		const first = await expectOk(
 			await request('GET', `/projects/${pid}/integrations?limit=2`),
+			'integrations.project.list',
 		);
 		expect(first.items).toHaveLength(2);
 		expect(first.items.every((entry) => entry.scope === 'project')).toBe(true);
 		expect(first.next_cursor).not.toBeNull();
 
-		const second = await expectOk<Page<{ id: string }>>(
+		const second = await expectOk(
 			await request(
 				'GET',
 				`/projects/${pid}/integrations?limit=2&cursor=${encodeURIComponent(first.next_cursor ?? '')}`,
 			),
+			'integrations.project.list',
 		);
 		expect(second.items).toHaveLength(1);
 		expect(second.next_cursor).toBeNull();
@@ -430,12 +446,13 @@ describe('Integrations routes', () => {
 			403,
 		);
 
-		const managed = await expectOk<{ id: string }>(
+		const managed = await expectOk(
 			await managerReq('POST', `/projects/${pid}/integrations`, {
 				kind: 'postgres',
 				name: 'managed',
 				config: PG_CONFIG,
 			}),
+			'integrations.project.create',
 			201,
 		);
 		await expectOk(
@@ -462,12 +479,13 @@ describe('Integrations routes', () => {
 			deps: { ...integrationsDeps(bucket), policy: { superAdmins: [god] } },
 		}).request;
 
-		const created = await expectOk<{ id: string }>(
+		const created = await expectOk(
 			await godReq('POST', `/projects/${pid}/integrations`, {
 				kind: 'postgres',
 				name: 'god-made',
 				config: PG_CONFIG,
 			}),
+			'integrations.project.create',
 			201,
 		);
 		await expectOk(await godReq('GET', `/projects/${pid}/integrations`));
@@ -535,9 +553,10 @@ describe('Integrations routes', () => {
 			}),
 			404,
 		);
-		expect(
-			await expectOk<Page<unknown>>(await request('GET', `/projects/${second}/integrations`)),
-		).toEqual({ items: [], next_cursor: null });
+		expect(await expectOk(await request('GET', `/projects/${second}/integrations`))).toEqual({
+			items: [],
+			next_cursor: null,
+		});
 	});
 
 	it('404s everywhere when the deployment has integrations disabled', async () => {
@@ -572,14 +591,10 @@ describe('Integrations routes', () => {
 	});
 
 	it('capabilities reflects whether integrations are wired', async () => {
-		const withIt = await expectOk<{ integrations: { available: boolean } }>(
-			await request('GET', '/capabilities'),
-		);
+		const withIt = await expectOk(await request('GET', '/capabilities'), 'capabilities');
 		expect(withIt.integrations.available).toBe(true);
 		const without = createTestApi({ bucket, userId: ACTOR }).request;
-		const caps = await expectOk<{ integrations: { available: boolean } }>(
-			await without('GET', '/capabilities'),
-		);
+		const caps = await expectOk(await without('GET', '/capabilities'), 'capabilities');
 		expect(caps.integrations.available).toBe(false);
 	});
 
@@ -635,10 +650,7 @@ describe('Integrations routes', () => {
 				storage: { scheme: 'catalog' },
 			},
 		});
-		const checks =
-			await expectOk<
-				{ id: string; label: string; ready: boolean; field: string; reason: string }[]
-			>(response);
+		const checks = await expectOk(response, 'integrations.project.query-readiness');
 
 		expect(checks).toEqual(
 			expect.arrayContaining([
@@ -833,11 +845,33 @@ describe('Org integrations routes', () => {
 		asUser = createTestApi({ bucket, userId: ACTOR, deps }).request;
 	});
 
-	async function createOrgPg(name = 'warehouse') {
-		return expectOk<{ id: string }>(
-			await asRoot('POST', '/org/integrations', { kind: 'postgres', name, config: PG_CONFIG }),
+	async function createProject(name = 'P') {
+		return expectOk(
+			await asUser('POST', '/projects', { name, description: 'd' }),
+			'projects.create',
 			201,
 		);
+	}
+
+	async function createOrgIntegration(
+		kind: string,
+		name: string,
+		config: Record<string, unknown>,
+		request = asRoot,
+	) {
+		return expectOk(
+			await request('POST', '/org/integrations', { kind, name, config }),
+			'integrations.org.create',
+			201,
+		);
+	}
+
+	function createOrgPg() {
+		return createOrgIntegration('postgres', 'warehouse', PG_CONFIG);
+	}
+
+	function inheritedSettingsUrl(pid: string, iid: string) {
+		return `/projects/${pid}/integrations/${iid}/inherited-settings`;
 	}
 
 	it('every org route requires super admin (403 for everyone else)', async () => {
@@ -875,8 +909,9 @@ describe('Org integrations routes', () => {
 	it('super admin CRUD round-trip: redaction, versions, ETag/If-Match, audit events', async () => {
 		const created = await createOrgPg();
 
-		const entries = await expectOk<Page<Record<string, unknown>>>(
+		const entries = await expectOk(
 			await asRoot('GET', '/org/integrations'),
+			'integrations.org.list',
 		);
 		expect(entries.items).toEqual([
 			expect.objectContaining({ id: created.id, name: 'warehouse', scope: 'org' }),
@@ -885,7 +920,7 @@ describe('Org integrations routes', () => {
 		const res = await asRoot('GET', `/org/integrations/${created.id}`);
 		const etag = res.headers.get('ETag');
 		expect(etag).toBeTruthy();
-		const detail = await expectOk<Record<string, unknown>>(res);
+		const detail = await expectOk(res, 'integrations.org.get');
 		expect(detail).toMatchObject({
 			kind: 'postgres',
 			scope: 'org',
@@ -893,13 +928,14 @@ describe('Org integrations routes', () => {
 		});
 		expect(JSON.stringify(detail)).not.toContain('sup3r-secret');
 
-		const updated = await expectOk<Record<string, unknown>>(
+		const updated = await expectOk(
 			await asRoot(
 				'PATCH',
 				`/org/integrations/${created.id}`,
 				{ config: { ...PG_CONFIG, host: 'db2.internal', password: { $secret: { set: true } } } },
 				{ 'If-Match': etag! },
 			),
+			'integrations.org.update',
 		);
 		expect(updated.current_version).toBe(2);
 		await expectError(
@@ -917,8 +953,9 @@ describe('Org integrations routes', () => {
 			412,
 		);
 
-		const versions = await expectOk<{ items: { version: number }[] }>(
+		const versions = await expectOk(
 			await asRoot('GET', `/org/integrations/${created.id}/versions`),
+			'integrations.org.versions',
 		);
 		expect(versions.items.map((v) => v.version)).toEqual([2, 1]);
 
@@ -938,17 +975,136 @@ describe('Org integrations routes', () => {
 		expect(JSON.stringify(events)).not.toContain('sup3r-secret');
 	});
 
+	it('exposes only active inherited agent settings to project managers', async () => {
+		const { id: pid } = await createProject();
+		const url = (iid: string) => inheritedSettingsUrl(pid, iid);
+		const skills = [{ name: 'analytics', content: '# Analytics' }];
+		const agent = await createOrgIntegration('agent_context', 'team', {
+			instructions: 'Use polars.',
+			skills,
+			opencode_json: '{}',
+			claude_settings_json: '{}',
+		});
+		await expectError(await asUser('GET', url('intg-0000000000000000')), 404);
+		expect(
+			await expectOk(await asUser('GET', url(agent.id)), 'integrations.project.inherited-settings'),
+		).toEqual({ kind: 'agent_context', instructions: 'Use polars.', skills });
+		const mcp = await createOrgIntegration('mcp_server', 'tools', {
+			url: 'https://internal.example/mcp',
+			bearer_token: 'private',
+			allowed_tools: [{ name: 'search' }],
+			send_user_identity: true,
+		});
+		expect(
+			await expectOk(await asUser('GET', url(mcp.id)), 'integrations.project.inherited-settings'),
+		).toEqual({
+			kind: 'mcp_server',
+			allowed_tools: [{ name: 'search' }],
+			send_user_identity: true,
+		});
+		await expectError(await asUser('GET', url((await createOrgPg()).id)), 404);
+		await expectOk(await asRoot('PATCH', `/org/integrations/${mcp.id}`, { enabled: false }));
+		await expectError(await asUser('GET', url(mcp.id)), 404);
+		const local = await expectOk(
+			await asUser('POST', `/projects/${pid}/integrations`, {
+				name: 'team',
+				kind: 'agent_context',
+				config: { instructions: 'Project override' },
+			}),
+			'integrations.project.create',
+			201,
+		);
+		await expectError(await asUser('GET', url(agent.id)), 404);
+		await expectError(await asUser('GET', url(local.id)), 404);
+		await expectOk(
+			await asUser('PATCH', `/projects/${pid}/integrations/${local.id}`, { enabled: false }),
+		);
+		await expectError(await asUser('GET', url(agent.id)), 404);
+		await expectOk(await asUser('DELETE', `/projects/${pid}/integrations/${local.id}`));
+		await expectOk(await asUser('GET', url(agent.id)));
+		await expectOk(await asRoot('DELETE', `/org/integrations/${agent.id}`));
+		await expectError(await asUser('GET', url(agent.id)), 404);
+	});
+
+	it('checks the manager role on the requested project before reading inherited settings', async () => {
+		const first = await createProject('First');
+		const second = await createProject('Second');
+		const member = uid('user_member');
+		const request = createTestApi({ bucket, userId: member, deps }).request;
+		const agent = await createOrgIntegration('agent_context', 'team', {});
+		const url = (pid: string) => inheritedSettingsUrl(pid, agent.id);
+		const read = vi.spyOn(deps.integrations, 'getInheritedAgentDetail');
+		await expectOk(
+			await asUser('POST', `/projects/${first.id}/members`, { user_id: member, role: 'manager' }),
+			201,
+		);
+		await expectError(await request('GET', url(second.id)), 403);
+		for (const role of ['viewer', 'editor']) {
+			const user = uid(`user_${role}`);
+			await expectOk(
+				await asUser('POST', `/projects/${first.id}/members`, { user_id: user, role }),
+				201,
+			);
+			await expectError(
+				await createTestApi({ bucket, userId: user, deps }).request('GET', url(first.id)),
+				403,
+			);
+		}
+		expect(read).not.toHaveBeenCalled();
+		expect(
+			await expectOk(
+				await request('GET', url(first.id)),
+				'integrations.project.inherited-settings',
+			),
+		).toEqual({ kind: 'agent_context' });
+	});
+
+	it('omits external MCP credential references without resolving them', async () => {
+		const resolve = vi.fn(async () => 'private');
+		const withVault = {
+			...deps,
+			...integrationsDeps(bucket, {
+				resolvers: [
+					{
+						backend: 'vault',
+						title: 'Vault',
+						locatorPlaceholder: 'path',
+						locatorHelp: 'Secret path',
+						resolve,
+					},
+				],
+			}),
+		};
+		const root = createTestApi({ bucket, userId: ROOT, deps: withVault }).request;
+		const user = createTestApi({ bucket, userId: ACTOR, deps: withVault }).request;
+		const project = await createProject();
+		const server = await createOrgIntegration(
+			'mcp_server',
+			'tools',
+			{
+				url: 'https://internal.example/mcp',
+				bearer_token: {
+					$secret: { kind: 'reference', backend: 'vault', locator: 'org/mcp#token' },
+				},
+			},
+			root,
+		);
+		expect(
+			await expectOk(
+				await user('GET', inheritedSettingsUrl(project.id, server.id)),
+				'integrations.project.inherited-settings',
+			),
+		).toEqual({ kind: 'mcp_server' });
+		expect(resolve).not.toHaveBeenCalled();
+	});
+
 	it('project listings inherit org instances; a same-name project one marks them shadowed', async () => {
 		await createOrgPg();
-		const pid = (
-			await expectOk<{ id: string }>(
-				await asUser('POST', '/projects', { name: 'P', description: 'd' }),
-				201,
-			)
-		).id;
+		const { id: pid } = await createProject();
 
-		let page = await expectOk<Page<Record<string, unknown>>>(
+		let page = await expectOk(
 			await asUser('GET', `/projects/${pid}/integrations`),
+			'integrations.project.list',
 		);
 		let entries = page.items;
 		expect(entries).toEqual([expect.objectContaining({ name: 'warehouse', scope: 'org' })]);
@@ -962,8 +1118,9 @@ describe('Org integrations routes', () => {
 			}),
 			201,
 		);
-		page = await expectOk<Page<Record<string, unknown>>>(
+		page = await expectOk(
 			await asUser('GET', `/projects/${pid}/integrations`),
+			'integrations.project.list',
 		);
 		entries = page.items;
 		expect(entries.map((e) => ({ scope: e.scope, shadowed: e.shadowed }))).toEqual([
@@ -971,7 +1128,7 @@ describe('Org integrations routes', () => {
 			{ scope: 'org', shadowed: true },
 		]);
 		// The inherited entry is read-only through project routes.
-		const orgId = String(entries[1]?.id);
+		const orgId = entries[1].id;
 		await expectError(await asUser('GET', `/projects/${pid}/integrations/${orgId}`), 404);
 		await expectError(
 			await asUser('PATCH', `/projects/${pid}/integrations/${orgId}`, { enabled: false }),
@@ -983,8 +1140,9 @@ describe('Org integrations routes', () => {
 		expect(await expectOk(await asRoot('GET', `/org/integrations/${orgId}`))).toMatchObject({
 			name: 'warehouse',
 		});
-		const events = await expectOk<Record<string, unknown>[]>(
+		const events = await expectOk(
 			await asUser('GET', `/projects/${pid}/events`),
+			'projects.audit.list',
 		);
 		expect(events.map((e) => e.event)).not.toContain('integration.delete');
 	});
@@ -1021,20 +1179,22 @@ describe('Integration copy route', () => {
 		asOwner = createTestApi({ bucket, userId: ACTOR, deps }).request;
 		const createProject = async (name: string) =>
 			(
-				await expectOk<{ id: string }>(
+				await expectOk(
 					await asOwner('POST', '/projects', { name, description: 'd' }),
+					'projects.create',
 					201,
 				)
 			).id;
 		sourcePid = await createProject('source');
 		targetPid = await createProject('target');
 		sourceIid = (
-			await expectOk<{ id: string }>(
+			await expectOk(
 				await asOwner('POST', `/projects/${sourcePid}/integrations`, {
 					kind: 'postgres',
 					name: 'prod',
 					config: PG_CONFIG,
 				}),
+				'integrations.project.create',
 				201,
 			)
 		).id;
@@ -1057,8 +1217,9 @@ describe('Integration copy route', () => {
 			);
 		}
 		const asManager = createTestApi({ bucket, userId: MANAGER, deps }).request;
-		const detail = await expectOk<Record<string, unknown>>(
+		const detail = await expectOk(
 			await asManager('POST', `/projects/${targetPid}/integrations/copy`, copyBody()),
+			'integrations.project.copy',
 			201,
 		);
 		expect(detail).toMatchObject({
@@ -1070,8 +1231,9 @@ describe('Integration copy route', () => {
 		expect(detail.id).not.toBe(sourceIid);
 		expect(JSON.stringify(detail)).not.toContain('sup3r-secret');
 
-		const events = await expectOk<Record<string, unknown>[]>(
+		const events = await expectOk(
 			await asManager('GET', `/projects/${targetPid}/events`),
+			'projects.audit.list',
 		);
 		const copied = events.find((e) => e.event === 'integration.copy');
 		expect(copied).toMatchObject({
@@ -1158,12 +1320,13 @@ describe('Integration copy route', () => {
 			await asOwner('POST', `/projects/${targetPid}/integrations/copy`, copyBody()),
 			422,
 		);
-		const renamed = await expectOk<Record<string, unknown>>(
+		const renamed = await expectOk(
 			await asOwner(
 				'POST',
 				`/projects/${targetPid}/integrations/copy`,
 				copyBody({ name: 'prod-copy' }),
 			),
+			'integrations.project.copy',
 			201,
 		);
 		expect(renamed.name).toBe('prod-copy');

@@ -55,11 +55,11 @@ export class AppPoolService {
 	readonly namespace: AppPoolNamespace;
 
 	constructor(
-		private bucket: Bucket,
-		private sessions: SessionService,
+		private readonly bucket: Bucket,
+		private readonly sessions: SessionService,
 		policy: AppPoolPolicy = DEFAULT_APP_POOL_POLICY,
-		private metrics: Metrics = noopMetrics,
-		private now: () => number = Date.now,
+		private readonly metrics: Metrics = noopMetrics,
+		private readonly now: () => number = Date.now,
 		namespace: AppPoolNamespace = 'authenticated',
 	) {
 		this.namespace = namespace;

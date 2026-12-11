@@ -2,6 +2,7 @@ import { PanelLeft, Plus, ShieldCheck } from 'lucide-react';
 import { Navigate, useParams } from 'react-router-dom';
 import { Button, ConfirmDialog } from '@/components/ui';
 import { PageTitle } from '@/components/ui/PageTitle';
+import { useRateMessage } from '@/api/conversations';
 import { ChatMessages } from './ChatMessages';
 import { ChatEmptyState } from './ChatEmptyState';
 import { ContinuationControls } from './ContinuationControls';
@@ -16,11 +17,17 @@ import { useProjectChatController } from './useProjectChatController';
 
 function ProjectChat({ pid }: { pid: string }) {
 	const c = useProjectChatController(pid);
+	const rate = useRateMessage(pid);
+	const cid = c.cid;
 	if (c.capabilities && !c.capabilities.chat.available)
 		return <Navigate to={`/projects/${encodeURIComponent(pid)}`} replace />;
 	const composerElement = (
 		<ChatComposer
 			home={c.home}
+			attachments={c.attachments}
+			reading={c.reading}
+			addFiles={(files) => void c.addFiles(files)}
+			removeFile={c.removeFile}
 			onToggleNotebook={() => void c.openPane()}
 			notebookOpen={c.paneOpen && !c.inspect}
 			notebookDisabled={c.creating || Boolean(c.cid && (c.detail.isPending || c.detail.isError))}
@@ -144,6 +151,12 @@ function ProjectChat({ pid }: { pid: string }) {
 								>
 									<ChatMessages
 										messages={c.messages}
+										onRate={
+											cid && c.capabilities?.chat.feedback !== false
+												? (mid, rating) => rate.mutate({ cid, mid, rating })
+												: undefined
+										}
+										ratingDisabled={c.busy || rate.isPending}
 										onReuse={(text) => c.pickPrompt(text)}
 										canReuse={!c.draft}
 										onDecide={c.decidePermission}
@@ -173,7 +186,14 @@ function ProjectChat({ pid }: { pid: string }) {
 												{c.queue.map((item, index) => (
 													<li key={item.id} className="flex items-start justify-between gap-3">
 														<span className="min-w-0 whitespace-pre-wrap break-words">
-															{item.text}
+															{item.draft.text}
+															{item.draft.attachments.length > 0 && (
+																<small className="block text-muted-foreground">
+																	{item.draft.attachments
+																		.map((file) => file.upload.name)
+																		.join(', ')}
+																</small>
+															)}
 														</span>
 														<Button
 															variant="ghost"

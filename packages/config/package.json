@@ -11,6 +11,7 @@
 		".": "./src/index.ts",
 		"./app-pool": "./src/appPool.ts",
 		"./compute-profiles": "./src/computeProfiles.ts",
+		"./session-defaults": "./src/sessionDefaults.ts",
 		"./sandbox-auth": "./src/sandboxAuth.ts",
 		"./spec": "./src/spec.ts",
 		"./package.json": "./package.json",
@@ -23,10 +24,11 @@
 		"test": "vp run test:vitest",
 		"check": "vp check",
 		"docs:generate": "UPDATE_CONFIG_DOCS=1 vp test configDocs",
-		"typecheck": "tsc --noEmit"
+		"typecheck": "tsrs --noEmit"
 	},
 	"dependencies": {
 		"@ai-sdk/amazon-bedrock": "catalog:",
+		"@ai-sdk/openai": "catalog:",
 		"@ai-sdk/openai-compatible": "catalog:",
 		"@aws-sdk/credential-provider-node": "catalog:",
 		"@marimo-hub/api": "workspace:*",

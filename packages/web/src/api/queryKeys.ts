@@ -38,6 +38,8 @@ export const projectKeys = {
 	integrations: (projectId: string) => [...projectKeys.all, 'integrations', projectId] as const,
 	integration: (projectId: string, integrationId: string) =>
 		[...projectKeys.all, 'integrations', projectId, integrationId] as const,
+	inheritedSettings: (pid: string, iid: string) =>
+		[...projectKeys.integration(pid, iid), 'inherited-settings'] as const,
 };
 
 export const browseKeys = {
@@ -137,6 +139,8 @@ export const jobKeys = {
 		[...jobKeys.all, 'run-html', { projectId, notebookId, jobId, runId }] as const,
 	runLogs: (projectId: string, notebookId: string, jobId: string, runId: string) =>
 		[...jobKeys.all, 'run-logs', { projectId, notebookId, jobId, runId }] as const,
+	runFollow: (projectId: string, notebookId: string, jobId: string, runId: string) =>
+		[...jobKeys.all, 'run-follow', { projectId, notebookId, jobId, runId }] as const,
 };
 
 export const previewKeys = {

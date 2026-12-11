@@ -1,12 +1,14 @@
+import { createJobExecutionApp } from './jobs/jobExecution';
 import { createAppJobsApp } from './jobs/appJobs';
 import { APP_JOBS_PATH } from './jobs/appJobsEndpoint';
+import { createRunFollowApp, RUN_FOLLOW_PATH } from './jobs/follow';
 import { requestMemoMiddleware } from './requestMemo';
 import notebookMovesApp from './routes/notebookMoves';
 import searchApp from './routes/search';
 import conversationsApp from './routes/conversations';
 import { WORKSPACE_LIMITS } from '@marimo-hub/core/remote-workspace';
 import { MAX_FOLDER_IMPORT_ARCHIVE_BYTES } from '@marimo-hub/core/workspace-ignore';
-import type { MiddlewareHandler } from 'hono';
+import type { Context, MiddlewareHandler } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { conditionalJsonEtag } from './etag';
 import { HTTPException } from 'hono/http-exception';
@@ -24,6 +26,7 @@ import {
 	ProjectId,
 	sleep,
 	SubdomainExposure,
+	PUBLISH_REQUEST_API_PATH,
 	UnavailableError,
 } from '@marimo-hub/core';
 import type { ApiDeps, HonoEnv, ResolvedApiDeps } from './context';
@@ -33,12 +36,14 @@ import migrationsApp from './routes/migrations';
 import policyAnalyzerApp from './routes/policyAnalyzer';
 import { createAiProxy } from './routes/ai';
 import { createWifCredentials, WIF_CREDENTIALS_PREFIX } from './routes/wifCredentials';
+import { createGitHubTokenRoute, GITHUB_TOKEN_PREFIX } from './routes/githubToken';
 import eventsApp from './routes/events';
 import gitSyncApp from './routes/gitSync';
 import notebooksApp from './routes/notebooks';
 import previewsApp from './routes/previews';
 import thumbnailsApp from './routes/thumbnails';
 import changeRequestsApp from './routes/changeRequests';
+import publishRequestsApp, { createSandboxPublishRequestsApp } from './routes/publishRequests';
 import workingBranchesApp from './routes/workingBranches';
 import projectsApp from './routes/projects';
 import projectAlertsApp from './routes/projectAlerts';
@@ -109,6 +114,7 @@ const OPENAPI_DOC = {
 
 /** The versioned API mount. Health and auth routes live outside it, unversioned. */
 const API_PREFIX = '/api/v1';
+type ApiContext = Context<HonoEnv, `${typeof API_PREFIX}/*`>;
 
 function isDeepLinkPath(path: string): boolean {
 	return (
@@ -167,9 +173,9 @@ export function resolveApiDeps(rawDeps: ApiDeps): ResolvedApiDeps {
 	if (
 		rawDeps.workspaceLimits &&
 		serviceLimits &&
-		Object.entries(serviceLimits).some(
-			([key, value]) => rawDeps.workspaceLimits![key as keyof typeof serviceLimits] !== value,
-		)
+		(rawDeps.workspaceLimits.maxFiles !== serviceLimits.maxFiles ||
+			rawDeps.workspaceLimits.maxFileBytes !== serviceLimits.maxFileBytes ||
+			rawDeps.workspaceLimits.maxTotalBytes !== serviceLimits.maxTotalBytes)
 	) {
 		throw new Error('API workspace limits must match the notebook service limits');
 	}
@@ -269,9 +275,9 @@ export function createApi(rawDeps: ApiDeps) {
 					...requestResourceContext(c.req.path),
 					error: errorMetadata(err),
 				});
-				return fail(c, code, internalErrorMessage(c.get('requestId')), res.status);
+				return fail(c, code, internalErrorMessage(c.get('requestId')), err.status);
 			}
-			return fail(c, code, err.message || res.statusText || 'Request failed', res.status);
+			return fail(c, code, err.message || res.statusText || 'Request failed', err.status);
 		}
 		if (err instanceof DomainError) {
 			if (err.status >= 500) {
@@ -380,7 +386,7 @@ export function createApi(rawDeps: ApiDeps) {
 				413,
 			),
 	});
-	app.use(`${API_PREFIX}/*`, (c, next) => {
+	app.use(`${API_PREFIX}/*`, (c: ApiContext, next) => {
 		if (c.req.method === 'PUT' && /\/uploads\/[^/]+\/parts\/[^/]+$/.test(c.req.path))
 			return uploadPartBodyLimit(c, next);
 		if (c.req.method === 'POST' && /\/projects\/[^/]+\/notebook-imports$/.test(c.req.path))
@@ -503,13 +509,19 @@ export function createApi(rawDeps: ApiDeps) {
 	app.route('/', createOidcDiscovery(deps));
 	app.route('/', createMcpApp(deps));
 	app.route('/api/host/v1', createHostApp(deps));
+	app.route(PUBLISH_REQUEST_API_PATH, createSandboxPublishRequestsApp(deps));
 	app.route(APP_JOBS_PATH, createAppJobsApp(deps));
+	// The follow view of a live run calls this from an opaque-origin frame with a
+	// run-scoped token, so it also mounts outside the cookie-auth and CSRF guards.
+	app.route(RUN_FOLLOW_PATH, createRunFollowApp(deps));
+	app.route('/api/job-execution/v1', createJobExecutionApp(deps));
 
 	// Managed-AI proxy. Notebook kernels call it server-to-server with a minted
 	// session token (no app cookie), so it mounts OUTSIDE the `/api/v1/*` cookie-auth
 	// + CSRF guards and authenticates by the token alone (404s when AI is unconfigured).
 	app.route(AI_PROXY_PREFIX, createAiProxy());
 	app.route(WIF_CREDENTIALS_PREFIX, createWifCredentials());
+	app.route(GITHUB_TOKEN_PREFIX, createGitHubTokenRoute());
 
 	// External git push-sync (e.g. a CI workflow). Authenticates with a
 	// notebook-scoped bearer token, not the browser cookie, so it lives outside the
@@ -568,7 +580,7 @@ export function createApi(rawDeps: ApiDeps) {
 	// (non-browser callers — the generated client, server-to-server, the CLI) are
 	// allowed, so this never breaks programmatic use. Safe methods
 	// (GET/HEAD/OPTIONS) are exempt.
-	app.use(`${API_PREFIX}/*`, async (c, next) => {
+	app.use(`${API_PREFIX}/*`, async (c: ApiContext, next) => {
 		const method = c.req.method;
 		if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return next();
 
@@ -606,7 +618,7 @@ export function createApi(rawDeps: ApiDeps) {
 	});
 
 	// AuthN: reject unauthenticated /api/v1/* requests.
-	app.use(`${API_PREFIX}/*`, async (c, next) => {
+	app.use(`${API_PREFIX}/*`, async (c: ApiContext, next) => {
 		const user = await deps.authenticator.authenticate(c.req.raw);
 		if (!user) {
 			return fail(c, 'UNAUTHORIZED', 'Authentication required', 401);
@@ -639,7 +651,7 @@ export function createApi(rawDeps: ApiDeps) {
 	});
 
 	const conditionalGet = conditionalJsonEtag();
-	app.use(`${API_PREFIX}/*`, (c, next) =>
+	app.use(`${API_PREFIX}/*`, (c: ApiContext, next) =>
 		c.req.path.endsWith('/browse/objects/content') ||
 		isDeepLinkPath(c.req.path) ||
 		// The chat reconnect stream is served as SSE; hashing it would buffer the body.
@@ -657,6 +669,15 @@ export function createApi(rawDeps: ApiDeps) {
 		}
 	});
 
+	mountDocumentedRoutes(app);
+
+	// OpenAPI spec.
+	app.doc(`${API_PREFIX}/doc`, OPENAPI_DOC);
+
+	return app;
+}
+
+function mountDocumentedRoutes(app: ReturnType<typeof createApp>) {
 	// Mount resource routers.
 	app.route(API_PREFIX, systemApp);
 	app.route(API_PREFIX, supportApp);
@@ -675,6 +696,7 @@ export function createApi(rawDeps: ApiDeps) {
 	app.route(API_PREFIX, previewsApp);
 	app.route(API_PREFIX, appsApp);
 	app.route(API_PREFIX, changeRequestsApp);
+	app.route(API_PREFIX, publishRequestsApp);
 	app.route(API_PREFIX, workingBranchesApp);
 	app.route(API_PREFIX, sessionsApp);
 	app.route(API_PREFIX, jobsApp);
@@ -701,21 +723,18 @@ export function createApi(rawDeps: ApiDeps) {
 			'Hub personal access token (`mhub_pat_…`), configured service-account token (`mhub_sa_…`), ' +
 			'or a trusted external OIDC access token when enabled. Bearer credentials cannot manage personal tokens.',
 	});
+}
 
-	// OpenAPI spec.
-	app.doc(`${API_PREFIX}/doc`, OPENAPI_DOC);
-
+export function createDocumentedApi() {
+	const app = createApp();
+	app.route(API_PREFIX, themeApp);
+	app.route('/', webManifestApp);
+	app.route('/api/sync/git/v1', gitSyncApp);
+	app.route('/api/cli/v1', cliTokenApp);
+	mountDocumentedRoutes(app);
 	return app;
 }
 
-/**
- * Produce the OpenAPI 3.1 document without a running server. Used by
- * @marimo-hub/client codegen. The document is derived purely from route
- * definitions, so stub deps suffice — only the groups `createApi` reads at wiring
- * time (`sandbox`, `policy`) need to be present.
- */
 export function generateOpenApiDocument(): Record<string, unknown> {
-	const app = createApi({ sandbox: {}, policy: {} } as ApiDeps);
-	// oxlint-disable-next-line anti-slop/no-chained-type-assertions -- generated OpenAPI is JSON object data
-	return app.getOpenAPI31Document(OPENAPI_DOC) as unknown as Record<string, unknown>;
+	return { ...createDocumentedApi().getOpenAPI31Document(OPENAPI_DOC) };
 }

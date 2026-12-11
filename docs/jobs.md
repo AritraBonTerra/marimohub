@@ -4,13 +4,8 @@ description: Run notebooks headlessly on a cron schedule or on demand, with a du
 
 # Notebook jobs
 
-A **job** runs a notebook to completion without a browser — on a cron schedule,
-or on demand from the UI, API, or CLI — and keeps a durable **run history** with
-the rendered outputs. marimo's deterministic DAG execution makes a notebook a
-good batch unit: a run executes `marimo export html` against saved notebook
-source and stores the result beside the run record. Editing, apps, and
-version history are untouched: a run never writes anything back to the
-notebook.
+A **job** runs saved notebook source on a schedule or on demand from the UI, API,
+or CLI. Each run stores its status and rendered output separately from the notebook.
 
 ## Enabling jobs
 
@@ -38,7 +33,7 @@ Existing `notebook.write` credentials retain editor execution without a separate
 Signed-in consumers still need current source access and the job's execution opt-in.
 
 Shared summaries include run/source identity, status, triggerer, timestamps, tags,
-and completed parameters. Active parameters, diagnostics, and rendered output stay
+metadata, and completed parameters. Active parameters, diagnostics, and rendered output stay
 restricted to the triggerer and editors. Raw logs remain editor-only.
 
 Every request checks current project and notebook access. Disabling sharing restricts
@@ -103,7 +98,7 @@ complete app.
   captured stdout/stderr live under the run only. They are **not** notebook
   versions and never advance the notebook's head.
 - **Parameters reach the notebook as `mo.cli_args()`.** Each `key=value`
-  becomes `--key value` after `--` on the export command, so
+  becomes `--key value` after `--` on the run command, so
   `mo.cli_args().get("region")` reads it. Values are strings and are never
   shell-interpolated. A manual run can override the job's stored parameters
   for that run only. Parameters are visible to project members who can read the
@@ -153,17 +148,60 @@ complete app.
   duration), attributed to the manual triggerer or to `system` for scheduled
   runs.
 
+## Follow a run while it executes
+
+With `MARIMOHUB_JOBS_LIVE_RUNS=on`, a `running` run on the **Jobs** page shows
+each cell's output as the cell finishes. When the run ends, the page shows the
+stored output.
+
+The run executes under a marimo server on the sandbox's loopback interface. The
+notebook still runs once, reads its parameters from `mo.cli_args()`, and stores
+the same HTML output and logs.
+
+Requirements:
+
+- `MARIMOHUB_AUTH_SESSION_SECRET`.
+- A compute backend that can reattach to a running sandbox. Cloudflare cannot.
+- A sandbox image whose marimo serves the host protocol.
+
+Without a suitable backend or image, the run uses `marimo export html` and
+cannot be followed.
+
+A live run differs from other runs:
+
+- A cell that reads standard input fails with `EOFError`. Other runs wait for
+  the timeout.
+- A notebook that ends its own Python process fails with exit status 2 and no
+  output. Other runs wait for the timeout.
+- With `MARIMOHUB_COMPUTE_ASSET_URL` set, the stored output loads the marimo
+  frontend from that origin. Keep staged versions while you retain run outputs.
+  See [Shared marimo assets](./marimo-assets.md).
+
+Limits of the live view:
+
+- It is read-only. Table search, pagination, and other kernel calls do not work.
+- The live HTML includes notebook source. Console output is available to editors on the
+  **Logs** tab after the run ends.
+- Outputs over 4 MiB, and outputs that reference kernel-served files, appear
+  only in the stored output.
+- Each open view runs one sandbox command per event batch. An API
+  replica serves at most eight views of a run.
+
+Following requires access to the run’s output. The view expires at the earliest of one hour,
+the run deadline, or the caller’s credential or entitlement expiry. Before sending more
+events, the hub rechecks access, including PAT revocation, if 10 seconds have elapsed.
+
 ## Run states
 
 | Status         | Meaning                                                                                |
 | -------------- | -------------------------------------------------------------------------------------- |
 | `queued`       | Waiting for the scheduler to dispatch it (or for a retry's backoff to elapse).         |
 | `provisioning` | A sandbox is being created and loaded.                                                 |
-| `running`      | `marimo export html` is executing.                                                     |
+| `running`      | The notebook is executing.                                                             |
 | `succeeded`    | Every cell ran; the rendered output is available.                                      |
 | `failed`       | A cell raised, the export could not run, or the sandbox could not be prepared.         |
 | `timed_out`    | The run exceeded its timeout and was reclaimed.                                        |
-| `cancelled`    | Cancelled by an editor; its sandbox was destroyed.                                     |
+| `cancelled`    | Stopped by its triggerer or an editor. Sandbox cleanup can still be pending.           |
 | `skipped`      | A scheduled fire declined because the previous run was still active (`forbid` policy). |
 
 When a cell raises, marimo still writes the rendered HTML, so a `failed` run
@@ -234,9 +272,11 @@ for the intended notebooks before using this configuration in production.
 | See job definitions               | Yes                               | Yes                          |
 | See run history                   | Own runs, or shared history       | Yes                          |
 | Open rendered output              | Own runs                          | Yes                          |
+| Follow a running run              | Own runs                          | Yes                          |
 | Create, configure, or delete jobs | No                                | Yes                          |
 | Trigger a run                     | With `consumer_execution` enabled | Yes                          |
-| Cancel a run or read raw logs     | No                                | Yes                          |
+| Stop a run                        | Own runs, with current access     | Yes                          |
+| Read raw logs                     | No                                | Yes                          |
 
 All access requires current project and notebook authorization.
 Raw logs can contain environment values and tracebacks.
@@ -265,9 +305,9 @@ See [MCP jobs](./mcp.md#run-and-schedule-jobs) for inputs and examples.
 
 ## API
 
-All routes are under `/api/v1/projects/{pid}/notebooks/{nid}/jobs` and use the
-standard envelope. Job creation and manual run triggers accept an
-`Idempotency-Key`.
+The paths below are relative to `/api/v1/projects/{pid}/notebooks/{nid}/jobs`.
+HTML and logs return raw content on success. Other responses use the standard envelope.
+Job creation and manual triggers accept an `Idempotency-Key`.
 
 | Method   | Path                       | Notes                                                    |
 | -------- | -------------------------- | -------------------------------------------------------- |
@@ -281,9 +321,81 @@ standard envelope. Job creation and manual run triggers accept an
 | `GET`    | `/{jid}/runs/{rid}`        | One run.                                                 |
 | `POST`   | `/{jid}/runs/{rid}/cancel` | Cancel (runs are history; never deleted individually).   |
 | `GET`    | `/{jid}/runs/{rid}/html`   | Rendered output, raw `text/html`.                        |
+| `POST`   | `/{jid}/runs/{rid}/follow` | Live view of a running run; see below.                   |
 | `GET`    | `/{jid}/runs/{rid}/logs`   | Captured logs, raw `text/plain`, editor-only.            |
 
-The CLI exposes the same operations under `jobs …`.
+The CLI exposes the same operations under `jobs …`, except `follow`.
+
+`follow` returns `{ html, expires_at }` for a `running` run with `live: true`.
+The HTML embeds a credential for the caller and the run. Show it in a frame with
+`sandbox="allow-scripts"`, and request a new view before `expires_at`. Any other
+run answers 409 with code `RUN_NOT_FOLLOWABLE`. So does a live run in its first
+seconds; retry while it is running.
+
+## Run metadata
+
+Triggers accept optional `metadata`, separate from immutable tags and execution parameters.
+It is a flat map of strings, finite numbers, and booleans with these limits:
+
+- 32 entries and 8,192 UTF-8 bytes per serialized map or patch.
+- Keys match `[a-zA-Z][a-zA-Z0-9_.-]{0,63}`.
+- String values contain at most 2,048 characters.
+
+Metadata follows the job's history policy, including shared history. Keep credentials and private diagnostics out of it.
+External result references grant no access to their destination.
+
+Set `MARIMOHUB_APP_BASE_URL` to a hub URL reachable from the sandbox to enable execution updates.
+The platform installs the bundled client in the job’s Python environment before export.
+It supplies a credential limited to the current run and attempt.
+The credential remains valid until the execution deadline. Client installation failure stops the job before export.
+
+```python
+from marimohub.jobs import Run
+
+run = Run()
+run.patch_metadata({"rows": 120, "report": "s3://reports/result.json"})
+run.patch_metadata({"obsolete_field": None})
+```
+
+Patches merge keys. `None` deletes a key. Concurrent updates preserve independent keys. The last committed patch wins for each shared key.
+The server checks the merged map against the same limits.
+Finish updates before the notebook exits: terminal runs and expired deadlines reject writes.
+Retries inherit the original initial metadata and parameters, without computed results from the previous attempt.
+
+## Cooperative stop
+
+Editors can stop any run. With current source access, users can stop their own runs
+even after consumer execution is disabled. Scoped credentials need `job.trigger` or
+`notebook.write` to stop a run.
+Call `jobs.stop(job_id, run_id, grace_seconds=30)`, or send `grace_seconds` to the REST cancel operation.
+Grace accepts integers from 1 through 300, capped by the execution deadline.
+Without grace, cancellation is immediate. Queued and provisioning runs always cancel immediately.
+
+During grace, the run stays active and exposes `stop_request`. Application code can save partial results before it acknowledges the stop:
+
+```python
+from marimohub.jobs import Run
+
+run = Run()
+for batch in batches:
+    process(batch)
+    if run.get_run().get("stop_request"):
+        reference = save_partial_results()  # Application-defined external write.
+        run.patch_metadata({"report": reference, "saved": True})
+        run.acknowledge_stop()
+        break
+```
+
+Only the application can promise “Stop and keep results” and report save success. Cancellation or acknowledgement does not prove a successful save.
+A failed or expired flush must not produce a success message.
+
+- Repeated requests retain the first deadline. An immediate cancellation can end grace early.
+- If completion commits first, its result remains unchanged. Otherwise, completion, failure, or timeout resolves to cancellation without retry.
+- Acknowledgement preserves committed metadata and rejects later updates. Repeated acknowledgements return the terminal result.
+
+The runner polls once per second and reclaims the sandbox after acknowledgement or deadline expiry.
+After a restart, maintenance resumes cleanup on its next tick and retries failed destruction.
+The execution timeout remains the bound during a hub outage.
 
 ## Configuration
 

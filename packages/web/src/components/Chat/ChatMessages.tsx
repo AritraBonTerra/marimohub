@@ -1,9 +1,18 @@
 import { useId, useState } from 'react';
-import { Check, ChevronRight, Copy, LoaderCircle, Pencil } from 'lucide-react';
-import type { ChatUIMessage } from '@/api/conversations';
+import {
+	Check,
+	ChevronRight,
+	Copy,
+	LoaderCircle,
+	Pencil,
+	ThumbsUp,
+	ThumbsDown,
+} from 'lucide-react';
+import type { ChatRating, ChatUIMessage } from '@/api/conversations';
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { formatAbsolute } from '@/lib/time';
 import { cn } from '@/lib/utils';
+import { AttachmentPreview } from './AttachmentPreview';
 import { AssistantMessage } from './AssistantMessage';
 import { ToolActivity } from './ToolActivity';
 import { messageBlocks } from './toolActivityModel';
@@ -106,16 +115,24 @@ function AssistantReply({ message, ...activity }: ActivityProps & { message: Cha
 	);
 }
 
+type RatingProps = {
+	onRate?: (mid: string, rating: ChatRating | null) => void;
+	ratingDisabled?: boolean;
+};
+
 function Message({
+	onRate,
+	ratingDisabled,
 	message,
 	onReuse,
 	canReuse,
 	...activity
-}: ActivityProps & {
-	message: ChatUIMessage;
-	onReuse?: (text: string) => void;
-	canReuse: boolean;
-}) {
+}: ActivityProps &
+	RatingProps & {
+		message: ChatUIMessage;
+		onReuse?: (text: string) => void;
+		canReuse: boolean;
+	}) {
 	const { copied, copy } = useCopyToClipboard();
 	const text = messageText(message);
 	const user = message.role === 'user';
@@ -130,16 +147,33 @@ function Message({
 		>
 			{user ? (
 				<div className="max-w-[90%] whitespace-pre-wrap [overflow-wrap:anywhere] rounded-3xl rounded-br-lg bg-blue-50 px-4 py-2.5 text-sm leading-6 text-blue-950 dark:bg-blue-400/15 dark:text-blue-100 sm:max-w-[85%]">
+					{message.parts.some((part) => part.type === 'file') && (
+						<div className="flex flex-wrap gap-2">
+							{message.parts.map(
+								(part, index) =>
+									part.type === 'file' && (
+										<AttachmentPreview
+											key={message.metadata?.attachments?.[index]?.id ?? part.url}
+											name={part.filename ?? 'Attachment'}
+											mediaType={part.mediaType}
+											url={part.url}
+											size={message.metadata?.attachments?.[index]?.size}
+										/>
+									),
+							)}
+						</div>
+					)}
 					{text}
 				</div>
 			) : (
 				<AssistantReply message={message} {...activity} />
 			)}
-			{text ? (
+			{text || (!user && onRate) ? (
 				<div
 					className={cn(
 						'mt-1 flex min-h-8 items-center gap-1 text-muted-foreground transition-opacity group-focus-within/message:opacity-100 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/message:opacity-100',
 						user && 'justify-end',
+						message.metadata?.rating && '[@media(hover:hover)]:opacity-100',
 					)}
 				>
 					{createdAt ? (
@@ -147,19 +181,42 @@ function Message({
 							{formatAbsolute(createdAt)}
 						</time>
 					) : null}
-					<button
-						type="button"
-						aria-label={copied ? 'Copied message' : 'Copy message'}
-						title={copied ? 'Copied' : 'Copy message'}
-						onClick={() => void copy(text)}
-						className={actionClass}
-					>
-						{copied ? (
-							<Check className="size-3.5" aria-hidden />
-						) : (
-							<Copy className="size-3.5" aria-hidden />
-						)}
-					</button>
+					{!user &&
+						onRate &&
+						(['up', 'down'] as const).map((rating) => {
+							const Icon = rating === 'up' ? ThumbsUp : ThumbsDown;
+							const selected = message.metadata?.rating === rating;
+							const label = rating === 'up' ? 'Thumbs up' : 'Thumbs down';
+							return (
+								<button
+									key={rating}
+									type="button"
+									title={label}
+									aria-label={label}
+									aria-pressed={selected}
+									disabled={ratingDisabled}
+									className={cn(actionClass, selected && 'bg-muted text-foreground')}
+									onClick={() => onRate(message.id, selected ? null : rating)}
+								>
+									<Icon className="size-3.5" aria-hidden />
+								</button>
+							);
+						})}
+					{text && (
+						<button
+							type="button"
+							aria-label={copied ? 'Copied message' : 'Copy message'}
+							title={copied ? 'Copied' : 'Copy message'}
+							onClick={() => void copy(text)}
+							className={actionClass}
+						>
+							{copied ? (
+								<Check className="size-3.5" aria-hidden />
+							) : (
+								<Copy className="size-3.5" aria-hidden />
+							)}
+						</button>
+					)}
 					{user && onReuse ? (
 						<button
 							type="button"
@@ -183,11 +240,12 @@ export function ChatMessages({
 	onReuse,
 	canReuse = true,
 	...activity
-}: ActivityProps & {
-	messages: readonly ChatUIMessage[];
-	onReuse?: (text: string) => void;
-	canReuse?: boolean;
-}) {
+}: ActivityProps &
+	RatingProps & {
+		messages: readonly ChatUIMessage[];
+		onReuse?: (text: string) => void;
+		canReuse?: boolean;
+	}) {
 	return messages.map((message) => (
 		<Message
 			key={message.id}
