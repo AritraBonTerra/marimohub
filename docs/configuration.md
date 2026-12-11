@@ -512,6 +512,11 @@ Server-wide settings; no backend selector.
 | `MARIMOHUB_PUBLIC_APPS_ALLOW_INTEGRATIONS` | Allow project managers to opt individual public app links into injecting that project’s own integrations (`off` \| `on`). WIF, org integrations, AI proxy, and MCP remain disabled. | — | `off` | — |
 | `MARIMOHUB_PUBLIC_APPS_SECRET` 🔒 | Secret (>= 32 chars) used to encrypt opaque public app visit tokens. Falls back to `MARIMOHUB_AUTH_SESSION_SECRET` when unset. | — | — | — |
 | `MARIMOHUB_PUBLIC_APPS_MAX_CONCURRENT_SESSIONS` | Deployment-wide cap on live public app sandboxes (must be >= 1; unlimited is refused). | — | `10` | — |
+| `MARIMOHUB_PUBLIC_APPS_MAX_SESSIONS_PER_CLIENT` | Distinct public sandboxes per client across the deployment. Four allows two full two-sandbox apps behind one NAT while leaving six of ten slots for other clients. | — | `4` | — |
+| `MARIMOHUB_PUBLIC_APPS_MAX_SESSIONS_PER_CLIENT_PER_NOTEBOOK` | Distinct sandboxes per client on one notebook, across both pools. Two accommodates a shared audience filling both default replicas. | — | `2` | — |
+| `MARIMOHUB_PUBLIC_APPS_COLD_STARTS_PER_CLIENT_PER_MINUTE` | New sandbox reservations per client in a rolling minute. Reuse is free. Four allows a burst up to the default client cap while bounding repeated teardown and restart. | — | `4` | — |
+| `MARIMOHUB_PUBLIC_APPS_MAX_CONCURRENT_STARTS` | In-flight public visit starts per hub, including reuse and kernel probes. Room for one full 25-viewer sandbox plus seven other starts. | — | `32` | — |
+| `MARIMOHUB_PUBLIC_APPS_INITIAL_LEASE_SECONDS` | Unconfirmed visit lifetime (45–120 seconds). Allows two 30-second heartbeat intervals. A heartbeat or running poll extends the visit to four minutes. | — | `60` | — |
 | `MARIMOHUB_PUBLIC_APPS_MAX_SESSIONS_PER_VERSION` | Maximum concurrent public sandboxes per notebook version (must be >= 1). | — | `2` | — |
 | `MARIMOHUB_PUBLIC_APPS_MAX_VISITS_PER_SESSION` | Maximum concurrent public browser visits per public sandbox (must be >= 1). | — | `25` | — |
 | `MARIMOHUB_PUBLIC_APPS_IDLE_TIMEOUT_SECONDS` | Idle timeout for empty public app sandboxes. | — | `300` | — |

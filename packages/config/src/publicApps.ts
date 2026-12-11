@@ -71,12 +71,32 @@ export function parsePublicAppsConfig(
 		max: 3600,
 	});
 
+	const initialLeaseMs = parseSecondsEnv(env, 'MARIMOHUB_PUBLIC_APPS_INITIAL_LEASE_SECONDS', {
+		dflt: 60,
+		max: 120,
+	});
+	if (initialLeaseMs < 45_000)
+		throw new ConfigError('MARIMOHUB_PUBLIC_APPS_INITIAL_LEASE_SECONDS must be at least 45', {
+			variable: 'MARIMOHUB_PUBLIC_APPS_INITIAL_LEASE_SECONDS',
+		});
 	return {
 		signingSecret,
 		allowProjectIntegrations: parseOnOff(env, 'MARIMOHUB_PUBLIC_APPS_ALLOW_INTEGRATIONS', {
 			fallback: false,
 			docs: 'docs/apps.md',
 		}),
+		maxSessionsPerClient: positiveCap(env, 'MARIMOHUB_PUBLIC_APPS_MAX_SESSIONS_PER_CLIENT', 4),
+		maxSessionsPerClientPerNotebook: positiveCap(
+			env,
+			'MARIMOHUB_PUBLIC_APPS_MAX_SESSIONS_PER_CLIENT_PER_NOTEBOOK',
+			2,
+		),
+		coldStartsPerClientPerMinute: positiveCap(
+			env,
+			'MARIMOHUB_PUBLIC_APPS_COLD_STARTS_PER_CLIENT_PER_MINUTE',
+			4,
+		),
+		maxConcurrentStarts: positiveCap(env, 'MARIMOHUB_PUBLIC_APPS_MAX_CONCURRENT_STARTS', 32),
 		maxConcurrentSessions: positiveCap(
 			env,
 			'MARIMOHUB_PUBLIC_APPS_MAX_CONCURRENT_SESSIONS',
@@ -84,6 +104,7 @@ export function parsePublicAppsConfig(
 		),
 		poolPolicy: {
 			...DEFAULT_APP_POOL_POLICY,
+			initialLeaseMs,
 			maxVisitsPerSession: positiveCap(
 				env,
 				'MARIMOHUB_PUBLIC_APPS_MAX_VISITS_PER_SESSION',

@@ -132,12 +132,10 @@ export function usePublicAppVisit(slug: string, defaultHeartbeatSeconds = 30): P
 					try {
 						visit = await pollPublicAppVisit(visit.visit_token, 15, controller.signal);
 					} catch (err) {
-						// Tabs sharing one address can exhaust its poll budget; wait it out while startup allows.
-						const waitMs =
-							err instanceof PublicAppApiError && err.status === 429 && err.retryAfterSeconds
-								? err.retryAfterSeconds * 1000
-								: undefined;
-						if (waitMs === undefined || Date.now() + waitMs >= deadline) throw err;
+						if (!(err instanceof PublicAppApiError) || (err.status !== 429 && err.status !== 503))
+							throw err;
+						const waitMs = (err.retryAfterSeconds ?? 2) * 1000;
+						if (Date.now() + waitMs >= deadline) throw err;
 						await pause(waitMs, controller.signal);
 						continue;
 					}

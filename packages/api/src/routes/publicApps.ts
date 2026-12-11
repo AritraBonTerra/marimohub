@@ -1,3 +1,4 @@
+import { sha256Hex } from '@marimo-hub/core/sha256';
 import { createRoute, z } from '@hono/zod-openapi';
 import type { Context } from 'hono';
 import {
@@ -368,6 +369,37 @@ const leaveVisitRoute = createRoute({
 	},
 });
 
+async function resolveForAdmission(
+	c: Context<HonoEnv>,
+	config: PublicAppsConfig,
+	slug: string,
+	route: 'resolve' | 'start',
+) {
+	const limits = publicAppLimits(config);
+	const client = publicClientKey(c.req.header('x-forwarded-for'));
+	// A hit selects a budget only. Every request still validates live access.
+	const known = limits.known.get(slug);
+	const budget = known ? limits.published : limits.discovery;
+	const limiter = known ? limits.perClient : limits.discoveryClients;
+	const retry = limiter.consume(client, route);
+	if (retry !== undefined || !budget.consume('lookup'))
+		return publicError(
+			c,
+			429,
+			'RESOURCE_EXHAUSTED',
+			'Too many requests. Retry shortly.',
+			retry ?? 10,
+		);
+	const resolved = await resolveLivePublicTarget(c.get('deps'), slug);
+	if (!resolved) return publicError(c, 404, 'NOT_FOUND', 'App link not found');
+	if (!known) {
+		limits.known.set(slug, true);
+		const throttled = throttleClient(c, config, route);
+		if (throttled) return throttled;
+	}
+	return resolved;
+}
+
 const app = createApp();
 app.openAPIRegistry.registerPath(resolveRoute);
 
@@ -382,15 +414,11 @@ app.openapi({ ...resolveRoute, path: '/apps/:slug{[\\s\\S]+}', hide: true }, asy
 	const deps = c.get('deps');
 	const config = deps.publicApps;
 	if (!config) return publicError(c, 404, 'NOT_FOUND', 'App link not found');
-	const throttled = throttleClient(c, config, 'resolve');
-	if (throttled) return throttled;
-	if (!publicAppLimits(config).resolve.consume('resolve')) {
-		return publicError(c, 429, 'RESOURCE_EXHAUSTED', 'Too many requests. Retry shortly.', 10);
-	}
+
 	const parsedSlug = DeepLinkSlugSchema.safeParse(c.req.param('slug'));
 	if (!parsedSlug.success) return publicError(c, 404, 'NOT_FOUND', 'App link not found');
-	const resolved = await resolveLivePublicTarget(deps, parsedSlug.data);
-	if (!resolved) return publicError(c, 404, 'NOT_FOUND', 'App link not found');
+	const resolved = await resolveForAdmission(c, config, parsedSlug.data, 'resolve');
+	if (resolved instanceof Response) return resolved;
 	return c.json(
 		{
 			success: true as const,
@@ -410,37 +438,34 @@ app.openapi(startVisitRoute, async (c) => {
 	const config = deps.publicApps;
 	if (!config) return publicError(c, 404, 'NOT_FOUND', 'App link not found');
 	const { slug } = c.req.valid('json');
-	const throttled = throttleClient(c, config, 'start');
-	if (throttled) return throttled;
-	const resolved = await resolveLivePublicTarget(deps, slug);
-	if (!resolved) return publicError(c, 404, 'NOT_FOUND', 'App link not found');
-	// After resolving, so unknown slugs never take a per-slug key.
-	if (!publicAppLimits(config).startPerSlug.consume(resolved.link.slug)) {
+	const resolved = await resolveForAdmission(c, config, slug, 'start');
+	if (resolved instanceof Response) return resolved;
+	const { starts } = publicAppLimits(config);
+	if (starts.active >= config.maxConcurrentStarts)
 		return publicError(
 			c,
 			429,
 			'RESOURCE_EXHAUSTED',
 			'This app is currently busy. Retry shortly.',
-			10,
+			2,
 		);
-	}
-
-	// Reuse the caller's own visit_id when retrying/reloading with a valid visit token for this grant.
-	let visitId: string = crypto.randomUUID();
-	const priorToken = c.req.header(PUBLIC_VISIT_TOKEN_HEADER)?.trim();
-	if (priorToken) {
-		const prior = await openPublicAppVisitToken(priorToken, config.signingSecret);
-		if (
-			prior &&
-			prior.slug === resolved.link.slug &&
-			prior.reg === resolved.link.registration_id &&
-			prior.grant === resolved.link.access.grant_id
-		) {
-			visitId = prior.vid;
-		}
-	}
-
+	starts.active++;
 	try {
+		// Reuse the caller's own visit_id when retrying/reloading with a valid visit token for this grant.
+		let visitId: string = crypto.randomUUID();
+		const priorToken = c.req.header(PUBLIC_VISIT_TOKEN_HEADER)?.trim();
+		if (priorToken) {
+			const prior = await openPublicAppVisitToken(priorToken, config.signingSecret);
+			if (
+				prior &&
+				prior.slug === resolved.link.slug &&
+				prior.reg === resolved.link.registration_id &&
+				prior.grant === resolved.link.access.grant_id
+			) {
+				visitId = prior.vid;
+			}
+		}
+
 		const started = await startNotebookSession({
 			deps,
 			user: syntheticLaunchUser(resolved.link.target.notebook_id),
@@ -448,6 +473,9 @@ app.openapi(startVisitRoute, async (c) => {
 			nid: resolved.link.target.notebook_id,
 			body: { mode: 'app', app_visit_id: visitId },
 			publicAccess: {
+				clientHash: await sha256Hex(
+					`${config.signingSecret}:${publicClientKey(c.req.header('x-forwarded-for'))}`,
+				),
 				slug: resolved.link.slug,
 				registrationId: resolved.link.registration_id,
 				grantId: resolved.link.access.grant_id,
@@ -516,6 +544,8 @@ app.openapi(startVisitRoute, async (c) => {
 		);
 	} catch (err) {
 		return mapPublicError(c, err);
+	} finally {
+		starts.active--;
 	}
 });
 
@@ -538,16 +568,14 @@ app.openapi(currentVisitRoute, async (c) => {
 		undefined,
 		resolved.namespace,
 	);
-	const allowed = await pool.canAccess(
-		claims.pid,
-		claims.nid,
-		publicAppVisitActor(claims.vid),
-		claims.sid,
-		false,
-	);
+	const allowed = await pool
+		.canAccess(claims.pid, claims.nid, publicAppVisitActor(claims.vid), claims.sid, false)
+		.catch(nullIfNotFound);
 	if (!allowed) return publicError(c, 404, 'NOT_FOUND', 'App link not found');
 
-	let session = await deps.services.sessions.getSession(claims.pid, claims.sid).catch(() => null);
+	let session = await deps.services.sessions
+		.getSession(claims.pid, claims.sid)
+		.catch(nullIfNotFound);
 	const waiters = publicAppLimits(config).waiters;
 	// Over the waiter cap the poll answers at once, so long-polls cannot hold every request slot.
 	if (
@@ -561,7 +589,9 @@ app.openapi(currentVisitRoute, async (c) => {
 			const deadline = Date.now() + waitSeconds * 1000;
 			while (Date.now() < deadline && !c.req.raw.signal.aborted) {
 				await deps.sleep(Math.min(WAIT_POLL_MS, deadline - Date.now()), c.req.raw.signal);
-				session = await deps.services.sessions.getSession(claims.pid, claims.sid).catch(() => null);
+				session = await deps.services.sessions
+					.getSession(claims.pid, claims.sid)
+					.catch(nullIfNotFound);
 				if (session?.status !== 'starting') break;
 			}
 		} finally {
@@ -591,6 +621,19 @@ app.openapi(currentVisitRoute, async (c) => {
 				: ('ended' as const);
 	const exp = mintVisitExpiry(config, session);
 	const nextToken = await sealPublicAppVisitToken({ ...claims, exp }, config.signingSecret);
+	if (status !== 'ended') {
+		const renewed = await pool
+			.heartbeat(
+				claims.pid,
+				claims.nid,
+				publicAppVisitActor(claims.vid),
+				claims.sid,
+				{ visit_id: claims.vid, generation: claims.gen },
+				status === 'starting' ? config.poolPolicy.initialLeaseMs : undefined,
+			)
+			.catch(nullIfNotFound);
+		if (!renewed) return publicError(c, 404, 'NOT_FOUND', 'App link not found');
+	}
 	if (status === 'running') {
 		setPublicProxyCookie(c, session.sandbox_url, nextToken, exp - Math.floor(Date.now() / 1000));
 	}
@@ -620,7 +663,9 @@ app.openapi(heartbeatVisitRoute, async (c) => {
 	if (!verified) return publicError(c, 404, 'NOT_FOUND', 'App link not found');
 	const { claims, resolved } = verified;
 
-	const session = await deps.services.sessions.getSession(claims.pid, claims.sid).catch(() => null);
+	const session = await deps.services.sessions
+		.getSession(claims.pid, claims.sid)
+		.catch(nullIfNotFound);
 	if (
 		!session ||
 		sessionAudience(session) !== 'public' ||
@@ -638,13 +683,12 @@ app.openapi(heartbeatVisitRoute, async (c) => {
 		undefined,
 		resolved.namespace,
 	);
-	const renewed = await pool.heartbeat(
-		claims.pid,
-		claims.nid,
-		publicAppVisitActor(claims.vid),
-		claims.sid,
-		{ visit_id: claims.vid, generation: claims.gen },
-	);
+	const renewed = await pool
+		.heartbeat(claims.pid, claims.nid, publicAppVisitActor(claims.vid), claims.sid, {
+			visit_id: claims.vid,
+			generation: claims.gen,
+		})
+		.catch(nullIfNotFound);
 	if (!renewed) return publicError(c, 404, 'NOT_FOUND', 'App link not found');
 	await deps.services.sessions.heartbeat(claims.pid, claims.sid).catch(() => {});
 

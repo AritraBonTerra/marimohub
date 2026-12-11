@@ -152,10 +152,10 @@ describe('usePublicAppVisit', () => {
 		expect(result.current.sandboxUrl).toBe(SANDBOX_URL);
 	});
 
-	it('waits out a throttled startup poll and keeps the same visit', async () => {
+	it.each([429, 503])('retries startup poll status %s with the same visit', async (status) => {
 		const calls = stubApi({
 			start: [visit('starting')],
-			poll: [{ status: 429, retryAfter: 5 }, visit('running')],
+			poll: [{ status, retryAfter: 5 }, visit('running')],
 		});
 		const { result } = await openApp();
 		const polls = () => calls.filter(({ call }) => call === 'poll');
@@ -173,7 +173,7 @@ describe('usePublicAppVisit', () => {
 	it('does not reuse a visit it is leaving', async () => {
 		const calls = stubApi({
 			start: [visit('starting'), visit('running', 'v1.second')],
-			poll: [{ status: 503 }],
+			poll: [{ status: 500 }],
 		});
 		const { result } = await openApp();
 		expect(result.current.error).not.toBeNull();

@@ -7,6 +7,11 @@ const T0 = 1_800_000_000_000 - (1_800_000_000_000 % MINUTE);
 describe('publicClientKey', () => {
 	it.each([
 		['203.0.113.7', '203.0.113.7'],
+		['::FFFF:203.0.113.7', '203.0.113.7'],
+		['::ffff:cb00:7107', '203.0.113.7'],
+		['2001:0DB8:00:1:2:3:4:5', '2001:db8:0:1::/64'],
+		['2001:db8:0:1::9', '2001:db8:0:1::/64'],
+		['::1', '0:0:0:0::/64'],
 		['10.0.0.1, 198.51.100.2 , 203.0.113.7', '203.0.113.7'],
 		[undefined, 'unknown'],
 		['', 'unknown'],
@@ -16,7 +21,7 @@ describe('publicClientKey', () => {
 	});
 
 	it('bounds the key length', () => {
-		expect(publicClientKey('x'.repeat(10_000))).toHaveLength(64);
+		expect(publicClientKey('x'.repeat(10_000))).toBe('unknown');
 	});
 });
 

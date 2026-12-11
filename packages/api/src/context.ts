@@ -15,6 +15,7 @@ import type {
 	SourceControlAccountService,
 	BackgroundWork,
 	AppPoolPolicy,
+	PublicAdmissionLimits,
 	WarmPoolService,
 	ResourceSecurityPolicy,
 	AuthenticatedPrincipal,
@@ -59,10 +60,10 @@ export type Services = ReturnType<typeof createServices>;
  * and exchanges them via `target`. Projects may override the deployment default.
  * One target per deployment for now — promote to a keyed map when a second is real.
  */
-export interface PublicAppsConfig {
+export interface PublicAppsConfig extends PublicAdmissionLimits {
 	signingSecret: string;
 	allowProjectIntegrations: boolean;
-	maxConcurrentSessions: number;
+	maxConcurrentStarts: number;
 	poolPolicy: AppPoolPolicy;
 	idleTimeoutMs: Millis;
 	/** Non-extendable `authorization_expires_at` ceiling for public app sandboxes. */

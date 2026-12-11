@@ -1871,6 +1871,41 @@ export const CONFIG_SPEC: ConfigGroup[] = [
 						default: '10',
 					},
 					{
+						id: 'MARIMOHUB_PUBLIC_APPS_MAX_SESSIONS_PER_CLIENT',
+						name: 'Public sandboxes per client',
+						description:
+							'Distinct public sandboxes per client across the deployment. Four allows two full two-sandbox apps behind one NAT while leaving six of ten slots for other clients.',
+						default: '4',
+					},
+					{
+						id: 'MARIMOHUB_PUBLIC_APPS_MAX_SESSIONS_PER_CLIENT_PER_NOTEBOOK',
+						name: 'Public sandboxes per client per notebook',
+						description:
+							'Distinct sandboxes per client on one notebook, across both pools. Two accommodates a shared audience filling both default replicas.',
+						default: '2',
+					},
+					{
+						id: 'MARIMOHUB_PUBLIC_APPS_COLD_STARTS_PER_CLIENT_PER_MINUTE',
+						name: 'Public cold starts per client per minute',
+						description:
+							'New sandbox reservations per client in a rolling minute. Reuse is free. Four allows a burst up to the default client cap while bounding repeated teardown and restart.',
+						default: '4',
+					},
+					{
+						id: 'MARIMOHUB_PUBLIC_APPS_MAX_CONCURRENT_STARTS',
+						name: 'Concurrent public starts per hub',
+						description:
+							'In-flight public visit starts per hub, including reuse and kernel probes. Room for one full 25-viewer sandbox plus seven other starts.',
+						default: '32',
+					},
+					{
+						id: 'MARIMOHUB_PUBLIC_APPS_INITIAL_LEASE_SECONDS',
+						name: 'Initial public visit lease in seconds',
+						description:
+							'Unconfirmed visit lifetime (45–120 seconds). Allows two 30-second heartbeat intervals. A heartbeat or running poll extends the visit to four minutes.',
+						default: '60',
+					},
+					{
 						id: 'MARIMOHUB_PUBLIC_APPS_MAX_SESSIONS_PER_VERSION',
 						name: 'Max public app sessions per version',
 						description: 'Maximum concurrent public sandboxes per notebook version (must be >= 1).',

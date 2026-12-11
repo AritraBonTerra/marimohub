@@ -29,6 +29,13 @@ describe('parsePublicAppsConfig', () => {
 		expect(cfg!.signingSecret).toBe(SECRET);
 		expect(cfg!.allowProjectIntegrations).toBe(false);
 		expect(cfg!.maxConcurrentSessions).toBe(10);
+		expect(cfg).toMatchObject({
+			maxSessionsPerClient: 4,
+			maxSessionsPerClientPerNotebook: 2,
+			coldStartsPerClientPerMinute: 4,
+			maxConcurrentStarts: 32,
+			poolPolicy: { initialLeaseMs: 60_000 },
+		});
 		expect(cfg!.poolPolicy.maxSessionsPerVersion).toBe(2);
 		expect(cfg!.poolPolicy.maxVisitsPerSession).toBe(25);
 		expect(cfg!.idleTimeoutMs).toBe(300_000);

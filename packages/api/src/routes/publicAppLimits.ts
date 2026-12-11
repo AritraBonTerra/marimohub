@@ -1,7 +1,7 @@
 import { BoundedLruMap, createSlidingWindowBudget, weakMemo } from '@marimo-hub/core';
 import type { PublicAppsConfig } from '../context';
 
-// Limits are in memory, so they apply per hub instance; the deployment runs one (maxScale=1).
+// Request budgets are per instance. Sandbox budgets live in PublicAdmissionStore.
 
 export const MAX_TRACKED_CLIENTS = 4_096;
 export const MAX_CONCURRENT_WAITERS = 16;
@@ -12,9 +12,9 @@ const WINDOW_MS = 60_000;
 // one NAT address. Each is a burst size and a refill rate per minute.
 export const CLIENT_REQUESTS_PER_MINUTE = {
 	resolve: 120,
-	start: 30,
-	current: 240,
-	heartbeat: 120,
+	start: 120,
+	current: 3_600,
+	heartbeat: 240,
 	leave: 120,
 } as const;
 
@@ -27,7 +27,25 @@ export type PublicAppRoute = keyof typeof CLIENT_REQUESTS_PER_MINUTE;
  */
 export function publicClientKey(forwardedFor: string | undefined): string {
 	const hop = forwardedFor?.split(',').at(-1)?.trim();
-	return hop ? hop.slice(0, 64) : 'unknown';
+	if (!hop || hop.length > 64) return 'unknown';
+	try {
+		if (!hop.includes(':'))
+			return /^[0-9.]+$/.test(hop) ? new URL(`http://${hop}`).hostname : 'unknown';
+		const address = new URL(`http://[${hop}]`).hostname.slice(1, -1);
+		const mapped = /^::ffff:([a-f0-9]+):([a-f0-9]+)$/.exec(address);
+		if (mapped) {
+			const words = mapped.slice(1).map((word) => Number.parseInt(word, 16));
+			return words.flatMap((word) => [word >> 8, word & 255]).join('.');
+		}
+		const [left, right] = address.split('::');
+		const head = left ? left.split(':') : [];
+		const tail = right ? right.split(':') : [];
+		return `${[...head, ...Array<string>(8 - head.length - tail.length).fill('0'), ...tail]
+			.slice(0, 4)
+			.join(':')}::/64`;
+	} catch {
+		return 'unknown';
+	}
 }
 
 /** Integer credits: a request costs WINDOW_MS, and each millisecond adds the route's limit. */
@@ -75,8 +93,11 @@ export function createClientLimiter(
 
 /** One set per public-apps config, so each configured hub (and each test) has its own limits. */
 export const publicAppLimits = weakMemo((_config: PublicAppsConfig) => ({
-	resolve: createSlidingWindowBudget<'resolve'>({ windowMs: WINDOW_MS, limit: 600 }),
-	startPerSlug: createSlidingWindowBudget<string>({ windowMs: WINDOW_MS, limit: 120 }),
+	known: new BoundedLruMap<string, boolean>(MAX_TRACKED_CLIENTS),
+	discovery: createSlidingWindowBudget<'lookup'>({ windowMs: WINDOW_MS, limit: 600 }),
+	published: createSlidingWindowBudget<'lookup'>({ windowMs: WINDOW_MS, limit: 1200 }),
+	starts: { active: 0 },
 	perClient: createClientLimiter(),
+	discoveryClients: createClientLimiter(),
 	waiters: { active: 0 },
 }));
