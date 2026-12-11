@@ -98,6 +98,91 @@ export interface paths {
 		patch?: never;
 		trace?: never;
 	};
+	'/api/public/v1/apps/{slug}': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		/** Resolve metadata for a public app link */
+		get: operations['public-apps.resolve'];
+		put?: never;
+		post?: never;
+		delete?: never;
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
+	'/api/public/v1/visits': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		get?: never;
+		put?: never;
+		/** Start or attach to a public app visit */
+		post: operations['public-apps.startVisit'];
+		delete?: never;
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
+	'/api/public/v1/visits/current': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		/** Poll status of a public app visit */
+		get: operations['public-apps.currentVisit'];
+		put?: never;
+		post?: never;
+		delete?: never;
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
+	'/api/public/v1/visits/heartbeat': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		get?: never;
+		put?: never;
+		/** Renew a public app visit lease and token */
+		post: operations['public-apps.heartbeatVisit'];
+		delete?: never;
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
+	'/api/public/v1/visits/leave': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		get?: never;
+		put?: never;
+		/** Release a public app visit slot */
+		post: operations['public-apps.leaveVisit'];
+		delete?: never;
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
 	'/api/v1/me': {
 		parameters: {
 			query?: never;
@@ -3197,6 +3282,21 @@ export interface components {
 				}[];
 				request_id?: string;
 			};
+		};
+		PublicAppInfo: {
+			slug: string;
+			title: string;
+			heartbeat_interval_seconds: number;
+			startup_timeout_seconds: number;
+		};
+		PublicAppVisit: {
+			slug: string;
+			/** @enum {string} */
+			status: 'starting' | 'running' | 'ended';
+			sandbox_url: string | null;
+			visit_token: string;
+			heartbeat_interval_seconds: number;
+			startup_timeout_seconds: number;
 		};
 		Me: {
 			groups: string[];
@@ -6310,6 +6410,444 @@ export interface operations {
 				};
 				content: {
 					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+		};
+	};
+	'public-apps.resolve': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path: {
+				slug: string;
+			};
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description Public app metadata */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: true;
+						data: components['schemas']['PublicAppInfo'];
+					};
+				};
+			};
+			/** @description App link unavailable */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: false;
+						error: {
+							/** @enum {string} */
+							code:
+								| 'NOT_FOUND'
+								| 'BAD_REQUEST'
+								| 'RESOURCE_EXHAUSTED'
+								| 'SERVICE_UNAVAILABLE'
+								| 'START_FAILED';
+							message: string;
+						};
+					};
+				};
+			};
+			/** @description Rate limited */
+			429: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: false;
+						error: {
+							/** @enum {string} */
+							code:
+								| 'NOT_FOUND'
+								| 'BAD_REQUEST'
+								| 'RESOURCE_EXHAUSTED'
+								| 'SERVICE_UNAVAILABLE'
+								| 'START_FAILED';
+							message: string;
+						};
+					};
+				};
+			};
+			/** @description App temporarily unavailable */
+			503: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: false;
+						error: {
+							/** @enum {string} */
+							code:
+								| 'NOT_FOUND'
+								| 'BAD_REQUEST'
+								| 'RESOURCE_EXHAUSTED'
+								| 'SERVICE_UNAVAILABLE'
+								| 'START_FAILED';
+							message: string;
+						};
+					};
+				};
+			};
+		};
+	};
+	'public-apps.startVisit': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody: {
+			content: {
+				'application/json': {
+					slug: string;
+				};
+			};
+		};
+		responses: {
+			/** @description Active or starting public app visit */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: true;
+						data: components['schemas']['PublicAppVisit'];
+					};
+				};
+			};
+			/** @description App link unavailable */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: false;
+						error: {
+							/** @enum {string} */
+							code:
+								| 'NOT_FOUND'
+								| 'BAD_REQUEST'
+								| 'RESOURCE_EXHAUSTED'
+								| 'SERVICE_UNAVAILABLE'
+								| 'START_FAILED';
+							message: string;
+						};
+					};
+				};
+			};
+			/** @description Capacity or rate limit reached */
+			429: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: false;
+						error: {
+							/** @enum {string} */
+							code:
+								| 'NOT_FOUND'
+								| 'BAD_REQUEST'
+								| 'RESOURCE_EXHAUSTED'
+								| 'SERVICE_UNAVAILABLE'
+								| 'START_FAILED';
+							message: string;
+						};
+					};
+				};
+			};
+			/** @description App unavailable */
+			503: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: false;
+						error: {
+							/** @enum {string} */
+							code:
+								| 'NOT_FOUND'
+								| 'BAD_REQUEST'
+								| 'RESOURCE_EXHAUSTED'
+								| 'SERVICE_UNAVAILABLE'
+								| 'START_FAILED';
+							message: string;
+						};
+					};
+				};
+			};
+		};
+	};
+	'public-apps.currentVisit': {
+		parameters: {
+			query?: {
+				wait?: number | null;
+			};
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description Current visit state */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: true;
+						data: components['schemas']['PublicAppVisit'];
+					};
+				};
+			};
+			/** @description Visit invalid or revoked */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: false;
+						error: {
+							/** @enum {string} */
+							code:
+								| 'NOT_FOUND'
+								| 'BAD_REQUEST'
+								| 'RESOURCE_EXHAUSTED'
+								| 'SERVICE_UNAVAILABLE'
+								| 'START_FAILED';
+							message: string;
+						};
+					};
+				};
+			};
+			/** @description Rate limited */
+			429: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: false;
+						error: {
+							/** @enum {string} */
+							code:
+								| 'NOT_FOUND'
+								| 'BAD_REQUEST'
+								| 'RESOURCE_EXHAUSTED'
+								| 'SERVICE_UNAVAILABLE'
+								| 'START_FAILED';
+							message: string;
+						};
+					};
+				};
+			};
+			/** @description App temporarily unavailable */
+			503: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: false;
+						error: {
+							/** @enum {string} */
+							code:
+								| 'NOT_FOUND'
+								| 'BAD_REQUEST'
+								| 'RESOURCE_EXHAUSTED'
+								| 'SERVICE_UNAVAILABLE'
+								| 'START_FAILED';
+							message: string;
+						};
+					};
+				};
+			};
+		};
+	};
+	'public-apps.heartbeatVisit': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description Renewed visit token */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: true;
+						data: components['schemas']['PublicAppVisit'];
+					};
+				};
+			};
+			/** @description Visit invalid or revoked */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: false;
+						error: {
+							/** @enum {string} */
+							code:
+								| 'NOT_FOUND'
+								| 'BAD_REQUEST'
+								| 'RESOURCE_EXHAUSTED'
+								| 'SERVICE_UNAVAILABLE'
+								| 'START_FAILED';
+							message: string;
+						};
+					};
+				};
+			};
+			/** @description Rate limited */
+			429: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: false;
+						error: {
+							/** @enum {string} */
+							code:
+								| 'NOT_FOUND'
+								| 'BAD_REQUEST'
+								| 'RESOURCE_EXHAUSTED'
+								| 'SERVICE_UNAVAILABLE'
+								| 'START_FAILED';
+							message: string;
+						};
+					};
+				};
+			};
+			/** @description App temporarily unavailable */
+			503: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: false;
+						error: {
+							/** @enum {string} */
+							code:
+								| 'NOT_FOUND'
+								| 'BAD_REQUEST'
+								| 'RESOURCE_EXHAUSTED'
+								| 'SERVICE_UNAVAILABLE'
+								| 'START_FAILED';
+							message: string;
+						};
+					};
+				};
+			};
+		};
+	};
+	'public-apps.leaveVisit': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description Visit released */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: true;
+						data: null;
+					};
+				};
+			};
+			/** @description Visit invalid */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: false;
+						error: {
+							/** @enum {string} */
+							code:
+								| 'NOT_FOUND'
+								| 'BAD_REQUEST'
+								| 'RESOURCE_EXHAUSTED'
+								| 'SERVICE_UNAVAILABLE'
+								| 'START_FAILED';
+							message: string;
+						};
+					};
+				};
+			};
+			/** @description Rate limited */
+			429: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: false;
+						error: {
+							/** @enum {string} */
+							code:
+								| 'NOT_FOUND'
+								| 'BAD_REQUEST'
+								| 'RESOURCE_EXHAUSTED'
+								| 'SERVICE_UNAVAILABLE'
+								| 'START_FAILED';
+							message: string;
+						};
+					};
 				};
 			};
 		};

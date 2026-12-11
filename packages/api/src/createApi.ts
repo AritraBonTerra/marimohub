@@ -114,6 +114,7 @@ const OPENAPI_DOC = {
 
 /** The versioned API mount. Health and auth routes live outside it, unversioned. */
 const API_PREFIX = '/api/v1';
+const PUBLIC_API_PREFIX = '/api/public/v1';
 type ApiContext = Context<HonoEnv, `${typeof API_PREFIX}/*`>;
 
 function isDeepLinkPath(path: string): boolean {
@@ -532,7 +533,6 @@ export function createApi(rawDeps: ApiDeps) {
 
 	// Dedicated unauthenticated router for opt-in public app links (`/app/<slug>`).
 	// Mounted outside `/api/v1/*` so hub authN stays untouched; still enforces CSRF on POSTs.
-	const PUBLIC_API_PREFIX = '/api/public/v1';
 	app.use(`${PUBLIC_API_PREFIX}/*`, bodyLimit({ maxSize: 16 * 1024 }));
 	app.use(`${PUBLIC_API_PREFIX}/*`, async (c: Context<HonoEnv>, next) => {
 		c.header('Cache-Control', 'no-store');
@@ -731,6 +731,7 @@ export function createDocumentedApi() {
 	app.route('/', webManifestApp);
 	app.route('/api/sync/git/v1', gitSyncApp);
 	app.route('/api/cli/v1', cliTokenApp);
+	app.route(PUBLIC_API_PREFIX, publicAppsApp);
 	mountDocumentedRoutes(app);
 	return app;
 }
