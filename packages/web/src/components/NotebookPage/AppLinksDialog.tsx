@@ -895,7 +895,7 @@ export function AppLinksDialog({
 					</>
 				}
 				onConfirm={() => {
-					if (!pendingToggle || pendingToggle.kind !== 'enable') return;
+					if (pendingToggle?.kind !== 'enable') return;
 					updateAccess.mutate(
 						{
 							slug: pendingToggle.slug,
@@ -964,7 +964,7 @@ export function AppLinksDialog({
 				isPending={updateAccess.isPending}
 				description="Visitors of all this notebook’s public links are disconnected and its public sandboxes are stopped. Other public links can be reopened. Signed-in members are unaffected."
 				onConfirm={() => {
-					if (!pendingToggle || pendingToggle.kind !== 'disable') return;
+					if (pendingToggle?.kind !== 'disable') return;
 					updateAccess.mutate(
 						{
 							slug: pendingToggle.slug,

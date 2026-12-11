@@ -1,24 +1,25 @@
+import { z } from 'zod';
 import { useQuery } from '@tanstack/react-query';
 import type { QueryClient } from '@tanstack/react-query';
 import { withBasePath } from '@/lib/basePath';
 
 export const PUBLIC_VISIT_TOKEN_HEADER = 'X-MH-Visit-Token';
 
-export interface PublicAppInfo {
-	slug: string;
-	title: string;
-	heartbeat_interval_seconds: number;
-	startup_timeout_seconds: number;
-}
+const timing = z.object({
+	slug: z.string(),
+	heartbeat_interval_seconds: z.number().positive(),
+	startup_timeout_seconds: z.number().positive(),
+});
+const appInfo = timing.extend({ title: z.string() });
+const appVisit = timing.extend({
+	status: z.enum(['starting', 'running', 'ended']),
+	sandbox_url: z.string().nullable(),
+	visit_token: z.string(),
+});
+const publicError = z.object({ error: z.object({ code: z.string(), message: z.string() }) });
 
-export interface PublicAppVisit {
-	slug: string;
-	status: 'starting' | 'running' | 'ended';
-	sandbox_url: string | null;
-	visit_token: string;
-	heartbeat_interval_seconds: number;
-	startup_timeout_seconds: number;
-}
+export type PublicAppInfo = z.infer<typeof appInfo>;
+export type PublicAppVisit = z.infer<typeof appVisit>;
 
 export class PublicAppApiError extends Error {
 	constructor(
@@ -44,27 +45,18 @@ function encodeSlugPath(slug: string): string {
 		.join('/');
 }
 
-async function parsePublicResponse<T>(response: Response): Promise<T> {
+async function parsePublicResponse<T>(response: Response, schema: z.ZodType<T>): Promise<T> {
 	let body: unknown;
 	try {
 		body = await response.json();
 	} catch {
 		body = null;
 	}
-	if (
-		response.ok &&
-		body &&
-		typeof body === 'object' &&
-		'success' in body &&
-		body.success === true &&
-		'data' in body
-	) {
-		return (body as { data: T }).data;
+	if (response.ok) {
+		const parsed = z.object({ success: z.literal(true), data: schema }).safeParse(body);
+		if (parsed.success) return parsed.data.data;
 	}
-	const err =
-		body && typeof body === 'object' && 'error' in body
-			? (body as { error?: { code?: string; message?: string } }).error
-			: undefined;
+	const err = publicError.safeParse(body).data?.error;
 	const retryAfter = Number(response.headers.get('retry-after'));
 	throw new PublicAppApiError(
 		err?.message ?? 'Unable to open this app right now.',
@@ -86,7 +78,7 @@ export async function resolvePublicApp(slug: string, signal?: AbortSignal): Prom
 		headers: { Accept: 'application/json' },
 		signal,
 	});
-	return parsePublicResponse<PublicAppInfo>(response);
+	return parsePublicResponse(response, appInfo);
 }
 
 const bootPublicLookups = new WeakMap<QueryClient, Map<string, Promise<PublicAppInfo>>>();
@@ -125,7 +117,7 @@ export async function startPublicAppVisit(
 		body: JSON.stringify({ slug }),
 		signal,
 	});
-	return parsePublicResponse<PublicAppVisit>(response);
+	return parsePublicResponse(response, appVisit);
 }
 
 export async function pollPublicAppVisit(
@@ -145,7 +137,7 @@ export async function pollPublicAppVisit(
 			signal,
 		},
 	);
-	return parsePublicResponse<PublicAppVisit>(response);
+	return parsePublicResponse(response, appVisit);
 }
 
 export async function heartbeatPublicAppVisit(
@@ -161,7 +153,7 @@ export async function heartbeatPublicAppVisit(
 		},
 		signal,
 	});
-	return parsePublicResponse<PublicAppVisit>(response);
+	return parsePublicResponse(response, appVisit);
 }
 
 export function leavePublicAppVisit(visitToken: string): void {
