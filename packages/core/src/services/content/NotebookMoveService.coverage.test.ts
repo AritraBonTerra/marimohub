@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { MemoryBucket } from '@marimo-hub/core/testing/memory-bucket';
 import { createNotebookId, createPreviewId, createProjectId } from '../../ids';
-import { makeLocalSource, makeNotebookMeta } from '../../testing';
+import { ALL_APP_POOL_NAMESPACES, AppPoolStore } from '../runtime/AppPoolStore';
+import { ACTOR, makeLocalSource, makeNotebookMeta } from '../../testing';
 import { paths } from '../../paths';
 import { buildBucketSpec } from '../../specs/bucketSpec';
 import { createServices } from '../index';
@@ -70,6 +71,57 @@ describe('notebook move coverage', () => {
 		).toEqual([]);
 	});
 
+	it.each(['publish', 'cancel'])(
+		'reopens only the surviving notebook in every pool on %s',
+		async (outcome) => {
+			const bucket = new MemoryBucket();
+			const services = createServices(bucket);
+			await services.catalog.initialize(ACTOR);
+			const { id: source } = await services.projects.createProject(
+				{ name: 'Source', description: '' },
+				ACTOR,
+			);
+			const { id: destination } = await services.projects.createProject(
+				{ name: 'Destination', description: '' },
+				ACTOR,
+			);
+			const notebook = await services.notebooks.createNotebook(
+				source,
+				{ title: 'App', description: '', code: 'print(1)' },
+				ACTOR,
+			);
+			const notebookId = notebook.id;
+			const move = () =>
+				services.moves.move({
+					source,
+					destination,
+					notebookId,
+					actor: ACTOR,
+					expectedVersion: notebook.updated_at,
+					authorize: async () => {},
+				});
+			const pools = ALL_APP_POOL_NAMESPACES.map(
+				(namespace) => new AppPoolStore(bucket, undefined, namespace),
+			);
+			if (outcome === 'cancel') {
+				vi.spyOn(services.notebooks, 'copyForMove').mockRejectedValueOnce(new Error('interrupted'));
+				await expect(move()).rejects.toThrow('interrupted');
+				for (const pool of pools) {
+					expect((await pool.read(source, notebookId))?.deleted_at).toBeDefined();
+					expect((await pool.read(destination, notebookId))?.deleted_at).toBeDefined();
+				}
+				await services.moves.cancel({ source, notebookId }, async () => {});
+			} else await move();
+			const [live, closed] = outcome === 'cancel' ? [source, destination] : [destination, source];
+			for (const pool of pools) {
+				const reopened = await pool.read(live, notebookId);
+				expect(reopened).not.toBeNull();
+				expect(reopened?.deleted_at).toBeUndefined();
+				expect((await pool.read(closed, notebookId))?.deleted_at).toBeDefined();
+			}
+		},
+	);
+
 	it.each(['meta.json', 'preview-runtime.json'])(
 		'copies only NotebookService records with %s',
 		async (metaFile) => {
@@ -99,6 +151,7 @@ describe('notebook move coverage', () => {
 					`${from}/${concrete(template)}`,
 					records[template] ?? (template.endsWith('.json') ? '{}' : 'x'),
 				);
+			await bucket.put(`${from}/workspace-generations/obsolete/old.py`, 'stale');
 			await services.notebooks.copyForMove(
 				source,
 				destination,

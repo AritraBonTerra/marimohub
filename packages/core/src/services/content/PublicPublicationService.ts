@@ -79,8 +79,8 @@ const drifted = (what: string) =>
  */
 export class PublicPublicationService {
 	constructor(
-		private bucket: Bucket,
-		private now: () => number = Date.now,
+		private readonly bucket: Bucket,
+		private readonly now: () => number = Date.now,
 	) {}
 
 	async current(
@@ -399,7 +399,10 @@ export class PublicPublicationService {
 			throw new ConflictError(
 				`The entry notebook ${JSON.stringify(entryPath)} ${entryProblem} and cannot be made public`,
 			);
-		const prefix = source.type === 'local' ? nb.workspacePrefix : version.workspacePrefix;
+		const prefix =
+			source.type === 'local'
+				? nb.workspaceAt(meta.workspace_generation).workspacePrefix
+				: version.workspacePrefix;
 		const entry: CommittedFile = {
 			path: entryPath,
 			key: source.type === 'local' ? version.code : `${prefix}${entryPath}`,
