@@ -6,14 +6,14 @@ export interface AppPoolPolicy {
 	maxVisitsPerSession?: number;
 	maxSessionsPerVersion?: number;
 	userLeaseMs: number;
+	initialLeaseMs?: number;
 	reconnectGraceMs: number;
 	idleMs: number;
 	/** Window for coalescing durable heartbeat renewals into one pool write. Default: one second. */
 	heartbeatBatchMs?: number;
 	/**
 	 * New visits join a member only this long after it was created, so nobody arrives just before a
-	 * fixed lifetime ends it. Its existing visits continue, and it no longer counts toward
-	 * `maxSessionsPerVersion`.
+	 * fixed lifetime ends it. It still counts toward the cap until retirement.
 	 */
 	admissionWindowMs?: number;
 }
@@ -45,6 +45,7 @@ export const AppPoolMemberSchema = z.object({
 
 export const AppPoolAssignmentSchema = z.object({
 	visit_id: z.string().optional(),
+	client_hash: z.string().optional(),
 	user_id: z.string().refine(UserId.is),
 	session_id: z.string().refine(SessionId.is),
 	generation: z.string(),
@@ -129,6 +130,7 @@ export type AppPoolDecision =
 	| { kind: 'busy' };
 
 export interface AppAdmission {
+	clientHash?: string;
 	userId: UserId;
 	visitId: string;
 	versionId: VersionId;
@@ -179,21 +181,25 @@ export function routeApp(
 	const next = structuredClone(pool);
 	expireAppPresence(next, input.now);
 	observeVersion(next, input.versionId);
+	const leaseMs = policy.initialLeaseMs ?? policy.userLeaseMs;
 	const existing = next.assignments.find(
 		(assignment) => assignment.user_id === input.userId && assignment.visit_id === input.visitId,
 	);
 	if (existing) {
 		// A new visit must not revive credentials from the departed visit.
-		if (!existing.visits.some((visit) => visit.visit_id === input.visitId))
+		if (!existing.visits.some((visit) => visit.visit_id === input.visitId)) {
 			existing.generation = input.generation;
+			if (input.clientHash) existing.client_hash = input.clientHash;
+		}
 		const member = next.members.find((item) => item.session_id === existing.session_id)!;
-		renewAppVisit(existing, input.visitId, input.now + policy.userLeaseMs);
+		renewAppVisit(existing, input.visitId, input.now + leaseMs);
 		delete member.idle_since;
 		return { pool: next, decision: { kind: 'reuse', member, assignment: existing } };
 	}
 	const counts = appOccupancyBySession(next);
 	const occupancy = (member: AppPoolMember) => counts.get(member.session_id) ?? 0;
-	const eligible = currentVersionMembers(next, input.versionId, input.now).filter(
+	const current = currentVersionMembers(next, input.versionId, input.now);
+	const eligible = current.filter(
 		(member) =>
 			policy.admissionWindowMs === undefined ||
 			input.now < member.created_at + policy.admissionWindowMs,
@@ -213,13 +219,14 @@ export function routeApp(
 	let member = available[0];
 	const kind = member ? 'reuse' : 'reserve';
 	if (!member) {
-		if (!hasSessionCapacity(policy, eligible)) {
+		if (!hasSessionCapacity(policy, current)) {
 			return { pool: next, decision: { kind: 'busy' } };
 		}
 		member = structuredClone(input.reservation);
 		next.members.push(member);
 	}
 	const assignment: AppPoolAssignment = {
+		...(input.clientHash && { client_hash: input.clientHash }),
 		visit_id: input.visitId,
 		user_id: input.userId,
 		session_id: member.session_id,
@@ -228,9 +235,10 @@ export function routeApp(
 			{
 				visit_id: input.visitId,
 				expires_at:
-					member.state === 'starting'
+					// The reserving request cannot heartbeat until complete() returns its first token.
+					member.state === 'starting' && (policy.initialLeaseMs === undefined || kind === 'reserve')
 						? Math.max(member.operation_expires_at, input.now + policy.userLeaseMs)
-						: input.now + policy.userLeaseMs,
+						: input.now + leaseMs,
 			},
 		],
 	};

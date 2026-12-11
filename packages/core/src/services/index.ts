@@ -925,6 +925,7 @@ export {
 	AppPoolStore,
 	PUBLIC_APP_POOL_NAMESPACES,
 } from './runtime/AppPoolStore';
+export { PublicAdmissionStore, type PublicAdmissionLimits } from './runtime/PublicAdmissionStore';
 export {
 	routeApp,
 	routeAppRetirement,

@@ -1,0 +1,75 @@
+import { describe, it, expect } from 'vitest';
+import { MemoryBucket } from '../../testing/MemoryBucket';
+import { createSessionId, createNotebookId, createProjectId } from '../../ids';
+import { paths } from '../../paths';
+import { ResourceExhaustedError } from '../../errors';
+import { PublicAdmissionStore, PublicAdmissionsSchema } from './PublicAdmissionStore';
+
+const limits = {
+	maxConcurrentSessions: 10,
+	maxSessionsPerClient: 4,
+	maxSessionsPerClientPerNotebook: 2,
+	coldStartsPerClientPerMinute: 4,
+};
+const lease = () => ({
+	session_id: createSessionId(),
+	notebook_id: createNotebookId(),
+	project_id: createProjectId(),
+	integrations: false,
+	expires_at: 1_800_000,
+});
+async function read(bucket: MemoryBucket) {
+	return PublicAdmissionsSchema.parse(
+		JSON.parse(await (await bucket.get(paths.publicAppAdmissions))!.text()),
+	);
+}
+describe('PublicAdmissionStore', () => {
+	it('admits exactly the deployment cap across racing replicas and counts the final five minutes', async () => {
+		const bucket = new MemoryBucket();
+		let now = 0;
+		const store = () => new PublicAdmissionStore(bucket, () => now);
+		const results = await Promise.allSettled(
+			Array.from({ length: 16 }, (_, i) => store().reserve(lease(), String(i), limits)),
+		);
+		expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(10);
+		expect((await read(bucket)).leases).toHaveLength(10);
+		now = 1_799_999;
+		await expect(
+			store().reserve({ ...lease(), expires_at: 3_600_000 }, 'another', limits),
+		).rejects.toThrow(ResourceExhaustedError);
+		now++;
+		await store().reap();
+		expect(await read(bucket)).toMatchObject({ leases: [], starts: [] });
+	});
+	it('keeps a rolling cold-start budget across idempotent releases and repeated joins', async () => {
+		const bucket = new MemoryBucket();
+		let now = 0;
+		const store = new PublicAdmissionStore(bucket, () => now);
+		const first = lease();
+		const policy = { ...limits, coldStartsPerClientPerMinute: 1 };
+		await store.reserve(first, 'a', policy);
+		await store.reserve(first, 'a', policy);
+		for (let i = 0; i < 50; i++) await store.join(first.session_id, 'a', policy);
+		expect((await read(bucket)).starts).toHaveLength(1);
+		await store.release(first.session_id);
+		await store.release(first.session_id);
+		await expect(store.reserve(lease(), 'a', policy)).rejects.toThrow(ResourceExhaustedError);
+		await store.reserve(lease(), 'b', policy);
+		now = 60_000;
+		await store.reserve(lease(), 'a', policy);
+	});
+	it('shares notebook capacity across both namespaces and limits distinct client sessions', async () => {
+		const store = new PublicAdmissionStore(new MemoryBucket(), () => 0);
+		const first = lease();
+		const policy = { ...limits, maxSessionsPerClientPerNotebook: 1, maxSessionsPerClient: 2 };
+		await store.reserve(first, 'a', policy);
+		await expect(
+			store.reserve({ ...first, session_id: createSessionId(), integrations: true }, 'a', policy),
+		).rejects.toThrow(ResourceExhaustedError);
+		await store.reserve(lease(), 'a', policy);
+		const other = lease();
+		await store.reserve(other, 'b', policy);
+		await expect(store.join(other.session_id, 'a', policy)).rejects.toThrow(ResourceExhaustedError);
+		await expect(store.reserve(lease(), 'a', policy)).rejects.toThrow(ResourceExhaustedError);
+	});
+});

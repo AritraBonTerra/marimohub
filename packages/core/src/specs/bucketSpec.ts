@@ -44,6 +44,7 @@ import {
 import { PreviewRecordSchema, previewKey } from '../services/content/notebookPreviews';
 import { AgentHistoryRecordSchema } from '../services/runtime/NotebookAgentHistory';
 import { WarmPoolRecordSchema } from '../services/runtime/WarmPoolStore';
+import { PublicAdmissionsSchema } from '../services/runtime/PublicAdmissionStore';
 import { AppPoolSchema } from '../services/runtime/AppPoolRouter';
 import { ThumbnailRecordSchema } from '../services/content/ThumbnailService';
 import { DeepLinkRecordSchema } from '../deepLinks';
@@ -689,6 +690,15 @@ const objects: BucketObject[] = [
 		summary: 'App sandbox reservations, visit assignments, and visit leases.',
 		mutability: 'cas',
 		owner: 'AppPoolStore',
+		tag: 'session',
+	},
+	{
+		name: 'PublicAppAdmissions',
+		key: paths.publicAppAdmissions,
+		schema: PublicAdmissionsSchema,
+		summary: 'Public sandbox capacity leases and recent cold starts across all projects.',
+		mutability: 'cas',
+		owner: 'PublicAdmissionStore',
 		tag: 'session',
 	},
 	{

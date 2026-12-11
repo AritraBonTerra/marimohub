@@ -53,6 +53,31 @@ describe('app pool admission and lifecycle', () => {
 			startupMs: 900_000,
 		});
 	};
+	it('starts the short lease when a slow cold start returns and expires abandoned waiters independently', async () => {
+		const service = new AppPoolService(
+			bucket,
+			sessions,
+			{ ...policy, initialLeaseMs: 60_000 },
+			undefined,
+			() => now,
+			'public',
+		);
+		const { member } = await admit('starter', v1, 'first', service);
+		await admit('waiter', v1, 'second', service);
+		now += 90_000;
+		await service.complete(pid, nid, member.session_id, member.operation_token);
+		expect(await service.canAccess(pid, nid, UserId.parse('waiter'), member.session_id)).toBe(
+			false,
+		);
+		expect(await service.canAccess(pid, nid, UserId.parse('starter'), member.session_id)).toBe(
+			true,
+		);
+		now += 60_000;
+		expect(await service.canAccess(pid, nid, UserId.parse('starter'), member.session_id)).toBe(
+			false,
+		);
+	});
+
 	it('binds a warm sandbox only under the current startup token', async () => {
 		const admission = await admit();
 		const id = createSandboxId();

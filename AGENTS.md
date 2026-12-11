@@ -232,6 +232,7 @@ These CAS-managed records also have one writer each:
 - `SessionService` owns each editor claim at
   `_system/editors/{pid}/{nid}.json`.
 - `WarmPoolStore` owns each deployment warm-pool record at `_system/warm-pools/{backend}.json`, including creation reservations, claims, and pending reclamation.
+- `PublicAdmissionStore` owns the deployment-wide session leases and cold-start history at `_system/public-app-admissions.json`.
 - `AppPoolStore` owns each app pool at `_system/app-pools/{pid}/{nid}.json` and each
   isolated public app pool at `_system/public-app-pools/{pid}/{nid}[.integrations].json`,
   including reservations, account assignments, visit leases, and retained deletion tombstones.

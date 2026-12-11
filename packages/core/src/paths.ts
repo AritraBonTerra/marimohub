@@ -376,6 +376,7 @@ export const paths = {
 	appPool: (projectId: ProjectId, notebookId: NotebookId) =>
 		`_system/app-pools/${projectId}/${notebookId}.json`,
 	appPoolsForProject: (projectId: ProjectId) => `_system/app-pools/${projectId}/`,
+	publicAppAdmissions: '_system/public-app-admissions.json',
 	publicAppPoolsPrefix: '_system/public-app-pools/',
 	publicAppPool: (
 		projectId: ProjectId,
