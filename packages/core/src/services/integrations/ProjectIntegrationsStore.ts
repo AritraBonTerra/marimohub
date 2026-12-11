@@ -2886,11 +2886,14 @@ export class ProjectIntegrationsStore implements ProjectIntegrationsService {
 		throw new NotFoundError(`Integration ${id} not found`);
 	}
 
-	private async activeIntegrations(projectId: ProjectId) {
+	private async activeIntegrations(
+		projectId: ProjectId,
+		renderScope: SessionRenderContext['scope'] = 'all',
+	) {
 		const scope = projectScope(projectId);
 		const [project, org] = await Promise.all([
 			this.store.listHeads(scope),
-			context.scope === 'project-only' ? Promise.resolve([]) : this.store.listHeads(ORG_SCOPE),
+			renderScope === 'project-only' ? Promise.resolve([]) : this.store.listHeads(ORG_SCOPE),
 		]);
 		// Shadowing keys off existence, not `enabled`: a disabled same-name project
 		// instance still suppresses the org one (that is the opt-out), and it keeps
@@ -2969,7 +2972,7 @@ export class ProjectIntegrationsStore implements ProjectIntegrationsService {
 		projectId: ProjectId,
 		context: SessionRenderContext,
 	): Promise<SessionRender | undefined> {
-		const active = (await this.activeIntegrations(projectId)).filter(
+		const active = (await this.activeIntegrations(projectId, context.scope)).filter(
 			({ head }) => head.kind !== 'mcp_server' && head.kind !== 'otlp_traces',
 		);
 		if (active.length === 0) return undefined;

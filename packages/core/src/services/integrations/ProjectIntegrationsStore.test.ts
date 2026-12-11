@@ -716,6 +716,34 @@ describe('ProjectIntegrationsStore', () => {
 		}
 	});
 
+	it('renders only enabled project integrations for a project-only session', async () => {
+		const registry = new IntegrationRegistry();
+		registry.register(echoKind);
+		const options = { bucket, registry, codec };
+		const project = new ProjectIntegrationsStore(options);
+		const org = new OrgIntegrationsStore(options);
+		await org.create({ kind: 'echo', name: 'shared', config: { token: 'org-secret' } }, ACTOR);
+		await project.create(
+			pid,
+			{ kind: 'echo', name: 'local', config: { token: 'local-secret' } },
+			ACTOR,
+		);
+		const disabled = await project.create(
+			pid,
+			{ kind: 'echo', name: 'disabled', config: { token: 'off' } },
+			ACTOR,
+		);
+		await project.update(pid, disabled.id, { enabled: false }, ACTOR);
+		const context = renderContext(createSessionId());
+		const all = await project.resolveForSession(pid, context);
+		expect(all?.vars.ECHO_SHARED_TOKEN).toBe('org-secret');
+		const scoped = await project.resolveForSession(pid, { ...context, scope: 'project-only' });
+		expect(scoped?.attachments.map(({ name }) => name)).toEqual(['local']);
+		expect(scoped?.vars.ECHO_LOCAL_TOKEN).toBe('local-secret');
+		expect(scoped?.vars.ECHO_SHARED_TOKEN).toBeUndefined();
+		expect(JSON.stringify(scoped)).not.toContain('org-secret');
+	});
+
 	it('resolveForSession renders enabled instances only; none → undefined', async () => {
 		const store = makeStore(bucket);
 		expect(await store.resolveForSession(pid, renderContext(createSessionId()))).toBeUndefined();
