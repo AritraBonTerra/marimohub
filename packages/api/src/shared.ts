@@ -731,14 +731,14 @@ export async function retirePublicApps(
 		? [nid]
 		: await listUnstoppedPublicApps(deps, pid).then(
 				(sessions) => [...new Set(sessions.map((s) => s.notebook_id))],
-				(err) => {
+				(err: unknown) => {
 					logPublicRetireFailure(pid, null, err);
 					return null;
 				},
 			);
 	if (!notebookIds) return false;
 	const stopped = await mapWithConcurrency(notebookIds, BUCKET_SCAN_CONCURRENCY, (notebookId) =>
-		retireNotebookPublicApps(deps, pid, notebookId).catch((err) => {
+		retireNotebookPublicApps(deps, pid, notebookId).catch((err: unknown) => {
 			logPublicRetireFailure(pid, notebookId, err);
 			return false;
 		}),

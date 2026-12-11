@@ -206,7 +206,9 @@ async function authorizePublicProxyRequest(
 		deps.services.projects.getProject(projectId, { consistency: 'validated' }).catch(() => null),
 		deps.services.notebooks
 			.getSecurityLabels(projectId, claims.nid, { consistency: 'validated' })
-			.catch((err) => (err instanceof NotFoundError ? ('not-found' as const) : ('error' as const))),
+			.catch((err: unknown) =>
+				err instanceof NotFoundError ? ('not-found' as const) : ('error' as const),
+			),
 	]);
 	if (!project || project.status === 'deleted' || project.security_labels !== undefined) {
 		return rejectProxy(404, 'NOT_FOUND', 'Session not found');

@@ -490,11 +490,12 @@ describe('App link routes', () => {
 			),
 			403,
 		);
-		const renamed = await expectOk<DeepLink>(
+		const renamed = await expectOk(
 			await api.request('POST', `${base}/sales/rename`, {
 				registration_id: link.registration_id,
 				new_slug: 'team/sales',
 			}),
+			'deep-links.rename',
 		);
 		expect(renamed).toMatchObject({ slug: 'team/sales', target, access: { mode: 'inherit' } });
 		await expectError(await api.request('GET', '/deep-links/sales'), 404);
@@ -502,11 +503,12 @@ describe('App link routes', () => {
 			renamed,
 		);
 		// A multi-segment slug still routes to the rename.
-		const again = await expectOk<DeepLink>(
+		const again = await expectOk(
 			await api.request('POST', `${base}/team/sales/rename`, {
 				registration_id: renamed.registration_id,
 				new_slug: 'revenue',
 			}),
+			'deep-links.rename',
 		);
 		expect(again.slug).toBe('revenue');
 		await expectError(

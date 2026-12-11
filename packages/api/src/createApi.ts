@@ -534,7 +534,7 @@ export function createApi(rawDeps: ApiDeps) {
 	// Mounted outside `/api/v1/*` so hub authN stays untouched; still enforces CSRF on POSTs.
 	const PUBLIC_API_PREFIX = '/api/public/v1';
 	app.use(`${PUBLIC_API_PREFIX}/*`, bodyLimit({ maxSize: 16 * 1024 }));
-	app.use(`${PUBLIC_API_PREFIX}/*`, async (c, next) => {
+	app.use(`${PUBLIC_API_PREFIX}/*`, async (c: Context<HonoEnv>, next) => {
 		c.header('Cache-Control', 'no-store');
 		c.header('X-Robots-Tag', 'noindex, nofollow');
 		const method = c.req.method;

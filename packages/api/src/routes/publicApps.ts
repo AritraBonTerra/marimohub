@@ -57,7 +57,7 @@ const PublicErrorSchema = z.object({
 	}),
 });
 
-const PublicAppInfoSchema = z
+export const PublicAppInfoSchema = z
 	.strictObject({
 		slug: DeepLinkSlugSchema,
 		title: z.string(),
@@ -66,7 +66,7 @@ const PublicAppInfoSchema = z
 	})
 	.openapi('PublicAppInfo');
 
-const PublicAppVisitSchema = z
+export const PublicAppVisitSchema = z
 	.strictObject({
 		slug: DeepLinkSlugSchema,
 		status: z.enum(['starting', 'running', 'ended']),
@@ -371,7 +371,7 @@ const leaveVisitRoute = createRoute({
 const app = createApp();
 app.openAPIRegistry.registerPath(resolveRoute);
 
-app.use('*', async (c, next) => {
+app.use('*', async (c: Context<HonoEnv>, next) => {
 	if (!c.get('deps').publicApps) {
 		return publicError(c, 404, 'NOT_FOUND', 'App link not found');
 	}
@@ -380,7 +380,8 @@ app.use('*', async (c, next) => {
 
 app.openapi({ ...resolveRoute, path: '/apps/:slug{[\\s\\S]+}', hide: true }, async (c) => {
 	const deps = c.get('deps');
-	const config = deps.publicApps!;
+	const config = deps.publicApps;
+	if (!config) return publicError(c, 404, 'NOT_FOUND', 'App link not found');
 	const throttled = throttleClient(c, config, 'resolve');
 	if (throttled) return throttled;
 	if (!publicAppLimits(config).resolve.consume('resolve')) {
@@ -406,7 +407,8 @@ app.openapi({ ...resolveRoute, path: '/apps/:slug{[\\s\\S]+}', hide: true }, asy
 
 app.openapi(startVisitRoute, async (c) => {
 	const deps = c.get('deps');
-	const config = deps.publicApps!;
+	const config = deps.publicApps;
+	if (!config) return publicError(c, 404, 'NOT_FOUND', 'App link not found');
 	const { slug } = c.req.valid('json');
 	const throttled = throttleClient(c, config, 'start');
 	if (throttled) return throttled;
@@ -519,7 +521,8 @@ app.openapi(startVisitRoute, async (c) => {
 
 app.openapi(currentVisitRoute, async (c) => {
 	const deps = c.get('deps');
-	const config = deps.publicApps!;
+	const config = deps.publicApps;
+	if (!config) return publicError(c, 404, 'NOT_FOUND', 'App link not found');
 	const throttled = throttleClient(c, config, 'current');
 	if (throttled) return throttled;
 	const verified = await openVerifiedVisit(c, deps);
@@ -609,7 +612,8 @@ app.openapi(currentVisitRoute, async (c) => {
 
 app.openapi(heartbeatVisitRoute, async (c) => {
 	const deps = c.get('deps');
-	const config = deps.publicApps!;
+	const config = deps.publicApps;
+	if (!config) return publicError(c, 404, 'NOT_FOUND', 'App link not found');
 	const throttled = throttleClient(c, config, 'heartbeat');
 	if (throttled) return throttled;
 	const verified = await openVerifiedVisit(c, deps);
@@ -667,7 +671,8 @@ app.openapi(heartbeatVisitRoute, async (c) => {
 
 app.openapi(leaveVisitRoute, async (c) => {
 	const deps = c.get('deps');
-	const config = deps.publicApps!;
+	const config = deps.publicApps;
+	if (!config) return publicError(c, 404, 'NOT_FOUND', 'App link not found');
 	const throttled = throttleClient(c, config, 'leave');
 	if (throttled) return throttled;
 	const token = c.req.header(PUBLIC_VISIT_TOKEN_HEADER)?.trim();

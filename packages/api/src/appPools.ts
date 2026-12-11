@@ -294,10 +294,12 @@ export async function fenceSupersededPublicApps(
 	if (open.length === 0) return true;
 	const members = await mapWithConcurrency(open, BUCKET_SCAN_CONCURRENCY, async (member) => ({
 		id: member.session_id,
-		session: await deps.services.sessions.getSession(pid, member.session_id).catch((error) => {
-			if (error instanceof NotFoundError) return null;
-			throw error;
-		}),
+		session: await deps.services.sessions
+			.getSession(pid, member.session_id)
+			.catch((error: unknown) => {
+				if (error instanceof NotFoundError) return null;
+				throw error;
+			}),
 	}));
 	// Read after the sessions, so none is judged by access older than its own.
 	const state = await readState();
@@ -391,10 +393,12 @@ async function sweepPublicAppPools(
 				);
 				await pool.reconcile(pid, nid, {
 					probe: async (member) => {
-						const session = await sessions.getSession(pid, member.session_id).catch((error) => {
-							if (error instanceof NotFoundError) return null;
-							throw error;
-						});
+						const session = await sessions
+							.getSession(pid, member.session_id)
+							.catch((error: unknown) => {
+								if (error instanceof NotFoundError) return null;
+								throw error;
+							});
 						if (!session) return 0;
 						if (
 							session.authorization_expires_at &&
