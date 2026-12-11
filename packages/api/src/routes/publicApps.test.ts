@@ -4,6 +4,8 @@ import {
 	AppPoolStore,
 	AppPoolService,
 	SandboxProvisioner,
+	WarmPoolService,
+	WarmPoolStore,
 	createServices,
 	ProjectIntegrationsStore,
 	defaultRegistry,
@@ -1802,6 +1804,39 @@ describe('Public launches', () => {
 		expect(options.workspaceArchive).toBeUndefined();
 		expect(options.workspaceOverlay).toBeUndefined();
 		expect(options.gitPrefix).toBeUndefined();
+	});
+
+	it('skips warm pools and filesystem snapshots for public launches', async () => {
+		// Git-backed notebooks disable snapshot restore even for member launches.
+		const t = await setupProjectAndNotebook();
+		await t.services.notebooks.setFsSnapshot(t.project.id, t.notebook.id, {
+			snapshot_id: 'snap-editor',
+			captured_at: new Date().toISOString(),
+		});
+		const compute = makeFakeSnapshotCompute();
+		const warmPool = new WarmPoolService(
+			new WarmPoolStore(t.bucket, 'kubernetes'),
+			compute,
+			t.services.sessions,
+			{
+				enabled: true,
+				size: 1,
+				profiles: [{ key: 'default', resources: {} }],
+				creationTimeoutMs: 300_000,
+				minimumRemainingMs: 60_000,
+			},
+		);
+		const reserve = vi.spyOn(warmPool, 'reserve');
+		const client = createTestApi({
+			bucket: t.bucket,
+			compute,
+			deps: { publicApps: makePublicConfig(), warmPool },
+		});
+		await publishLink(client, t.project.id, t.notebook.id, { slug: 'dash' });
+		const provision = vi.spyOn(SandboxProvisioner.prototype, 'provision');
+		expect((await openVisit(client, 'dash')).status).toBe('running');
+		expect(reserve).not.toHaveBeenCalled();
+		const [options] = provision.mock.calls[0];
 		expect(options.restoreFilesystemSnapshotId).toBeUndefined();
 		expect(options.existingSandbox).toBeUndefined();
 	});
