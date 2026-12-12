@@ -5401,6 +5401,39 @@ components:
           type: string
           format: ulid
           pattern: ^[0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{26}$
+        legacy_approval:
+          type: object
+          properties:
+            approved_integrations:
+              type: array
+              items:
+                type: object
+                properties:
+                  id:
+                    type: string
+                  name:
+                    type: string
+                  kind:
+                    type: string
+                  revision:
+                    type: string
+                required:
+                  - id
+                  - name
+                  - kind
+                  - revision
+                additionalProperties: false
+            excluded_grants:
+              type: array
+              items:
+                type: string
+                format: ulid
+                pattern: ^[0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{26}$
+          required:
+            - approved_integrations
+            - excluded_grants
+        integrations_blocked:
+          type: boolean
         previous_publication_id:
           anyOf:
             - type: string
@@ -5453,6 +5486,25 @@ components:
               - path
               - size_bytes
               - sha256
+            additionalProperties: false
+        approved_integrations:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+              name:
+                type: string
+              kind:
+                type: string
+              revision:
+                type: string
+            required:
+              - id
+              - name
+              - kind
+              - revision
             additionalProperties: false
         published_by:
           type: string
@@ -9290,6 +9342,8 @@ components:
                 type: number
               legacy:
                 type: boolean
+              integrated:
+                type: boolean
               replaces_session_id:
                 type: string
             required:
@@ -9430,6 +9484,8 @@ components:
                 type: number
               legacy:
                 type: boolean
+              integrated:
+                type: boolean
               replaces_session_id:
                 type: string
             required:
@@ -9519,6 +9575,8 @@ components:
               idle_since:
                 type: number
               legacy:
+                type: boolean
+              integrated:
                 type: boolean
               replaces_session_id:
                 type: string

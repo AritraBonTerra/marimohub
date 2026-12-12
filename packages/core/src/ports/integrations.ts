@@ -351,6 +351,8 @@ export interface IntegrationWorkloadContext {
 }
 
 export interface SessionRenderContext extends IntegrationWorkloadContext {
+	allowedIds?: readonly IntegrationId[];
+	approvedRevisions?: ReadonlyMap<IntegrationId, string>;
 	resolveFederatedCredentials?: FederatedCredentialResolver;
 }
 

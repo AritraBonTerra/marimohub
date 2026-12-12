@@ -64,7 +64,12 @@ const publish = async (files: { path: string; sha256: string }[] = [], versionId
 	services.publicPublications.publish(
 		pid,
 		nid,
-		{ version_id: versionId ?? (await preview()).version_id, files },
+		{
+			expected_publication_id: (await preview()).publication?.publication_id ?? null,
+			approved_integrations: [],
+			version_id: versionId ?? (await preview()).version_id,
+			files,
+		},
 		ACTOR,
 	);
 
@@ -158,6 +163,32 @@ describe('PublicPublicationService', () => {
 		await publish([helpers]);
 		await writeWorkspace('helpers.py', 'from lib import util\nY = 2\n');
 		await expect(publish([helpers])).rejects.toBeInstanceOf(ConflictError);
+	});
+
+	it('rejects a stale review on the next CAS attempt and accepts an equivalent retry', async () => {
+		const { version_id } = await preview();
+		const input = {
+			version_id,
+			files: [],
+			expected_publication_id: null,
+			approved_integrations: [],
+		};
+		const put = bucket.put.bind(bucket);
+		const sales = await salesFile();
+		vi.spyOn(bucket, 'put').mockImplementation(async (key, value, options) => {
+			if (key === nb().publicPublication) {
+				vi.mocked(bucket.put).mockRestore();
+				await publish([sales]);
+			}
+			return put(key, value, options);
+		});
+		await expect(
+			services.publicPublications.publish(pid, nid, input, ACTOR),
+		).rejects.toBeInstanceOf(ConflictError);
+		expect(
+			(await services.publicPublications.publish(pid, nid, { ...input, files: [sales] }, ACTOR))
+				.changed,
+		).toBe(false);
 	});
 
 	it('keeps its publication when the head write lands but reports a conflict', async () => {
@@ -332,7 +363,7 @@ describe('PublicPublicationService', () => {
 			'sales',
 			target,
 			link.registration_id,
-			{ mode: 'public' },
+			{ mode: 'public', expected_grant_id: null },
 			ACTOR,
 		);
 		const first = await services.deepLinks.publicAccessState(pid, nid);
@@ -351,8 +382,19 @@ describe('PublicPublicationService', () => {
 			const { version_id, files } = await service.preview(pid, nid);
 			const approved = index % 2 ? files.filter((file) => file.path === 'data/sales.csv') : [];
 			ids.push(
-				(await service.publish(pid, nid, { version_id, files: approved }, ACTOR)).publication
-					.publication_id,
+				(
+					await service.publish(
+						pid,
+						nid,
+						{
+							expected_publication_id: ids.at(-1) ?? null,
+							approved_integrations: [],
+							version_id,
+							files: approved,
+						},
+						ACTOR,
+					)
+				).publication.publication_id,
 			);
 			now += 1000;
 		}

@@ -14,7 +14,7 @@ import { mapWithConcurrency } from '../../concurrency';
 import { sha256Hex } from '../../internal/sha256';
 import { putIfAbsent, withCasRetry } from '../catalog/cas';
 import { listAllKeys, listAllPrefixes } from '../catalog/storage';
-import { readPublicPublicationHead } from './PublicPublicationService';
+import { PublicPublicationService, readPublicPublicationHead } from './PublicPublicationService';
 
 function sameTarget(a: DeepLinkTarget, b: DeepLinkTarget): boolean {
 	return a.kind === b.kind && a.project_id === b.project_id && a.notebook_id === b.notebook_id;
@@ -129,7 +129,7 @@ export class DeepLinkService {
 		slug: string,
 		target: DeepLinkTarget,
 		registrationId: string,
-		input: { mode: 'inherit' } | { mode: 'public'; allow_project_integrations?: boolean },
+		input: { mode: 'inherit' | 'public'; expected_grant_id: string | null },
 		actor: UserId,
 	): Promise<{ link: DeepLink; changed: boolean }> {
 		const canonical = this.slug(slug);
@@ -141,6 +141,8 @@ export class DeepLinkService {
 			if (current.record.registration_id !== registrationId) {
 				throw new ConflictError('App link registration has changed; refresh and try again');
 			}
+			if ((current.record.access.grant_id ?? null) !== input.expected_grant_id)
+				throw new ConflictError('App link access changed. Refresh and try again.');
 			const wasPublic = current.record.access.mode === 'public';
 			if (input.mode === 'inherit') {
 				if (!wasPublic) return { link: current.record, changed: false };
@@ -153,9 +155,7 @@ export class DeepLinkService {
 				});
 				return { link: next, changed: true };
 			}
-			const wantIntegrations = input.allow_project_integrations === true;
-			const hasIntegrations = current.record.access.allow_project_integrations === true;
-			if (wasPublic && hasIntegrations === wantIntegrations) {
+			if (wasPublic) {
 				return { link: current.record, changed: false };
 			}
 			const nextAccess: DeepLinkAccess = {
@@ -163,7 +163,6 @@ export class DeepLinkService {
 				grant_id: ulid(),
 				enabled_by: actor,
 				enabled_at: new Date().toISOString(),
-				...(wantIntegrations ? { allow_project_integrations: true } : {}),
 			};
 			const next: DeepLink = {
 				...current.record,
@@ -224,7 +223,11 @@ export class DeepLinkService {
 	 * link is public. Every change to a public link or to the publication head changes it,
 	 * atomically with that record.
 	 */
-	async publicAccessState(projectId: ProjectId, notebookId: NotebookId): Promise<string | null> {
+	async publicAccessState(
+		projectId: ProjectId,
+		notebookId: NotebookId,
+		expectedPublication?: string,
+	): Promise<string | null> {
 		const [links, publication] = await Promise.all([
 			this.list({ kind: 'app', project_id: projectId, notebook_id: notebookId }),
 			readPublicPublicationHead(this.bucket, projectId, notebookId),
@@ -233,6 +236,11 @@ export class DeepLinkService {
 			.filter(isPublicDeepLink)
 			.map((link) => link.access.grant_id)
 			.sort();
+		if (
+			publication?.integrations_blocked ||
+			(expectedPublication && publication?.publication_id !== expectedPublication)
+		)
+			return null;
 		if (grants.length === 0) return null;
 		return sha256Hex(
 			[...grants, ...(publication ? [`publication:${publication.publication_id}`] : [])].join('\n'),
@@ -286,7 +294,7 @@ export class DeepLinkService {
 
 	/**
 	 * Moves a link to a new slug with the same access; a public link gets a fresh grant. The new
-	 * slug is claimed before the old one is released, so a failure leaves the old link working.
+	 * slug stays private until the old grant has been released. A crash can leave both private.
 	 * `allowPublic` is the caller's authorization to issue a public grant; a link that became
 	 * public without it is a conflict.
 	 */
@@ -317,15 +325,7 @@ export class DeepLinkService {
 			...old,
 			registration_id: ulid(),
 			slug: to,
-			access: isPublicDeepLink(old)
-				? {
-						mode: 'public',
-						grant_id: ulid(),
-						enabled_by: actor,
-						enabled_at: new Date().toISOString(),
-						...(old.access.allow_project_integrations ? { allow_project_integrations: true } : {}),
-					}
-				: { mode: 'inherit' },
+			access: { mode: 'inherit' },
 		};
 		await withCasRetry(
 			this.bucket,
@@ -347,6 +347,14 @@ export class DeepLinkService {
 			},
 			{ onConflict: () => this.metrics.increment('deep_links.registration_conflicts') },
 		);
+		const destination = await this.read(to);
+		if (
+			!destination ||
+			'released' in destination.record ||
+			destination.record.registration_id !== next.registration_id ||
+			destination.record.access.mode !== 'inherit'
+		)
+			throw new ConflictError('Destination changed');
 		const released = await withCasRetry(this.bucket, async (cas) => {
 			const latest = await this.read(from);
 			// A removal, replacement or concurrent rename of the source wins: keeping this attempt's
@@ -372,24 +380,47 @@ export class DeepLinkService {
 			if (!released) throw new ConflictError('App link has changed; refresh and try again');
 			throw new NotFoundError('Notebook not found');
 		}
+		if (isPublicDeepLink(old)) {
+			const grant = ulid();
+			await new PublicPublicationService(this.bucket).transferLegacyGrant(
+				target.project_id,
+				target.notebook_id,
+				old.access.grant_id,
+				grant,
+			);
+			next.access = {
+				mode: 'public',
+				grant_id: grant,
+				enabled_by: actor,
+				enabled_at: new Date().toISOString(),
+			};
+			await withCasRetry(this.bucket, async (cas) => {
+				const held = await this.read(to);
+				if (held?.etag !== destination.etag) throw new ConflictError('Destination changed');
+				await cas.put(paths.deepLink(to), JSON.stringify(next), {
+					onlyIfEtagMatches: destination.etag,
+				});
+			});
+		}
 		return next;
 	}
 
-	async release(slug: string, target: DeepLinkTarget, registrationId: string): Promise<void> {
-		await withCasRetry(this.bucket, async (cas) => {
+	async release(slug: string, target: DeepLinkTarget, registrationId: string): Promise<boolean> {
+		return withCasRetry(this.bucket, async (cas) => {
 			const current = await this.read(slug);
-			if (!current || 'released' in current.record) return;
+			if (!current || 'released' in current.record) return true;
 			if (
 				current.record.registration_id !== registrationId ||
 				!sameTarget(current.record.target, target)
 			)
-				return;
+				return true;
 			// Keep a unique free marker: an unconditional DELETE could erase a replacement owner.
 			await cas.put(
 				paths.deepLink(slug),
 				JSON.stringify({ schema_version: 1, released: true, registration_id: registrationId }),
 				{ onlyIfEtagMatches: current.etag },
 			);
+			return isPublicDeepLink(current.record);
 		});
 	}
 

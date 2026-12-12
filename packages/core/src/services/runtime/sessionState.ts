@@ -31,6 +31,7 @@ export function sessionAppPoolNamespace(
 	session: Pick<Session, 'audience' | 'allow_project_integrations'>,
 ): AppPoolNamespace {
 	if (sessionAudience(session) !== 'public') return 'authenticated';
+	// Only pre-cutover members use this flag. It identifies their physical pool until reclamation.
 	return session.allow_project_integrations ? 'public-integrations' : 'public';
 }
 

@@ -2,7 +2,7 @@ import { decodeTime } from 'ulidx';
 import { z } from 'zod';
 import { MAX_WORKSPACE_BYTES, MAX_WORKSPACE_FILE_BYTES, MAX_WORKSPACE_FILES } from './constants';
 import { isSafeWorkspacePath, isWorkspaceInternalPath } from './integrations/remoteWorkspace';
-import { NotebookIdSchema, UserIdSchema, VersionIdSchema } from './schema';
+import { IntegrationIdSchema, NotebookIdSchema, UserIdSchema, VersionIdSchema } from './schema';
 import { ulidString, utcTimestamp } from './stringFormats';
 
 /**
@@ -25,6 +25,28 @@ export const PublicPublicationFileSchema = z.strictObject({
 });
 export type PublicPublicationFile = z.infer<typeof PublicPublicationFileSchema>;
 
+export const ApprovedIntegrationSchema = z.strictObject({
+	id: IntegrationIdSchema,
+	name: z.string(),
+	kind: z.string(),
+	revision: z.string(),
+});
+export type ApprovedIntegration = z.infer<typeof ApprovedIntegrationSchema>;
+
+export function approvalsCurrent(
+	approved: readonly ApprovedIntegration[],
+	live: readonly ApprovedIntegration[],
+) {
+	const byId = new Map(live.map((entry) => [entry.id, entry]));
+	return (
+		new Set(approved.map((entry) => entry.id)).size === approved.length &&
+		approved.every(({ id, name, kind, revision }) => {
+			const current = byId.get(id);
+			return current?.revision === revision && current.name === name && current.kind === kind;
+		})
+	);
+}
+
 /** Immutable record of one approved publication; `files` lists every staged file. */
 export const PublicPublicationManifestSchema = z.object({
 	schema_version: z.literal(1),
@@ -34,6 +56,7 @@ export const PublicPublicationManifestSchema = z.object({
 	commit: z.string().optional(),
 	entry_notebook: z.string(),
 	files: z.array(PublicPublicationFileSchema).max(PUBLIC_PUBLICATION_LIMITS.maxFiles),
+	approved_integrations: z.array(ApprovedIntegrationSchema).optional(),
 	published_by: UserIdSchema,
 	published_at: utcTimestamp(),
 });
@@ -48,6 +71,14 @@ export function publicationVersionSavedAt(publication: { version_id: string }): 
 export const PublicPublicationHeadSchema = z.object({
 	schema_version: z.literal(1),
 	publication_id: ulidString(),
+	// Legacy manifests are immutable. Preserve differing grant scopes until the next publish.
+	legacy_approval: z
+		.object({
+			approved_integrations: z.array(ApprovedIntegrationSchema),
+			excluded_grants: z.array(ulidString()),
+		})
+		.optional(),
+	integrations_blocked: z.boolean().optional(),
 	previous_publication_id: ulidString().nullable(),
 	updated_at: utcTimestamp(),
 });

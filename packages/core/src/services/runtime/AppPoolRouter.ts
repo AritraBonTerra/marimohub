@@ -40,6 +40,7 @@ export const AppPoolMemberSchema = z.object({
 	operation_expires_at: z.number(),
 	idle_since: z.number().optional(),
 	legacy: z.boolean().optional(),
+	integrated: z.boolean().optional(),
 	replaces_session_id: z.string().refine(SessionId.is).optional(),
 });
 
@@ -207,6 +208,7 @@ export function routeApp(
 		isEligibleAppMember(member, input.versionId, input.now, policy.admissionWindowMs),
 	);
 	const available = eligible
+		.filter((member) => !!member.integrated === !!input.reservation.integrated)
 		.filter(
 			(member) =>
 				policy.maxVisitsPerSession === undefined || occupancy(member) < policy.maxVisitsPerSession,

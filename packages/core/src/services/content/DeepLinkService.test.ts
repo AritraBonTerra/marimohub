@@ -400,12 +400,12 @@ describe('DeepLinkService', () => {
 			'team/sales',
 			first,
 			link.registration_id,
-			{ mode: 'public', allow_project_integrations: true },
+			{ mode: 'public', expected_grant_id: null },
 			ACTOR,
 		);
 		expect(enabled.changed).toBe(true);
 		expect(enabled.link.access.mode).toBe('public');
-		expect(enabled.link.access.allow_project_integrations).toBe(true);
+		expect(enabled.link.access.allow_project_integrations).toBeUndefined();
 		const firstGrant = enabled.link.access.grant_id;
 		expect(firstGrant).toBeTruthy();
 		const firstState = await state();
@@ -417,10 +417,19 @@ describe('DeepLinkService', () => {
 			'team/sales',
 			first,
 			link.registration_id,
-			{ mode: 'inherit' },
+			{ mode: 'inherit', expected_grant_id: firstGrant! },
 			ACTOR,
 		);
 		expect(disabled.changed).toBe(true);
+		await expect(
+			services.deepLinks.setAccess(
+				link.slug,
+				first,
+				link.registration_id,
+				{ mode: 'public', expected_grant_id: firstGrant! },
+				ACTOR,
+			),
+		).rejects.toBeInstanceOf(ConflictError);
 		expect(await state()).toBeNull();
 		expect(disabled.link.access).toEqual({ mode: 'inherit' });
 
@@ -429,7 +438,7 @@ describe('DeepLinkService', () => {
 			'team/sales',
 			first,
 			link.registration_id,
-			{ mode: 'public' },
+			{ mode: 'public', expected_grant_id: null },
 			ACTOR,
 		);
 		expect(reenabled.link.access.grant_id).not.toBe(firstGrant);
@@ -450,14 +459,14 @@ describe('DeepLinkService', () => {
 	});
 
 	describe('rename', () => {
-		const publicLink = async (allow_project_integrations?: boolean) => {
+		const publicLink = async () => {
 			const link = await register(first, 'sales');
 			return (
 				await services.deepLinks.setAccess(
 					link.slug,
 					first,
 					link.registration_id,
-					{ mode: 'public', allow_project_integrations },
+					{ mode: 'public', expected_grant_id: null },
 					ACTOR,
 				)
 			).link;
@@ -472,8 +481,8 @@ describe('DeepLinkService', () => {
 				allowPublic,
 			});
 
-		it('moves a public link with its integrations opt-in to a fresh grant', async () => {
-			const old = await publicLink(true);
+		it('moves a public link to a fresh grant', async () => {
+			const old = await publicLink();
 			const before = await services.deepLinks.publicAccessState(
 				first.project_id,
 				first.notebook_id,
@@ -482,7 +491,7 @@ describe('DeepLinkService', () => {
 			expect(renamed).toMatchObject({
 				slug: 'team/sales',
 				target: first,
-				access: { mode: 'public', allow_project_integrations: true, enabled_by: uid('renamer') },
+				access: { mode: 'public', enabled_by: uid('renamer') },
 			});
 			expect(renamed.registration_id).not.toBe(old.registration_id);
 			expect(renamed.access.grant_id).not.toBe(old.access.grant_id);
@@ -492,6 +501,19 @@ describe('DeepLinkService', () => {
 			expect(
 				await services.deepLinks.publicAccessState(first.project_id, first.notebook_id),
 			).not.toBe(before);
+		});
+
+		it('leaves the destination private if the source release fails', async () => {
+			const old = await publicLink();
+			const put = bucket.put.bind(bucket);
+			vi.spyOn(bucket, 'put').mockImplementation((key, value, options) =>
+				key === paths.deepLink(old.slug)
+					? Promise.reject(new Error('storage failure'))
+					: put(key, value, options),
+			);
+			await expect(rename(old, 'other')).rejects.toThrow('storage failure');
+			expect(await services.deepLinks.resolvePublic('sales')).toEqual(old);
+			expect((await services.deepLinks.resolve('other')).access.mode).toBe('inherit');
 		});
 
 		it('keeps a private link private and frees the old slug for reuse', async () => {
@@ -515,7 +537,7 @@ describe('DeepLinkService', () => {
 				old.slug,
 				first,
 				old.registration_id,
-				{ mode: 'public' },
+				{ mode: 'public', expected_grant_id: null },
 				ACTOR,
 			);
 			await expect(rename(old, 'other', false)).rejects.toBeInstanceOf(ConflictError);
@@ -537,7 +559,7 @@ describe('DeepLinkService', () => {
 						'sales',
 						first,
 						old.registration_id,
-						{ mode: 'inherit' },
+						{ mode: 'inherit', expected_grant_id: old.access.grant_id! },
 						ACTOR,
 					);
 				}

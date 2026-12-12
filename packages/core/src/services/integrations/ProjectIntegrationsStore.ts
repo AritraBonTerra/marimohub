@@ -2599,7 +2599,7 @@ export class ProjectIntegrationsStore implements ProjectIntegrationsService {
 		const scope = projectScope(projectId);
 		const [project, org] = await Promise.all([
 			this.store.listHeads(scope, options),
-			this.store.listHeads(ORG_SCOPE, options),
+			options?.projectOnly ? [] : this.store.listHeads(ORG_SCOPE, options),
 		]);
 		const projectNames = new Set(project.map((h) => h.name));
 		const [projectEntries, orgEntries] = await Promise.all([
@@ -2972,9 +2972,21 @@ export class ProjectIntegrationsStore implements ProjectIntegrationsService {
 		projectId: ProjectId,
 		context: SessionRenderContext,
 	): Promise<SessionRender | undefined> {
-		const active = (await this.activeIntegrations(projectId, context.scope)).filter(
-			({ head }) => head.kind !== 'mcp_server' && head.kind !== 'otlp_traces',
-		);
+		let active = (
+			await this.activeIntegrations(projectId, context.allowedIds ? 'project-only' : context.scope)
+		).filter(({ head }) => head.kind !== 'mcp_server' && head.kind !== 'otlp_traces');
+		if (context.allowedIds) {
+			const ids = new Set(context.allowedIds);
+			active = active.filter(({ head }) => ids.has(head.id));
+			if (
+				active.length !== context.allowedIds.length ||
+				active.some(
+					({ head }) =>
+						context.approvedRevisions && context.approvedRevisions.get(head.id) !== head.updated_at,
+				)
+			)
+				throw new UnavailableError('Approved integrations changed. Review the publication again.');
+		}
 		if (active.length === 0) return undefined;
 
 		const resolutionOperation = {};
