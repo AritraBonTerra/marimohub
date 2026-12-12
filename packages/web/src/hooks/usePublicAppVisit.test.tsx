@@ -72,6 +72,49 @@ afterEach(() => {
 });
 
 describe('usePublicAppVisit', () => {
+	it('confirms a warm visit after two transient failures and resumes normal heartbeats', async () => {
+		const calls = stubApi({
+			heartbeat: [{ status: 503, retryAfter: 7 }, 'offline', visit('running', 'renewed')],
+		});
+		const { result } = await openApp();
+		const beats = () => calls.filter(({ call }) => call === 'heartbeat');
+		await advance(5_000);
+		expect(beats()).toHaveLength(1);
+		await advance(6_999);
+		expect(beats()).toHaveLength(1);
+		await advance(1);
+		expect(beats()).toHaveLength(2);
+		await advance(4_000);
+		expect(beats()).toHaveLength(3);
+		await advance(HEARTBEAT_MS);
+		expect(beats()[3].token).toBe('renewed');
+		expect(result.current).toMatchObject({ sandboxUrl: SANDBOX_URL, error: null, ended: null });
+	});
+	it.each([429, 503])('honours Retry-After on a %s start', async (status) => {
+		const calls = stubApi({ start: [{ status, retryAfter: 7 }, visit('running')] });
+		const { result } = await openApp();
+		await advance(6_999);
+		expect(calls).toHaveLength(1);
+		await advance(1);
+		expect(calls).toHaveLength(2);
+		expect(result.current.sandboxUrl).toBe(SANDBOX_URL);
+	});
+	it('stops after three busy starts', async () => {
+		const calls = stubApi({ start: [{ status: 503 }] });
+		const { result } = await openApp();
+		await advance(5_999);
+		expect(calls).toHaveLength(2);
+		await advance(60_000);
+		expect(calls).toHaveLength(3);
+		expect(result.current.error?.code).toBe('ERROR');
+	});
+	it('does not retry a missing link', async () => {
+		const calls = stubApi({ start: [NOT_FOUND], resolve: [NOT_FOUND] });
+		const { result } = await openApp();
+		expect(result.current.ended).toBe('revoked');
+		expect(calls.map(({ call }) => call)).toEqual(['start', 'resolve']);
+	});
+
 	it('ends an expired session without restarting it, and reopens on request', async () => {
 		const calls = stubApi({
 			start: [visit('running'), visit('running', 'v1.second')],
@@ -108,8 +151,8 @@ describe('usePublicAppVisit', () => {
 			resolve: ['offline', { status: 503 }, PUBLIC],
 		});
 		const { result } = await openApp();
-		for (const _ of ['heartbeat offline', 'resolve offline', 'resolve unavailable']) {
-			await advance(HEARTBEAT_MS);
+		for (const delay of [5_000, 2_000, 4_000]) {
+			await advance(delay);
 			expect(result.current).toMatchObject({ ended: null, error: null });
 		}
 		await advance(HEARTBEAT_MS);

@@ -249,7 +249,11 @@ Key isolation guarantees:
   Viewers sharing a network and sandbox count once. The starter holds its slot
   until teardown. Other clients release theirs when their visits expire.
   A new visit has 60 seconds to heartbeat or poll a running app, which renews
-  the lease for four minutes. Direct kernel connections cannot extend idle time.
+  the lease for four minutes. The browser schedules its first heartbeat five
+  seconds after the app opens, then every 30 seconds after success. Failed
+  heartbeats retry after 2, 4, 8, then 16 seconds, up to 30 seconds. A busy
+  start (429 or 503) gets two retries after 2 and 4 seconds. Both schedules
+  respect longer `Retry-After` delays. Direct kernel connections cannot extend idle time.
   See [configuration](configuration.md) for the limits.
 - **Rate limits.** Each hub allows 120 resolves, 120 starts, 3,600 status polls,
   240 heartbeats and 120 leaves per client per minute, with a burst of the same

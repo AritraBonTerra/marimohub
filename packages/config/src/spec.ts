@@ -1902,7 +1902,7 @@ export const CONFIG_SPEC: ConfigGroup[] = [
 						id: 'MARIMOHUB_PUBLIC_APPS_INITIAL_LEASE_SECONDS',
 						name: 'Initial public visit lease in seconds',
 						description:
-							'Unconfirmed visit lifetime (45–120 seconds). Allows two 30-second heartbeat intervals. A heartbeat or running poll extends the visit to four minutes.',
+							'Unconfirmed visit lifetime (45–120 seconds). The browser schedules its first heartbeat after five seconds and retries transient failures with backoff. A heartbeat or running poll extends the visit to four minutes.',
 						default: '60',
 					},
 					{

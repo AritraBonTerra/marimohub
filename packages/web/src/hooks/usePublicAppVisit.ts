@@ -15,7 +15,7 @@ type VisitEnd = 'revoked' | 'ended';
 const MIN_POLL_SPACING_MS = 1_000;
 
 function pause(ms: number, signal: AbortSignal): Promise<void> {
-	if (ms <= 0) return Promise.resolve();
+	if (signal.aborted || ms <= 0) return Promise.resolve();
 	return new Promise((resolve) => {
 		const onAbort = () => {
 			window.clearTimeout(timer);
@@ -27,6 +27,28 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 		}, ms);
 		signal.addEventListener('abort', onAbort, { once: true });
 	});
+}
+
+function retryDelay(error: unknown, failures: number) {
+	const retryAfter = error instanceof PublicAppApiError ? error.retryAfterSeconds : undefined;
+	return Math.max(retryAfter ?? 0, Math.min(30, 2 ** failures)) * 1000;
+}
+
+async function startWithRetry(slug: string, signal: AbortSignal) {
+	for (let failures = 1; ; failures++) {
+		signal.throwIfAborted();
+		try {
+			return await startPublicAppVisit(slug, signal);
+		} catch (error) {
+			if (
+				failures >= 3 ||
+				!(error instanceof PublicAppApiError) ||
+				(error.status !== 429 && error.status !== 503)
+			)
+				throw error;
+			await pause(retryDelay(error, failures), signal);
+		}
+	}
 }
 
 /** The API answers 404 for an expired session and a private link alike; the slug tells which. */
@@ -76,12 +98,13 @@ export function usePublicAppVisit(slug: string, defaultHeartbeatSeconds = 30): P
 		// Per attempt: reusing a visit would race the leave sent when its attempt is cleaned up.
 		let visitToken: string | undefined;
 
-		const scheduleHeartbeat = () => {
+		let failures = 0;
+		const scheduleHeartbeat = (delayMs?: number) => {
 			if (!active) return;
 			const intervalMs = Math.max(5_000, heartbeatIntervalRef.current * 1000);
 			heartbeatTimer = window.setTimeout(() => {
 				void runHeartbeat();
-			}, intervalMs);
+			}, delayMs ?? intervalMs);
 		};
 
 		const endVisit = (reason: VisitEnd) => {
@@ -96,6 +119,7 @@ export function usePublicAppVisit(slug: string, defaultHeartbeatSeconds = 30): P
 			try {
 				const next = await heartbeatPublicAppVisit(visitToken, controller.signal);
 				if (!active) return;
+				failures = 0;
 				visitToken = next.visit_token;
 				heartbeatIntervalRef.current = next.heartbeat_interval_seconds;
 				if (next.status === 'running' && next.sandbox_url) {
@@ -112,13 +136,13 @@ export function usePublicAppVisit(slug: string, defaultHeartbeatSeconds = 30): P
 				const failure = await explainVisitError(err, slug, controller.signal);
 				if (!active) return;
 				if ('ended' in failure) endVisit(failure.ended);
-				else scheduleHeartbeat();
+				else scheduleHeartbeat(retryDelay(failure.error, ++failures));
 			}
 		};
 
 		const boot = async () => {
 			try {
-				let visit = await startPublicAppVisit(slug, controller.signal);
+				let visit = await startWithRetry(slug, controller.signal);
 				if (!active) return;
 				visitToken = visit.visit_token;
 				heartbeatIntervalRef.current = visit.heartbeat_interval_seconds;
@@ -148,7 +172,7 @@ export function usePublicAppVisit(slug: string, defaultHeartbeatSeconds = 30): P
 				if (visit.status === 'running' && visit.sandbox_url) {
 					setSandboxUrl(visit.sandbox_url);
 					setIsProvisioning(false);
-					scheduleHeartbeat();
+					scheduleHeartbeat(5_000);
 				} else {
 					setSandboxUrl(null);
 					setIsProvisioning(false);
