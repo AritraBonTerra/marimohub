@@ -266,9 +266,11 @@ export class DeepLinkService {
 		projectId: ProjectId,
 		notebookId: NotebookId,
 		expectedPublication?: string,
+		mode: 'indexed' | 'reconcile' = 'reconcile',
 	): Promise<string | null> {
 		return (
-			(await this.publicAccessSnapshot(projectId, notebookId, expectedPublication))?.state ?? null
+			(await this.publicAccessSnapshot(projectId, notebookId, expectedPublication, undefined, mode))
+				?.state ?? null
 		);
 	}
 	async publicAccessSnapshot(
@@ -276,9 +278,10 @@ export class DeepLinkService {
 		notebookId: NotebookId,
 		expectedPublication?: string,
 		requiredGrant?: string,
+		mode: 'indexed' | 'reconcile' = requiredGrant ? 'indexed' : 'reconcile',
 	) {
 		const [links, publication] = await Promise.all([
-			this.list({ kind: 'app', project_id: projectId, notebook_id: notebookId }),
+			this.list({ kind: 'app', project_id: projectId, notebook_id: notebookId }, mode),
 			readPublicPublicationHead(this.bucket, projectId, notebookId),
 		]);
 		let publicLinks = links.filter(isPublicDeepLink);

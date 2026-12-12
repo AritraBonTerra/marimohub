@@ -102,7 +102,13 @@ export function publicSessionPolicy(
 			return admissions.release(sessionId);
 		},
 		async bind() {
-			const admissionState = await deps.services.deepLinks.publicAccessState(pid, nid);
+			// The grant check already reconciled a reused slug before admission.
+			const admissionState = await deps.services.deepLinks.publicAccessState(
+				pid,
+				nid,
+				undefined,
+				'indexed',
+			);
 			const publicAccessState = sessionAccessState(admissionState, integrated);
 			const recheckAccess = async (...labels: unknown[]) => {
 				assertUnlabeled(...labels);
