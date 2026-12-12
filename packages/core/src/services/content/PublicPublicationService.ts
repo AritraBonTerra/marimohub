@@ -38,7 +38,7 @@ import { withCasRetry } from '../catalog/cas';
 import { deleteByPrefix, listAllObjects, listAllPrefixes } from '../catalog/storage';
 import { assertNotMoving } from './notebookMoveRecord';
 
-/** Superseded publications older than this may be deleted; no start reads one for that long. */
+/** Minimum age from publication ID creation, not from the time the head was replaced. */
 export const PUBLIC_PUBLICATION_RETENTION_MS = 60 * 60_000;
 
 const HASH_CONCURRENCY = 4;
