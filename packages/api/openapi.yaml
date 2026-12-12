@@ -10686,7 +10686,9 @@ paths:
       parameters:
         - schema:
             type: string
+            description: Continuation cursor from the previous page (1–1024 characters).
           required: false
+          description: Continuation cursor from the previous page (1–1024 characters).
           name: cursor
           in: query
       responses:
@@ -10767,6 +10769,12 @@ paths:
                 required:
                   - success
                   - data
+        '400':
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           description: Authentication required
           content:

@@ -466,7 +466,14 @@ const inspectPublicPools = createRoute({
 	description:
 		'Read-only snapshot of recorded public pool members, assignments and visit leases. Scans one page of up to 250 records across both namespaces. Empty deletion markers count toward the limit and are omitted. Pass next_cursor as cursor to continue. The incomplete flag indicates truncation or an unreadable record. Requires a super-admin browser session.',
 	security: SESSION_ONLY_SECURITY,
-	request: { query: z.object({ cursor: z.string().optional() }) },
+	request: {
+		query: z.object({
+			cursor: z
+				.string()
+				.describe('Continuation cursor from the previous page (1–1024 characters).')
+				.optional(),
+		}),
+	},
 	responses: {
 		200: jsonContent(
 			z.object({
@@ -496,6 +503,7 @@ const inspectPublicPools = createRoute({
 			'Public pool snapshot',
 		),
 		...commonErrors(),
+		...errorResponses(400),
 	},
 });
 
@@ -642,10 +650,10 @@ app.openapi(inspectPublicPools, async (c) => {
 	assertSessionAuthenticated(c, 'inspect public app pools');
 	await assertSuperAdmin(c.get('user'), deps);
 	c.header('Cache-Control', 'no-store');
-	const { scans, incomplete, next_cursor } = await AppPoolStore.inspectPublic(
-		deps.bucket,
-		c.req.valid('query').cursor,
-	);
+	const { cursor } = c.req.valid('query');
+	if (cursor !== undefined && (cursor.length === 0 || cursor.length > 1024))
+		throw new BadRequestError('Invalid cursor');
+	const { scans, incomplete, next_cursor } = await AppPoolStore.inspectPublic(deps.bucket, cursor);
 	const pools = scans.flatMap(({ namespace, entries }) =>
 		entries.flatMap(({ project_id, notebook_id, pool }) => {
 			if (

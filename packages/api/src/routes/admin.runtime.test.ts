@@ -93,6 +93,32 @@ describe('GET /admin/runtime', () => {
 		expect(del).not.toHaveBeenCalled();
 	});
 
+	it('rejects invalid public pool cursors without hiding storage outages', async () => {
+		const {
+			request,
+			deps: { bucket },
+		} = await runtimeApi();
+		const path = '/admin/runtime/public-pools';
+		const list = bucket.list.bind(bucket);
+		vi.spyOn(bucket, 'list').mockImplementation(async (options) => {
+			if (options?.prefix !== paths.publicAppPoolsPrefix) return list(options);
+			if (options.cursor === 'stale') throw new Error('list failed for "pools": 400 Bad Request');
+			if (options.cursor === 'garbage') throw new Error('Invalid continuation token');
+			throw new Error('Storage unavailable');
+		});
+		for (const cursor of ['garbage', 'stale', '', 'x'.repeat(1025)]) {
+			const error = await expectError(
+				await request('GET', `${path}?cursor=${cursor}`),
+				400,
+				'BAD_REQUEST',
+			);
+			expect(error.message).toBe('Invalid cursor');
+		}
+		for (const query of ['', '?cursor=valid']) {
+			await expectError(await request('GET', `${path}${query}`), 500, 'INTERNAL_ERROR');
+		}
+	});
+
 	it('pages past an entire page of public pool deletion markers', async () => {
 		const {
 			request,

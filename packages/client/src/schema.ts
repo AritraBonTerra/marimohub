@@ -9732,6 +9732,7 @@ export interface operations {
 	'admin.runtime.publicPools': {
 		parameters: {
 			query?: {
+				/** @description Continuation cursor from the previous page (1–1024 characters). */
 				cursor?: string;
 			};
 			header?: never;
@@ -9769,6 +9770,15 @@ export interface operations {
 							}[];
 						};
 					};
+				};
+			};
+			/** @description Bad request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
 				};
 			};
 			/** @description Authentication required */
