@@ -13,6 +13,7 @@ import {
 	DEFAULT_APP_POOL_POLICY,
 	Millis,
 	ProxyExposure,
+	PublicAdmissionStore,
 	PublicPublicationManifestSchema,
 	PublicPublicationHeadSchema,
 	NotebookMetaSchema,
@@ -1075,6 +1076,18 @@ describe('Public access changes', () => {
 		expect(await t.heartbeat(c.visit_token)).toBe(200);
 	});
 
+	it('replaces both aging replicas for viewers behind the same NAT', async () => {
+		const publicApps = makePublicConfig({ maxLifetimeMs: Millis.minutes(30) });
+		publicApps.poolPolicy.admissionWindowMs = Millis.minutes(25);
+		publicApps.poolPolicy.maxVisitsPerSession = 1;
+		const t = await setup({ links: [{ slug: 'one' }], deps: { publicApps } });
+		for (let i = 0; i < 2; i++) await openVisit(t.client, 'one');
+		expect(await t.live()).toHaveLength(2);
+		vi.spyOn(Date, 'now').mockReturnValue(Date.now() + Millis.minutes(25));
+		for (let i = 0; i < 2; i++) expect((await openVisit(t.client, 'one')).status).toBe('running');
+		expect(await t.live()).toHaveLength(4);
+	});
+
 	it.each(['join', 'reserve', 'sweep'])(
 		'adopts a rollback sandbox with an existing admission record on %s',
 		async (action) => {
@@ -1093,12 +1106,16 @@ describe('Public access changes', () => {
 			if (action === 'join') await openVisit(t.client, 'one');
 			if (action === 'sweep') await sweepAppPools(t.client.deps);
 			if (action === 'reserve') {
+				const list = vi.spyOn(t.bucket, 'list');
 				const response = await t.client.app.request('/api/public/v1/visits', {
 					method: 'POST',
 					headers: { 'Content-Type': 'application/json' },
 					body: JSON.stringify({ slug: 'two' }),
 				});
 				expect(response.status).toBe(429);
+				expect(
+					list.mock.calls.some(([options]) => options?.prefix === paths.publicAppPoolsPrefix),
+				).toBe(false);
 			}
 			expect(JSON.parse(await (await t.bucket.get(key))!.text())).toMatchObject({
 				leases: [{ session_id: session.session_id }],
@@ -1107,20 +1124,31 @@ describe('Public access changes', () => {
 		},
 	);
 
-	it('sweeps missing and terminal sessions before their leases expire', async () => {
+	it('sweeps missing sessions but holds terminal leases until sandbox reclamation', async () => {
 		const t = await setup();
 		await openVisit(t.client, 'one');
 		const [session] = await t.live();
+		const path = paths.session(t.project.id, session.session_id);
+		const terminal = {
+			...(await t.services.sessions.getSession(t.project.id, session.session_id)),
+			status: 'terminated',
+		};
+		expect(terminal.sandbox_id).toBeDefined();
+		await t.bucket.put(path, JSON.stringify(terminal));
 		const key = paths.publicAppAdmissions;
-		const record = JSON.parse(await (await t.bucket.get(key))!.text());
-		await expectOk(await t.setAccess('one', { mode: 'inherit' }));
+		const read = async () => JSON.parse(await (await t.bucket.get(key))!.text());
+		const record = await read();
 		record.leases.push({ ...record.leases[0], session_id: createSessionId() });
 		await t.bucket.put(key, JSON.stringify(record));
-		await sweepAppPools(t.client.deps);
-		expect((await t.services.sessions.getSession(t.project.id, session.session_id)).status).toBe(
-			'terminated',
+		const store = new PublicAdmissionStore(t.bucket);
+		await store.reap(t.client.deps.publicApps!.maxLifetimeMs);
+		expect((await read()).leases).toMatchObject([{ session_id: session.session_id }]);
+		await t.bucket.put(
+			path,
+			JSON.stringify({ ...terminal, sandbox_reclaimed_at: new Date().toISOString() }),
 		);
-		expect(JSON.parse(await (await t.bucket.get(key))!.text()).leases).toEqual([]);
+		await store.reap(t.client.deps.publicApps!.maxLifetimeMs);
+		expect((await read()).leases).toEqual([]);
 	});
 
 	it('skips a corrupt unrelated public pool on first admission', async () => {

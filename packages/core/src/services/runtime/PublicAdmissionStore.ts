@@ -32,7 +32,9 @@ export const PublicAdmissionsSchema = z.object({
 
 type Admissions = z.infer<typeof PublicAdmissionsSchema>;
 type Lease = z.infer<typeof LeaseSchema>;
+type Target = Pick<Lease, 'project_id' | 'notebook_id' | 'session_id'>;
 export interface PublicAdmissionLimits {
+	poolPolicy?: { admissionWindowMs?: number };
 	maxLifetimeMs: number;
 	maxConcurrentSessions: number;
 	maxSessionsPerClient: number;
@@ -46,7 +48,7 @@ export const PUBLIC_SANDBOX_GRACE_MS = Millis.minutes(2);
 
 type Mutation = {
 	update: (record: Admissions, now: number) => Promise<void>;
-	inventory?: { maxLifetimeMs: number; join?: SessionId; sweep?: boolean };
+	inventory?: { maxLifetimeMs: number; target?: Target };
 };
 type Pending = Mutation & { resolve: () => void; reject: (error: unknown) => void };
 const queues = new WeakMap<Bucket, Pending[]>();
@@ -57,15 +59,30 @@ export class PublicAdmissionStore {
 		private readonly now: () => number = Date.now,
 	) {}
 
-	private async reconcile(record: Admissions, now: number, lifetime: number, sweep: boolean) {
+	private async reconcile(
+		record: Admissions,
+		now: number,
+		lifetime: number,
+		sweep: boolean,
+		targets?: Target[],
+	) {
 		const members = new Map<SessionId, { member: AppPoolMember; pool: AppPool }>();
 		const leases = new Map(record.leases.map((lease) => [lease.session_id, lease]));
 		for (const namespace of PUBLIC_APP_POOL_NAMESPACES) {
-			const { entries, incomplete } = await new AppPoolStore(
-				this.bucket,
-				undefined,
-				namespace,
-			).inspectAll();
+			const store = new AppPoolStore(this.bucket, undefined, namespace);
+			const read = store.reader();
+			const { entries, incomplete } = targets
+				? {
+						entries: await Promise.all(
+							targets.map(async ({ project_id, notebook_id }) => ({
+								project_id,
+								notebook_id,
+								pool: await read(project_id, notebook_id),
+							})),
+						),
+						incomplete: false,
+					}
+				: await store.inspectAll();
 			if (incomplete)
 				logOperationalError(
 					'public_pool_inventory_incomplete',
@@ -107,7 +124,8 @@ export class PublicAdmissionStore {
 					return null;
 				}
 				const session = await readStored(SessionSchema, object, path);
-				if (isTerminal(session.status)) return null;
+				if (isTerminal(session.status) && (!session.sandbox_id || session.sandbox_reclaimed_at))
+					return null;
 				if (sweep && pool) this.keepActiveClients(lease, now, pool);
 				return lease;
 			},
@@ -144,19 +162,20 @@ export class PublicAdmissionStore {
 						const now = this.now();
 						record.leases = record.leases.filter((lease) => lease.expires_at > now);
 						record.starts = record.starts.filter((start) => start.at > now - 60_000);
-						const inventory = batch.find(
-							({ inventory }) =>
-								inventory &&
-								(!inventory.join ||
-									!record.leases.some((lease) => lease.session_id === inventory.join)),
-						)?.inventory;
-						if (inventory)
-							await this.reconcile(
-								record,
-								now,
-								inventory.maxLifetimeMs,
-								batch.some((item) => item.inventory?.sweep),
-							);
+						const inventories = batch.flatMap(({ inventory }) => {
+							if (!inventory) return [];
+							const { target } = inventory;
+							if (target && record.leases.some((lease) => lease.session_id === target.session_id))
+								return [];
+							return [inventory];
+						});
+						const sweep = inventories.some(({ target }) => !target);
+						if (inventories.length > 0) {
+							// After bootstrap, requests adopt rollback members only in the affected notebooks.
+							const targets =
+								object && !sweep ? inventories.flatMap(({ target }) => target ?? []) : undefined;
+							await this.reconcile(record, now, inventories[0].maxLifetimeMs, sweep, targets);
+						}
 						const outcomes: (() => void)[] = [];
 						for (const item of batch) {
 							try {
@@ -170,7 +189,7 @@ export class PublicAdmissionStore {
 							}
 						}
 						const data = JSON.stringify(record);
-						if (data !== before || (!object && inventory && !inventory.sweep))
+						if (data !== before || (!object && inventories.length > 0 && !sweep))
 							await cas.put(
 								key,
 								data,
@@ -193,17 +212,6 @@ export class PublicAdmissionStore {
 		queues.delete(this.bucket);
 	}
 
-	// Keep the cold starter charged until teardown. Other clients count only while visiting.
-	private async pruneClients(lease: Lease, now: number) {
-		if (lease.clients.length === 0) return;
-		const store = new AppPoolStore(
-			this.bucket,
-			undefined,
-			lease.integrations ? 'public-integrations' : 'public',
-		);
-		const pool = await store.read(lease.project_id, lease.notebook_id);
-		this.keepActiveClients(lease, now, pool);
-	}
 	private keepActiveClients(lease: Lease, now: number, pool: AppPool | null) {
 		const active = new Set(
 			pool?.assignments
@@ -232,21 +240,21 @@ export class PublicAdmissionStore {
 				record.leases.push({ ...input, owner: client, clients: [] });
 				record.starts.push({ client, at: now });
 			},
-			{ maxLifetimeMs: limits.maxLifetimeMs },
+			{ maxLifetimeMs: limits.maxLifetimeMs, target: input },
 		);
 	}
 
-	async join(sessionId: SessionId, client: string, limits: PublicAdmissionLimits) {
+	async join(target: Target, client: string, limits: PublicAdmissionLimits) {
 		await this.mutate(
 			async (record, now) => {
-				const lease = record.leases.find((item) => item.session_id === sessionId);
+				const lease = record.leases.find((item) => item.session_id === target.session_id);
 				if (!lease) throw new UnavailableError('Public session is no longer available');
 				if (lease.owner === client) return;
 				if (lease.clients.includes(client)) return;
 				await this.checkClient(record, lease, client, limits, now);
 				lease.clients.push(client);
 			},
-			{ maxLifetimeMs: limits.maxLifetimeMs, join: sessionId },
+			{ maxLifetimeMs: limits.maxLifetimeMs, target },
 		);
 	}
 
@@ -257,16 +265,44 @@ export class PublicAdmissionStore {
 		limits: PublicAdmissionLimits,
 		now: number,
 	) {
-		const held = () =>
-			record.leases.filter((lease) => lease.owner === client || lease.clients.includes(client));
-		const full = () =>
-			held().length >= limits.maxSessionsPerClient ||
-			held().filter(
-				(lease) => lease.project_id === input.project_id && lease.notebook_id === input.notebook_id,
-			).length >= limits.maxSessionsPerClientPerNotebook;
-		if (!full()) return;
-		for (const lease of held()) if (lease.owner !== client) await this.pruneClients(lease, now);
-		if (full()) throw new ResourceExhaustedError('Public client capacity reached');
+		const held = record.leases.filter(
+			(lease) => lease.owner === client || lease.clients.includes(client),
+		);
+		const sameNotebook = (lease: Lease) =>
+			lease.project_id === input.project_id && lease.notebook_id === input.notebook_id;
+		if (
+			held.length < limits.maxSessionsPerClient &&
+			held.filter(sameNotebook).length < limits.maxSessionsPerClientPerNotebook
+		)
+			return;
+
+		const plain = new AppPoolStore(this.bucket, undefined, 'public').reader();
+		const integrations = new AppPoolStore(this.bucket, undefined, 'public-integrations').reader();
+		const window = limits.poolPolicy?.admissionWindowMs;
+		let total = 0;
+		let notebook = 0;
+		for (const lease of held) {
+			const local = sameNotebook(lease);
+			const read = lease.integrations ? integrations : plain;
+			const pool =
+				local || lease.owner !== client ? await read(lease.project_id, lease.notebook_id) : null;
+			if (lease.owner !== client) {
+				this.keepActiveClients(lease, now, pool);
+				if (!lease.clients.includes(client)) continue;
+			}
+			// The starter still pays for aging sandboxes across the deployment until teardown.
+			total++;
+			if (!local) continue;
+			const member = pool?.members.find((m) => m.session_id === lease.session_id);
+			if (
+				member &&
+				(member.state === 'draining' || (window !== undefined && now >= member.created_at + window))
+			)
+				continue;
+			notebook++;
+		}
+		if (total >= limits.maxSessionsPerClient || notebook >= limits.maxSessionsPerClientPerNotebook)
+			throw new ResourceExhaustedError('Public client capacity reached');
 	}
 
 	release(sessionId: SessionId) {
@@ -276,6 +312,6 @@ export class PublicAdmissionStore {
 	}
 
 	reap(maxLifetimeMs: number) {
-		return this.mutate(async () => {}, { maxLifetimeMs, sweep: true });
+		return this.mutate(async () => {}, { maxLifetimeMs });
 	}
 }

@@ -2371,7 +2371,7 @@ async function startNotebookSessionOnce(
 			if (admission?.newGeneration) {
 				try {
 					await publicAdmissions.join(
-						reusableCandidate.session_id,
+						{ project_id: pid, notebook_id: nid, session_id: reusableCandidate.session_id },
 						publicAccess.clientHash,
 						publicAccess.config,
 					);

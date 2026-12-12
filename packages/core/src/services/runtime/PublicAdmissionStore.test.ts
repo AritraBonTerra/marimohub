@@ -50,7 +50,7 @@ describe('PublicAdmissionStore', () => {
 		const policy = { ...limits, coldStartsPerClientPerMinute: 1 };
 		await store.reserve(first, 'a', policy);
 		await store.reserve(first, 'a', policy);
-		for (let i = 0; i < 50; i++) await store.join(first.session_id, 'a', policy);
+		for (let i = 0; i < 50; i++) await store.join(first, 'a', policy);
 		expect((await read(bucket)).starts).toHaveLength(1);
 		await store.release(first.session_id);
 		await store.release(first.session_id);
@@ -70,7 +70,7 @@ describe('PublicAdmissionStore', () => {
 		await store.reserve(lease(), 'a', policy);
 		const other = lease();
 		await store.reserve(other, 'b', policy);
-		await expect(store.join(other.session_id, 'a', policy)).rejects.toThrow(ResourceExhaustedError);
+		await expect(store.join(other, 'a', policy)).rejects.toThrow(ResourceExhaustedError);
 		await expect(store.reserve(lease(), 'a', policy)).rejects.toThrow(ResourceExhaustedError);
 	});
 
@@ -90,8 +90,7 @@ describe('PublicAdmissionStore', () => {
 			return put(...args);
 		});
 		const viewers = Array.from({ length: 32 }, (_, i) => String(i));
-		const join = () =>
-			Promise.all(viewers.map((client) => store().join(first.session_id, client, limits)));
+		const join = () => Promise.all(viewers.map((client) => store().join(first, client, limits)));
 		await join();
 		expect((await read(bucket)).leases[0].clients).toEqual(viewers);
 		await join();

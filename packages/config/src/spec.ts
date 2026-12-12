@@ -1881,7 +1881,7 @@ export const CONFIG_SPEC: ConfigGroup[] = [
 						id: 'MARIMOHUB_PUBLIC_APPS_MAX_SESSIONS_PER_CLIENT_PER_NOTEBOOK',
 						name: 'Public sandboxes per client per notebook',
 						description:
-							'Distinct sandboxes per client on one notebook, across both pools. Two accommodates a shared audience filling both default replicas.',
+							'Distinct sandboxes per client on one notebook across both pools. Draining sandboxes and those past their admission window are excluded from this limit so viewers behind a shared IP can start replacements. Both still count toward the overall client and deployment caps.',
 						default: '2',
 					},
 					{
