@@ -65,6 +65,7 @@ export { HostRetryStore } from './runtime/HostRetryStore';
 export type { HostRetryClaim, HostRetryReply } from './runtime/HostRetryStore';
 export { DeepLinkService } from './content/DeepLinkService';
 export {
+	DamagedPublicationError,
 	PUBLIC_PUBLICATION_RETENTION_MS,
 	isPublicAppIntegration,
 	reviewProjectIntegrations,

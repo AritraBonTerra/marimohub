@@ -143,8 +143,15 @@ function missingIfCorrupt(error: unknown) {
 	throw error;
 }
 
+export class DamagedPublicationError extends ConflictError {
+	readonly name = 'DamagedPublicationError';
+	constructor(cause?: StoredObjectError) {
+		super('The stored public publication is damaged and requires operator repair.', { cause });
+	}
+}
+
 function conflictIfCorrupt(error: unknown): never {
-	if (error instanceof StoredObjectError) throw drifted('The publication');
+	if (error instanceof StoredObjectError) throw new DamagedPublicationError(error);
 	throw error;
 }
 
@@ -432,7 +439,7 @@ export class PublicPublicationService {
 			conflictIfCorrupt,
 		);
 		const active = initial && (await this.manifest(projectId, notebookId, initial.publication_id));
-		if (initial && !active) throw drifted('The publication');
+		if (initial && !active) throw new DamagedPublicationError();
 		if (
 			active &&
 			active.version_id === committed.versionId &&
@@ -510,7 +517,7 @@ export class PublicPublicationService {
 				await assertVersion();
 				if (head) {
 					const current = await this.manifest(projectId, notebookId, head.publication_id);
-					if (!current) throw drifted('The publication');
+					if (!current) throw new DamagedPublicationError();
 					if (equivalent(current, files)) return current;
 				}
 				if ((head?.publication_id ?? null) !== input.expected_publication_id)

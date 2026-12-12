@@ -17,6 +17,7 @@ import { routePath } from 'hono/route';
 import {
 	UPLOAD_PART_BYTES,
 	DomainError,
+	DamagedPublicationError,
 	IntegrationId,
 	MAX_REQUEST_BYTES,
 	MAX_WORKSPACE_FILE_BYTES,
@@ -288,7 +289,7 @@ export function createApi(rawDeps: ApiDeps) {
 			return fail(c, code, err.message || res.statusText || 'Request failed', err.status);
 		}
 		if (err instanceof DomainError) {
-			if (err.status >= 500) {
+			if (err.status >= 500 || err instanceof DamagedPublicationError) {
 				logEvent({
 					level: 'error',
 					event: 'request_error',

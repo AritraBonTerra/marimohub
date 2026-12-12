@@ -135,7 +135,7 @@ const publish = createRoute({
 	tags: ['App links'],
 	summary: 'Publish the reviewed notebook version and files for public app links',
 	description:
-		'Copies the reviewed version and files into a new immutable publication for the notebook’s public links. A 409 means the publication, version, files or approved integrations changed since the review; the active publication is unchanged. Publishing stops every public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the publication is active but some sandboxes are still stopping. Repeating the same request retries the teardown without publishing again.',
+		'Copies the reviewed version and files into a new immutable publication for the notebook’s public links. A 409 leaves the active publication unchanged. Review changed inputs again. A damaged stored publication requires operator repair. Publishing stops every public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the publication is active but some sandboxes are still stopping. Repeating the same request retries the teardown without publishing again.',
 	security: SESSION_ONLY_SECURITY,
 	request: { params: NotebookIdParam, body: jsonBody(PublishBodySchema) },
 	responses: {

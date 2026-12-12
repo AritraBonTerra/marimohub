@@ -169,7 +169,12 @@ describe('PublicPublicationService', () => {
 				);
 			expect(await services.publicPublications.active(pid, nid)).toBeNull();
 			expect((await preview()).publication).toBeNull();
-			await expect(publish()).rejects.toBeInstanceOf(ConflictError);
+			const attempt = publish();
+			await expect(attempt).rejects.toBeInstanceOf(ConflictError);
+			await expect(attempt).rejects.toMatchObject({
+				name: 'DamagedPublicationError',
+				message: expect.stringContaining('operator repair'),
+			});
 		},
 	);
 	it('repeating the active publication changes nothing', async () => {

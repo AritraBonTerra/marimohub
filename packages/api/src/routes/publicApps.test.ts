@@ -2161,6 +2161,30 @@ describe('Public publications', () => {
 		return { bucket, services, project, notebook, nb, client, base };
 	}
 
+	it('correlates a damaged publication with the failed publish request', async () => {
+		const { bucket, client, base, nb } = await setup();
+		const preview = await expectOk(
+			await client.request('GET', base + '/publish-preview'),
+			'deep-links.publishPreview',
+		);
+		await bucket.put(nb.publicPublication, '{}');
+		const logs = captureLogEvents('request_error');
+		const response = await client.request('POST', base + '/publication', {
+			version_id: preview.version_id,
+			approved_integrations: [],
+			expected_publication_id: null,
+			files: [],
+		});
+		expect((await expectError(response, 409, 'CONFLICT')).message).toContain('operator repair');
+		expect(logs.events()).toMatchObject([
+			{
+				request_id: response.headers.get('X-Request-Id'),
+				error: { name: 'DamagedPublicationError' },
+			},
+		]);
+		expect(await (await bucket.get(nb.publicPublication))?.text()).toBe('{}');
+	});
+
 	it('publishes the reviewed preselection and serves it in later previews', async () => {
 		const { client, base } = await setup();
 		expect(await expectOk(await client.request('GET', `${base}/publication`))).toBeNull();
