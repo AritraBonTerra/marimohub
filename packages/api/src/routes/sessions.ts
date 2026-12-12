@@ -2063,8 +2063,7 @@ async function startNotebookSessionOnce(
 			? deps.sandbox.userHome?.resolve(user)
 			: undefined;
 	const profileOverrideEligible = authorization.profileOverrideEligible;
-	const restrictedViewerCredentials =
-		policy?.useWif === false || authorization.restrictedViewerCredentials;
+	const { restrictedViewerCredentials } = authorization;
 	const authorizeReuse = (session: Session) => {
 		assertEditorCredential(session, user);
 		return authorizationExpiresAt

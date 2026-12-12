@@ -1,6 +1,11 @@
 import { assert, expect, it, vi } from 'vitest';
+import { makeSession } from '@marimo-hub/core/testing';
 import {
 	createIntegrationId,
+	AppPoolService,
+	ConflictError,
+	createNotebookId,
+	createProjectId,
 	createSessionId,
 	paths,
 	publicAppSessionOwner,
@@ -75,7 +80,6 @@ it.each([false, true])('isolates every public launch (integrated: %s)', async (i
 		},
 		restoreFilesystemSnapshot: false,
 		useWarmPool: false,
-		useWif: false,
 		appJobs: 'off',
 		workspace: {
 			entryNotebook: publication.entry_notebook,
@@ -128,6 +132,10 @@ it.each([false, true])('isolates every public launch (integrated: %s)', async (i
 		clientHash,
 		config,
 	);
+	using release = vi.spyOn(PublicAdmissionStore.prototype, 'release');
+	await policy.release(id);
+	expect(release).toHaveBeenCalledWith(id);
+	await expect(binding.recheckAccess({})).rejects.toThrow('App link not found');
 	if (integrated) await expect(binding.recheckAccess()).rejects.toThrow('Public access');
 	else await expect(binding.recheckAccess()).resolves.toBeUndefined();
 });
@@ -162,4 +170,59 @@ it.each(['cold start', 'reuse'])('rechecks the live link twice during %s', async
 	expect(create).toHaveBeenCalledTimes(path === 'reuse' ? 0 : 1);
 	// Initial lookup, then either side of the kernel probe or after record creation and startup.
 	expect(resolve).toHaveBeenCalledTimes(3);
+});
+
+it('rejects a link retargeted without changing its registration or grant', async () => {
+	const { deps, pid, nid, access } = await fixture();
+	const binding = await publicSessionPolicy(deps, pid, nid, access).bind();
+	const link = await deps.services.deepLinks.resolvePublic(access.slug);
+	using resolve = vi.spyOn(deps.services.deepLinks, 'resolvePublic');
+	for (const change of [{ project_id: createProjectId() }, { notebook_id: createNotebookId() }]) {
+		resolve.mockResolvedValueOnce({ ...link, target: { ...link.target, ...change } });
+		await expect(binding.recheckAccess()).rejects.toThrow('App link not found');
+	}
+});
+
+async function reuseFixture() {
+	const { deps, pid, nid, access } = await fixture();
+	const policy = publicSessionPolicy(deps, pid, nid, access);
+	const binding = await policy.bind();
+	const pool = new AppPoolService(
+		deps.bucket,
+		deps.services.sessions,
+		policy.poolPolicy,
+		deps.metrics,
+		undefined,
+		policy.poolNamespace,
+	);
+	const session = makeSession({
+		project_id: pid,
+		notebook_id: nid,
+		mode: 'app',
+		...binding.record,
+	});
+	return { pid, nid, pool, session, binding };
+}
+
+it('invalidates a reusable session with mismatched public access state', async () => {
+	const { pid, nid, pool, session, binding } = await reuseFixture();
+	using invalidate = vi.spyOn(pool, 'invalidate').mockResolvedValue(undefined);
+	// Legacy sessions can pass matchesPublicState despite the wrong integration prefix.
+	const stale = {
+		...session,
+		allow_project_integrations: true,
+		public_access_state: `integrated:${session.public_access_state}`,
+	};
+	await expect(binding.reuse(pool, stale)).rejects.toThrow(ConflictError);
+	expect(invalidate).toHaveBeenCalledWith(pid, nid, session.session_id);
+});
+
+it('discards the new visit generation if admission fails during reuse', async () => {
+	const { pid, nid, pool, session, binding } = await reuseFixture();
+	const failure = new Error('Admission failed');
+	using join = vi.spyOn(PublicAdmissionStore.prototype, 'join').mockRejectedValue(failure);
+	using discard = vi.spyOn(pool, 'discardVisit').mockResolvedValue(undefined);
+	await expect(binding.reuse(pool, session, 'generation')).rejects.toBe(failure);
+	expect(join).toHaveBeenCalledOnce();
+	expect(discard).toHaveBeenCalledWith(pid, nid, 'generation');
 });

@@ -26,6 +26,7 @@ import {
 
 import {
 	ACTOR,
+	fakeComputeFrom,
 	localResourceSecurity,
 	makeFakeCompute,
 	makeFakeSandbox,
@@ -33,7 +34,7 @@ import {
 	uid,
 } from '@marimo-hub/core/testing';
 import type { ApiDeps } from '../context';
-import { createInitializedBucket, expectError, expectOk } from '../testing';
+import { createInitializedBucket, expectError, expectOk, makeTestWif } from '../testing';
 import type { TestApiOptions } from '../testing';
 import { PublicAppInfoSchema, PublicAppVisitSchema, PUBLIC_VISIT_TOKEN_HEADER } from './publicApps';
 import {
@@ -65,6 +66,41 @@ async function openVisit(client: ReturnType<typeof createTestApi>, slug: string)
 afterEach(() => vi.restoreAllMocks());
 
 describe('Public app links', () => {
+	it.each([false, true])(
+		'withholds WIF from public visits (credentials endpoint: %s)',
+		async (credentialsEndpoint) => {
+			const { bucket, services, project, notebook } = await setupProjectAndNotebook();
+			const { instance, calls } = makeFakeSandbox();
+			const mint = vi.fn(async () => 'jwt');
+			const client = createTestApi({
+				bucket,
+				compute: fakeComputeFrom(instance),
+				deps: {
+					publicApps: makePublicConfig(),
+					wif: makeTestWif({ defaultEnabled: true, credentialsEndpoint, mint }),
+					sandbox: {
+						bucket: { name: 'test', endpoint: '' },
+						hostname: 'localhost',
+						workdir: '/workspace',
+						persistWorkspace: 'source',
+						appBaseUrl: 'https://hub.example.com',
+					},
+				},
+			});
+			await publishLink(client, project.id, notebook.id, { slug: 'restricted' });
+			await openVisit(client, 'restricted');
+			expect(
+				calls.setEnvVars.flatMap((vars) =>
+					Object.keys(vars).filter((key) => key.startsWith('AWS_')),
+				),
+			).toEqual([]);
+			expect(mint).not.toHaveBeenCalled();
+			expect(await services.sessions.listActivePublicApps()).toMatchObject([
+				{ restricted_viewer_credentials: true },
+			]);
+		},
+	);
+
 	it('returns uniform 404 when gate is off, link is private, or slug is missing', async () => {
 		const { bucket, project, notebook } = await setupProjectAndNotebook();
 		const manager = createTestApi({ bucket });

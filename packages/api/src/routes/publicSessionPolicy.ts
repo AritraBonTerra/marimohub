@@ -68,7 +68,6 @@ export function publicSessionPolicy(
 		},
 		restoreFilesystemSnapshot: false,
 		useWarmPool: false,
-		useWif: false,
 		appJobs: 'off',
 		workspace: {
 			entryNotebook: publication.entry_notebook,
