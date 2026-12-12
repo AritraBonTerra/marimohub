@@ -280,8 +280,8 @@ export class DeepLinkService {
 		requiredGrant?: string,
 		mode: 'indexed' | 'reconcile' = requiredGrant ? 'indexed' : 'reconcile',
 	) {
-		const [links, publication] = await Promise.all([
-			this.list({ kind: 'app', project_id: projectId, notebook_id: notebookId }, mode),
+		const [{ links, inactive }, publication] = await Promise.all([
+			this.listCandidates({ kind: 'app', project_id: projectId, notebook_id: notebookId }, mode),
 			readPublicPublicationHead(this.bucket, projectId, notebookId),
 		]);
 		let publicLinks = links.filter(isPublicDeepLink);
@@ -300,7 +300,7 @@ export class DeepLinkService {
 		const state = await sha256Hex(
 			[...grants, ...(publication ? [`publication:${publication.publication_id}`] : [])].join('\n'),
 		);
-		return { state, links: publicLinks };
+		return { state, links: publicLinks, inactive };
 	}
 
 	async register(slug: string, target: DeepLinkTarget, actor: UserId): Promise<DeepLink> {
@@ -533,6 +533,10 @@ export class DeepLinkService {
 		target: DeepLinkTarget,
 		mode: 'indexed' | 'reconcile' | 'move' = 'indexed',
 	): Promise<DeepLink[]> {
+		return (await this.listCandidates(target, mode)).links;
+	}
+
+	private async listCandidates(target: DeepLinkTarget, mode: 'indexed' | 'reconcile' | 'move') {
 		const nb = paths.project(target.project_id).notebook(target.notebook_id);
 		const key = nb.deepLinkCandidates;
 		return withCasRetry(this.bucket, async (cas) => {
@@ -580,7 +584,7 @@ export class DeepLinkService {
 					object ? { onlyIfEtagMatches: object.etag } : { onlyIfNotExists: true },
 				);
 			}
-			return links.filter((link) => link !== null);
+			return { links: links.filter((link) => link !== null), inactive };
 		});
 	}
 
