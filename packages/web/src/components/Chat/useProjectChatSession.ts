@@ -1,3 +1,5 @@
+import { emptyDraft } from '@/lib/chatFiles';
+import type { ChatDraft } from '@/lib/chatFiles';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
@@ -8,6 +10,8 @@ import {
 	useConversationChat,
 	useStopConversation,
 } from '@/api/conversations';
+
+type QueuedMessage = { id: string; cid: string; draft: ChatDraft };
 
 /**
  * Joins the saved record and the live AI SDK session for one conversation. The
@@ -20,18 +24,18 @@ export function useProjectChatSession(
 	cid: string | null,
 	creating: boolean,
 	callbacks: {
-		onError: (error: Error, lastSent: string) => void;
+		onError: (error: Error, draft: ChatDraft) => void;
 		onWorkingNotebook?: (notebookId: string) => void;
 	},
 ) {
 	const client = useQueryClient();
-	const lastSent = useRef('');
+	const sending = useRef<{ cid: string; draft: ChatDraft } | null>(null);
 	const [localTurn, setLocalTurn] = useState<{ cid: string; baseline: number } | null>(null);
 	// Each entry remembers its conversation so a history navigation that changes
 	// `cid` without `select()` cannot deliver it to the wrong conversation. Entries
 	// for other conversations stay queued until their own is selected again; only an
 	// explicit `select()` or stop discards them.
-	const [queue, setQueue] = useState<{ id: string; cid: string; text: string }[]>([]);
+	const [queue, setQueue] = useState<QueuedMessage[]>([]);
 	const queued = useMemo(() => queue.filter((item) => item.cid === cid), [queue, cid]);
 	const [live, setLive] = useState(false);
 	const detail = useConversation(pid, cid, {
@@ -58,7 +62,10 @@ export function useProjectChatSession(
 			onError: (error, fromCid) => {
 				if (fromCid !== cid) return;
 				setLocalTurn(null);
-				callbacks.onError(error, lastSent.current);
+				callbacks.onError(
+					error,
+					sending.current?.cid === fromCid ? sending.current.draft : emptyDraft,
+				);
 			},
 			onWorkingNotebook: (notebookId, fromCid) => {
 				if (fromCid === cid) callbacks.onWorkingNotebook?.(notebookId);
@@ -76,20 +83,28 @@ export function useProjectChatSession(
 	const canQueue = chat.live && Boolean(cid) && conversationReady;
 	const { send: sendMessage } = chat;
 	const send = useCallback(
-		(id: string, content: string) => {
+		async (id: string, draft: ChatDraft) => {
 			setLocalTurn({
 				cid: id,
 				baseline: client.getQueryState(conversationKeys.detail(pid, id))?.dataUpdatedAt ?? 0,
 			});
-			lastSent.current = content;
-			return sendMessage(content);
+			const submission = { cid: id, draft };
+			sending.current = submission;
+			try {
+				return await sendMessage(
+					draft.text,
+					draft.attachments.map((file) => file.upload),
+				);
+			} finally {
+				if (sending.current === submission) sending.current = null;
+			}
 		},
 		[client, pid, sendMessage],
 	);
 	const dispatch = useCallback(
-		(item: { id: string; cid: string; text: string }) => {
+		(item: QueuedMessage) => {
 			setQueue((current) => current.filter((entry) => entry.id !== item.id));
-			void send(item.cid, item.text);
+			void send(item.cid, item.draft);
 		},
 		[send],
 	);
@@ -108,9 +123,9 @@ export function useProjectChatSession(
 		canQueue,
 		queue: queued,
 		clearQueue: () => setQueue([]),
-		enqueue: (text: string, forCid: string | null = cid) => {
+		enqueue: (draft: ChatDraft, forCid: string | null = cid) => {
 			if (!forCid) return;
-			setQueue((current) => [...current, { id: crypto.randomUUID(), cid: forCid, text }]);
+			setQueue((current) => [...current, { id: crypto.randomUUID(), cid: forCid, draft }]);
 		},
 		removeQueued: (id: string) => setQueue((current) => current.filter((item) => item.id !== id)),
 		send,
@@ -119,8 +134,7 @@ export function useProjectChatSession(
 				cid: id,
 				baseline: client.getQueryState(conversationKeys.detail(pid, id))?.dataUpdatedAt ?? 0,
 			});
-			// A failed continuation has no message to restore as the draft.
-			lastSent.current = '';
+			sending.current = null;
 			return chat.resume(acknowledgeUncertain);
 		},
 		async stop() {

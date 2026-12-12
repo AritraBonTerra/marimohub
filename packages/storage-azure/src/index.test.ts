@@ -32,6 +32,7 @@ function makeFakeContainer(
 		ignoreConditions?: boolean;
 		allowStaleMatches?: boolean;
 		servicePageSize?: number;
+		afterCommit?: (key: string) => Promise<void>;
 	} = {},
 ) {
 	const store = new Map<string, StoredBlob>();
@@ -148,14 +149,17 @@ function makeFakeContainer(
 				async stageBlock(id: string, bytes: Uint8Array) {
 					staged.set(`${key}:${id}`, bytes);
 				},
-				async commitBlockList(ids: string[], options?: UploadCall['options']) {
-					store.set(key, {
+				async commitBlockList(ids: string[], commitOptions?: UploadCall['options']) {
+					const committed = {
 						body: Buffer.concat(ids.map((id) => staged.get(`${key}:${id}`)!)),
-						contentType: options?.blobHTTPHeaders?.blobContentType,
-						metadata: options?.metadata,
+						contentType: commitOptions?.blobHTTPHeaders?.blobContentType,
+						metadata: commitOptions?.metadata,
 						etag: `"etag-${++etag}"`,
 						uploaded: new Date(),
-					});
+					};
+					store.set(key, committed);
+					await options.afterCommit?.(key);
+					return { etag: committed.etag, lastModified: committed.uploaded };
 				},
 				async uploadData(
 					body: Uint8Array,
@@ -242,7 +246,7 @@ describe('AzureStorage construction', () => {
 					container: 'test',
 					connectionString: 'UseDevelopmentStorage=true',
 					accountUrl: 'https://account.blob.core.windows.net',
-				} as AzureStorageConfig),
+				}),
 		).toThrow(/exactly one/);
 		expect(
 			() =>
@@ -255,6 +259,71 @@ describe('AzureStorage construction', () => {
 });
 
 describe('AzureStorage request mapping', () => {
+	it('rejects malformed multipart receipts before staging or committing blocks', async () => {
+		const fake = makeFakeContainer();
+		const bucket = new AzureStorage({ containerClient: fake.client });
+		await expect(
+			bucket.multipart.putPart('data', '{"id":42}', 1, new Uint8Array([42])),
+		).rejects.toThrow('Invalid Azure upload ID');
+		const invalid = JSON.stringify({ id: 'upload', options: { customMetadata: { owner: false } } });
+		await expect(bucket.multipart.complete('data', invalid, [])).rejects.toThrow(
+			'Invalid Azure upload ID',
+		);
+		expect(fake.store.has('data')).toBe(false);
+	});
+
+	it.each([false, true])(
+		'keeps a replacement out of the multipart receipt (legacy: %s)',
+		async (legacy) => {
+			const fake = makeFakeContainer({
+				afterCommit: async (key) => {
+					await bucket.put(key, 'replacement');
+				},
+			});
+			const bucket = new AzureStorage({ containerClient: fake.client });
+			const { uploadId } = await bucket.multipart.create('data');
+			const part = await bucket.multipart.putPart('data', uploadId, 1, new Uint8Array([42]));
+			const completion = bucket.multipart.complete('data', uploadId, [
+				legacy ? { partNumber: 1, etag: part.etag } : part,
+			]);
+			if (legacy) await expect(completion).rejects.toThrow('replaced');
+			else {
+				const receipt = await completion;
+				expect(receipt.size).toBe(1);
+				expect(receipt.etag).not.toBe((await bucket.head('data'))!.etag);
+			}
+			expect(await (await bucket.get('data'))!.text()).toBe('replacement');
+		},
+	);
+
+	it('commits the selected receipt when a part number is staged twice', async () => {
+		const bucket = new AzureStorage({ containerClient: makeFakeContainer().client });
+		const { uploadId } = await bucket.multipart.create('data');
+		const first = await bucket.multipart.putPart('data', uploadId, 1, Uint8Array.of(42));
+		await bucket.multipart.putPart('data', uploadId, 1, Uint8Array.of(7, 8));
+
+		const receipt = await bucket.multipart.complete('data', uploadId, [first]);
+		expect(await (await bucket.get('data'))!.bytes()).toEqual(Uint8Array.of(42));
+		expect(receipt.size).toBe(1);
+	});
+
+	it('reads the committed size for legacy blocks when a receipt predates a restage', async () => {
+		const fake = makeFakeContainer();
+		const bucket = new AzureStorage({ containerClient: fake.client });
+		const id = crypto.randomUUID();
+		const etag = btoa(`${id}:000001`);
+		const blob = fake.client.getBlockBlobClient('data');
+		await blob.stageBlock(etag, Uint8Array.of(1, 2), 2);
+		const uploadId = JSON.stringify({ id });
+		const next = await bucket.multipart.putPart('data', uploadId, 2, Uint8Array.of(3));
+		expect(atob(next.etag)).toHaveLength(atob(etag).length);
+		const receipt = await bucket.multipart.complete('data', uploadId, [
+			{ partNumber: 1, etag, size: 1 },
+			next,
+		]);
+		expect(receipt.size).toBe(3);
+	});
+
 	it('preserves multipart content type and custom metadata', async () => {
 		const fake = makeFakeContainer();
 		const bucket = new AzureStorage({ containerClient: fake.client });
@@ -296,9 +365,9 @@ describe('AzureStorage request mapping', () => {
 
 		const error = await bucket
 			.put('missing', 'value', { onlyIfEtagMatches: 'bogus-etag' })
-			.catch((cause) => cause);
+			.catch((cause: unknown) => cause);
 		expect(error).toBeInstanceOf(PreconditionFailedError);
-		expect(error.message).toBe('ETag mismatch for key "missing"');
+		expect(error).toMatchObject({ message: 'ETag mismatch for key "missing"' });
 		expect(fake.calls.uploads[0]?.options?.conditions?.ifMatch).toBe('"bogus-etag"');
 	});
 
@@ -359,9 +428,9 @@ describe('AzureStorage error handling', () => {
 		} as unknown as ContainerClient;
 		const error = await new AzureStorage({ containerClient: client })
 			.put('k', 'v')
-			.catch((cause) => cause);
+			.catch((cause: unknown) => cause);
 		expect(error).toBeInstanceOf(PreconditionFailedError);
-		expect(error.message).toBe('Precondition not met for key "k"');
+		expect(error).toMatchObject({ message: 'Precondition not met for key "k"' });
 
 		const deniedClient = {
 			getBlockBlobClient: () => ({
@@ -385,9 +454,11 @@ describe('AzureStorage error handling', () => {
 		} as unknown as ContainerClient;
 		const bucket = new AzureStorage({ containerClient: client });
 
-		const error = await bucket.put('k', 'v', { onlyIfNotExists: true }).catch((cause) => cause);
+		const error = await bucket
+			.put('k', 'v', { onlyIfNotExists: true })
+			.catch((cause: unknown) => cause);
 		expect(error).toBeInstanceOf(PreconditionFailedError);
-		expect(error.message).toBe('Key "k" already exists');
+		expect(error).toMatchObject({ message: 'Key "k" already exists' });
 		await expect(bucket.put('k', 'v')).rejects.toMatchObject({
 			statusCode: 409,
 			code: 'BlobAlreadyExists',

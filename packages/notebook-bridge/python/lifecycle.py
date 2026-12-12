@@ -3,12 +3,14 @@ import errno
 from collections import deque
 import importlib
 import importlib.metadata
+import inspect
 import json
 import os
 from pathlib import Path
 import signal
 import stat
 import threading
+import time
 
 from lifecycle_socket import socket_path
 
@@ -17,6 +19,9 @@ class CaptureUnsupported(Exception):
     pass
 
 
+# Bound the number and duration of requests held by one editor during a live save.
+MAX_CAPTURE_WAITERS = 128
+CAPTURE_WAIT_SECONDS = 10
 MAX_ARTIFACT_BYTES = 25 * 1024 * 1024
 
 
@@ -61,7 +66,11 @@ def write_file(target, chunks):
 
 class CaptureGate:
     def __init__(self):
+        self.capture_generation = 0
+        self.retired_generation = 0
         self.closed = False
+        self.background_capture = False
+        self.waiters = 0
         self.notifications_closed = False
         self.active = set()
         self.activity_changed = asyncio.Event()
@@ -100,14 +109,40 @@ class CaptureGate:
             raise CaptureUnsupported("CAPTURE_RUNTIME_UNSUPPORTED")
         return list(sessions.values())
 
-    async def drain(self):
+    def check_generation(self, generation):
+        if generation is not None and (generation != self.capture_generation or generation <= self.retired_generation):
+            raise CaptureUnsupported('CAPTURE_EXPIRED')
+
+    async def wait_for_resume(self):
+        if not self.background_capture or self.waiters >= MAX_CAPTURE_WAITERS:
+            return False
+        self.waiters += 1
+        try:
+            # Wait outside active so the snapshot can finish. Leave the ASGI body
+            # untouched and recheck the gate if another capture has already begun.
+            deadline = asyncio.get_running_loop().time() + CAPTURE_WAIT_SECONDS
+            while self.closed and self.background_capture:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    return False
+                await asyncio.wait_for(self.resumed.wait(), remaining)
+            return not self.closed
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            self.waiters -= 1
+
+    async def drain(self, generation=None, *, background=False):
+        self.check_generation(generation)
         self.closed = True
+        self.background_capture = background
         self.resumed.clear()
         async def wait_idle():
             while self.active:
                 self.activity_changed.clear()
                 await self.activity_changed.wait()
         await asyncio.wait_for(wait_idle(), 15)
+        self.check_generation(generation)
         with self.lock:
             self.notifications_closed = True
         for session in self.sessions():
@@ -119,6 +154,7 @@ class CaptureGate:
                     if not callable(getattr(runner, "drain", None)):
                         raise CaptureUnsupported("CAPTURE_RUNTIME_UNSUPPORTED")
                     await runner.drain()
+                    self.check_generation(generation)
             if not listener_found:
                 raise CaptureUnsupported("CAPTURE_RUNTIME_UNSUPPORTED")
         if self.autosave_failed:
@@ -164,9 +200,11 @@ class CaptureGate:
         native_path = entry.parent / "__marimo__" / "session" / (entry.name + ".json")
         if matches:
             session = matches[0]
+            # Preserve displayed cached outputs across captures before a cell runs again.
+            display = {'for_display': True} if 'for_display' in inspect.signature(serializer).parameters else {}
             snapshot = serializer(session.session_view, session.document.cell_ids,
                                   drop_virtual_file_outputs=True,
-                                  script_metadata_hash=metadata_hash(str(source)))
+                                  script_metadata_hash=metadata_hash(str(source)), **display)
             write_file(checkpoint / native_path, json.JSONEncoder().iterencode(snapshot))
         else:
             try:
@@ -176,11 +214,12 @@ class CaptureGate:
             if content is not None:
                 json.loads(content)
                 write_file(checkpoint / native_path, [content])
-        html = entry.parent / "__marimo__" / (source.stem + ".html")
-        try:
-            write_file(checkpoint / html, [read_file(workdir, html)])
-        except (OSError, CaptureUnsupported):
-            (checkpoint / html).unlink(missing_ok=True)
+        if request.get("include_html", True):
+            html = entry.parent / "__marimo__" / (source.stem + ".html")
+            try:
+                write_file(checkpoint / html, [read_file(workdir, html)])
+            except (OSError, CaptureUnsupported):
+                (checkpoint / html).unlink(missing_ok=True)
         return {"ok": True, "capabilities": ["http-drain", "native-snapshot", "writer-pause"]}
 
     async def control(self, reader, writer):
@@ -191,17 +230,27 @@ class CaptureGate:
             if action == 'status':
                 response = {'ok': True, 'state': 'paused' if self.closed else 'running'}
             elif action == "drain":
-                await self.drain()
+                generation = request['generation']
+                if generation <= self.retired_generation or generation < self.capture_generation:
+                    raise CaptureUnsupported('CAPTURE_EXPIRED')
+                self.capture_generation = generation
+                await self.drain(generation, background=request.get("background") is True)
                 response = {"ok": True}
             elif action == "resume":
-                self.resume()
+                generation = request.get('generation', self.capture_generation)
+                self.retired_generation = max(self.retired_generation, generation)
+                if generation >= self.capture_generation:
+                    self.resume()
                 response = {"ok": True}
             elif action == "checkpoint":
+                self.check_generation(request['generation'])
                 response = self.checkpoint(request)
                 with (Path(request["checkpoint"]) / "ready.json").open("x") as ready:
                     json.dump(response, ready)
                     ready.flush()
                     os.fsync(ready.fileno())
+                if time.monotonic() >= request['deadline']:
+                    raise CaptureUnsupported('CAPTURE_EXPIRED')
                 pause = True
             else:
                 raise CaptureUnsupported("UNKNOWN_CAPTURE_OPERATION")
@@ -242,7 +291,7 @@ class DrainMiddleware:
             return
         if scope["type"] not in ("http", "websocket"):
             return await self.app(scope, receive, send)
-        if gate.closed:
+        if gate.closed and not await gate.wait_for_resume():
             if scope["type"] == "websocket":
                 await send({"type": "websocket.close", "code": 1013})
             else:
@@ -304,7 +353,7 @@ def install_status_only(directory):
 
 def install():
     version = importlib.metadata.version("marimo").split(".")
-    if version[:2] not in (["0", "24"], ["0", "25"]):
+    if version[:2] not in (["0", "24"], ["0", "25"], ["0", "26"]):
         raise CaptureUnsupported("CAPTURE_RUNTIME_UNSUPPORTED")
     gate = CaptureGate()
     extensions = importlib.import_module("marimo._session.extensions.extensions")

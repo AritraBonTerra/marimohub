@@ -2,6 +2,7 @@ import { createRoute, z } from '@hono/zod-openapi';
 import { createUIMessageStreamResponse } from 'ai';
 import { deferOrAwait } from '@marimo-hub/core';
 import {
+	ChatRatingSchema,
 	ChatPermissionGrantSchema,
 	ConversationIdSchema,
 	ConversationSchema,
@@ -13,6 +14,7 @@ import {
 	deleteConversation,
 	dismissContinuation,
 	executeTurn,
+	getChatAttachment,
 	getConversation,
 	listChatPermissions,
 	listConversations,
@@ -30,6 +32,7 @@ import {
 	StreamTurnBody,
 	UpdateConversationBody,
 } from '../chat/schemas';
+import { rateMessage } from '../chat/feedback';
 import type { HonoEnv } from '../context';
 import {
 	createApp,
@@ -45,6 +48,7 @@ import type { Context } from 'hono';
 const app = createApp();
 const TAGS = ['Conversations'];
 const Params = ProjectIdParam.extend({ cid: ConversationIdSchema });
+const MessageRating = z.object({ rating: ChatRatingSchema.nullable() });
 const ConversationResponse = z.object({
 	success: z.literal(true),
 	data: z.object({ conversation: ConversationSchema }),
@@ -63,6 +67,65 @@ function context(c: Context<HonoEnv>) {
 		appBaseUrl: resolvePublicBaseUrl(c, deps.sandbox.appBaseUrl),
 	};
 }
+
+app.openapi(
+	createRoute({
+		method: 'put',
+		path: '/projects/{pid}/conversations/{cid}/messages/{mid}/rating',
+		operationId: 'conversations.rateMessage',
+		'x-cli-hidden': true,
+		tags: TAGS,
+		summary: 'Set or clear your rating on an assistant reply',
+		request: {
+			params: Params.extend({ mid: z.string().min(1).max(80) }),
+			body: jsonBody(MessageRating),
+		},
+		responses: {
+			200: jsonContent(
+				z.object({
+					success: z.literal(true),
+					data: MessageRating,
+				}),
+				'Saved rating',
+			),
+			...errorResponses(400, 401, 403, 404, 409, 422),
+		},
+	}),
+	async (c) =>
+		ok(c, await rateMessage({ ...context(c), ...c.req.valid('param'), ...c.req.valid('json') })),
+);
+
+app.openapi(
+	createRoute({
+		method: 'get',
+		path: '/projects/{pid}/conversations/{cid}/attachments/{fileId}',
+		operationId: 'conversations.attachment',
+		'x-cli-hidden': true,
+		tags: TAGS,
+		summary: 'Read a private conversation attachment',
+		request: { params: Params.extend({ fileId: z.uuid() }) },
+		responses: {
+			200: {
+				description: 'Attachment bytes',
+				content: {
+					'application/octet-stream': { schema: z.string().openapi({ format: 'binary' }) },
+				},
+			},
+			...errorResponses(401, 403, 404),
+		},
+	}),
+	async (c) => {
+		const { file, bytes } = await getChatAttachment({ ...context(c), ...c.req.valid('param') });
+		return new Response(new Uint8Array(bytes), {
+			headers: {
+				'Content-Type': file.mediaType,
+				'X-Content-Type-Options': 'nosniff',
+				'Cache-Control': 'private, no-store',
+				'Content-Disposition': file.mediaType.startsWith('image/') ? 'inline' : 'attachment',
+			},
+		});
+	},
+);
 
 app.openapi(
 	createRoute({
@@ -180,7 +243,7 @@ app.openapi(
 			await executeTurn({
 				...context(c),
 				...c.req.valid('param'),
-				content: c.req.valid('json').content,
+				...c.req.valid('json'),
 			}),
 		),
 );
@@ -235,7 +298,7 @@ app.openapi(
 			...params,
 			...(body.resume === true
 				? { resume: true, acknowledgeUncertain: body.acknowledge_uncertain }
-				: { content: body.content }),
+				: { content: body.content, attachments: body.attachments }),
 		});
 		// The turn reports its own failures to the client stream.
 		void deferOrAwait(

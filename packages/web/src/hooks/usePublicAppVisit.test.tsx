@@ -21,7 +21,10 @@ const visit = (status: 'starting' | 'running' | 'ended', token = 'v1.first'): Re
 	},
 });
 const NOT_FOUND: Reply = { status: 404 };
-const PUBLIC: Reply = { status: 200, data: { slug: SLUG } };
+const PUBLIC: Reply = {
+	status: 200,
+	data: { slug: SLUG, title: 'Test', heartbeat_interval_seconds: 30, startup_timeout_seconds: 60 },
+};
 
 /** Each call takes its next scripted reply; the last one repeats. */
 function stubApi(script: Partial<Record<Call, Reply[]>>) {

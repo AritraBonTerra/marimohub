@@ -3,7 +3,6 @@ import os
 from pathlib import Path
 import socket
 import subprocess
-import sys
 import tempfile
 import threading
 import unittest
@@ -75,7 +74,6 @@ class PairConnectionTest(unittest.TestCase):
 
         self.addCleanup(stop)
         self.origin = f"http://127.0.0.1:{server.server_port}"
-        # /workspace usually has no pyproject, so uv runs in no-project mode via VIRTUAL_ENV.
         self.cwd = root / "workspace"
         self.cwd.mkdir()
         self.project_cwd = root / "project"
@@ -88,7 +86,6 @@ class PairConnectionTest(unittest.TestCase):
             "MARIMOHUB_KERNEL_URL": self.origin + self.base_path + "/",
             "MARIMOHUB_KERNEL_TOKEN_FILE": str(self.token_file),
             "MARIMO_TOKEN": "",
-            "UV_PROJECT_ENVIRONMENT": sys.prefix,
             "XDG_STATE_HOME": str(root / "surface-state"),
         }
 
@@ -96,8 +93,8 @@ class PairConnectionTest(unittest.TestCase):
         self.requests.clear()
         command = self.command
         if listing:
-            setup = command.split("uv run --no-sync marimo pair execute", 1)[0]
-            command = setup + 'uv run --no-sync marimo pair notebook list "${kernel_args[@]}"'
+            setup = command.split("marimo pair execute", 1)[0]
+            command = setup + 'marimo pair list "${kernel_args[@]}"'
         result = subprocess.run(
             ["bash", "-c", command], cwd=self.cwd,
             env=self.env, text=True, capture_output=True, timeout=15,
@@ -112,6 +109,13 @@ class PairConnectionTest(unittest.TestCase):
     def assert_requests(self, *paths):
         self.assertEqual([path for path, _ in self.requests],
                          [self.base_path + path for path in paths])
+
+    def assert_single_execution(self):
+        paths = [path for path, _ in self.requests]
+        self.assertGreaterEqual(len(paths), 2)
+        self.assertEqual(paths[-1], self.base_path + "/api/kernel/execute")
+        # Harness inbox discovery can read sessions again before execution.
+        self.assertTrue(all(path == self.base_path + "/api/sessions" for path in paths[:-1]))
 
     def test_skill_commands_connect_without_a_server_registry(self):
         bare_cwd = self.cwd
@@ -133,7 +137,7 @@ class PairConnectionTest(unittest.TestCase):
                         self.assertTrue(executed["success"])
                         self.assertEqual(executed["session"], {"id": "stable-session-1"})
                         self.assertEqual(executed["stdout"], "42\n")
-                        self.assert_requests("/api/sessions", "/api/kernel/execute")
+                        self.assert_single_execution()
                         self.assertTrue(all(auth == self.expected_token for _, auth in self.requests))
 
     def test_missing_token_file_fails_before_network(self):
@@ -174,7 +178,7 @@ class PairConnectionTest(unittest.TestCase):
     def test_interrupted_execution_is_not_replayed(self):
         self.execution = b'event: stdout\ndata: {"data":"partial output"}\n\n'
         self.run_pair(success=False)
-        self.assert_requests("/api/sessions", "/api/kernel/execute")
+        self.assert_single_execution()
 
 
 if __name__ == "__main__":

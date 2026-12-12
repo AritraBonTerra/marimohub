@@ -1,3 +1,6 @@
+import { mkdtempDisposableSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { createApi } from '@marimo-hub/api';
 import { ensureInitialized, UserId, ValidationError } from '@marimo-hub/core';
@@ -70,15 +73,25 @@ describe('local development setup', () => {
 	});
 
 	it('reuses the persisted KEK across restarts when persistence is requested', () => {
-		const first = localDevEnv({ MARIMOHUB_DEV_PERSIST: 'true' }).MARIMOHUB_SECRETS_KEK;
-		const second = localDevEnv({ MARIMOHUB_DEV_PERSIST: 'true' }).MARIMOHUB_SECRETS_KEK;
+		using context = mkdtempDisposableSync(join(tmpdir(), 'hub-dev-'));
+		const env = { MARIMOHUB_DEV_PERSIST: 'true' };
+		const first = localDevEnv(env, context.path).MARIMOHUB_SECRETS_KEK;
+		const second = localDevEnv(env, context.path).MARIMOHUB_SECRETS_KEK;
 
 		expect(first).toBeTruthy();
 		expect(first).toBe(second);
 	});
 
+	it('refuses to encrypt persistent secrets with a temporary key when the stored key is empty', () => {
+		using context = mkdtempDisposableSync(join(tmpdir(), 'hub-dev-'));
+		writeFileSync(join(context.path, 'dev-secrets-kek'), '');
+		expect(() => localDevEnv({ MARIMOHUB_DEV_PERSIST: 'true' }, context.path)).toThrow(
+			'Empty persisted development secrets key',
+		);
+	});
+
 	it('uses filesystem storage only when persistence is requested', () => {
-		const env = localDevEnv({ MARIMOHUB_DEV_PERSIST: 'true' });
+		const env = localDevEnv({ MARIMOHUB_DEV_PERSIST: 'true', MARIMOHUB_SECRETS_KEK: 'test-key' });
 
 		expect(env).toMatchObject({
 			MARIMOHUB_STORAGE_BACKEND: 'fs',

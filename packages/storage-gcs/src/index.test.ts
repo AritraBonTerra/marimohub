@@ -92,7 +92,7 @@ function makeFakeGcsFetch(): typeof fetch {
 		return -1;
 	};
 
-	return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+	return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
 		const url = new URL(typeof input === 'string' ? input : input.toString());
 		const method = (init?.method ?? 'GET').toUpperCase();
 		const q = url.searchParams;
@@ -100,7 +100,7 @@ function makeFakeGcsFetch(): typeof fetch {
 		const oIndex = url.pathname.indexOf('/o/');
 		const key = oIndex !== -1 ? decodeURIComponent(url.pathname.slice(oIndex + 3)) : undefined;
 		const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
-			new Response(JSON.stringify(body), {
+			Response.json(body, {
 				status,
 				headers: { 'content-type': 'application/json', ...headers },
 			});
@@ -246,19 +246,18 @@ function makeFakeGcsFetch(): typeof fetch {
 
 		if (method === 'DELETE') {
 			if (!obj) return new Response('not found', { status: 404 });
+			if (q.has('ifGenerationMatch') && q.get('ifGenerationMatch') !== String(obj.generation))
+				return new Response(null, { status: 412 });
 			store.delete(key);
 			return new Response(null, { status: 204 });
 		}
 
 		return new Response('unhandled', { status: 500 });
-	}) as typeof fetch;
+	};
 }
 
 function json(body: unknown, status = 200): Response {
-	return new Response(JSON.stringify(body), {
-		status,
-		headers: { 'content-type': 'application/json' },
-	});
+	return Response.json(body, { status });
 }
 
 function headerValue(headers: HeadersInit | undefined, name: string): string | null {
@@ -341,8 +340,7 @@ describe('GcsStorage auth and request mapping', () => {
 		await bucket.list();
 		await bucket.list();
 
-		expect(joseMock.importPKCS8).toHaveBeenCalledOnce();
-		expect(joseMock.importPKCS8).toHaveBeenCalledWith('line1\nline2', 'RS256');
+		expect(joseMock.importPKCS8).toHaveBeenCalledExactlyOnceWith('line1\nline2', 'RS256');
 		expect(joseMock.sign).toHaveBeenCalledOnce();
 		expect(tokenRequests).toHaveLength(1);
 		expect(headerValue(tokenRequests[0]?.headers, 'content-type')).toBe(
@@ -494,6 +492,29 @@ describe('GcsStorage auth and request mapping', () => {
 		});
 	});
 
+	it('preserves a recreated generation after losing a successful delete response', async () => {
+		const transport = makeFakeGcsFetch();
+		const writer = new GcsStorage({ bucket: 'test', fetchImpl: transport });
+		await writer.put('data', 'old');
+		let responseLost = false;
+		const bucket = new GcsStorage({
+			bucket: 'test',
+			fetchImpl: async (input, init) => {
+				const response = await transport(input, init);
+				if (init?.method === 'DELETE' && response.ok && !responseLost) {
+					responseLost = true;
+					await writer.put('data', 'replacement', { onlyIfNotExists: true });
+					throw new TypeError('Connection closed before the response arrived');
+				}
+				return response;
+			},
+		});
+
+		await Promise.allSettled([bucket.delete('data')]);
+		expect(responseLost).toBe(true);
+		expect(await (await writer.get('data'))?.text()).toBe('replacement');
+	});
+
 	it('treats delete 404s as success across batches', async () => {
 		const deletes: string[] = [];
 		const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -544,6 +565,16 @@ describe('GcsStorage error propagation and edge cases', () => {
 		const bucket = new GcsStorage({ bucket: 'test', accessToken: 't', fetchImpl });
 		await bucket.get('dir/nb.py');
 		expect(seenUrl).toContain('/o/dir%2Fnb.py');
+	});
+
+	it.each([
+		{ items: [{ name: 'a', generation: 42 }] },
+		{ items: [{ name: 'a', metadata: { owner: false } }] },
+		{ prefixes: [1] },
+		{ nextPageToken: {} },
+	])('rejects malformed object-list responses %#', async (page) => {
+		const bucket = new GcsStorage({ bucket: 'test', fetchImpl: async () => json(page) });
+		await expect(bucket.list()).rejects.toThrow('Malformed GCS object list');
 	});
 
 	it('list reports truncated=false and no cursor when nextPageToken is absent', async () => {
@@ -699,14 +730,14 @@ describe('GCS streaming upload', () => {
 		const bucket = new GcsStorage({
 			bucket: 'lake',
 			accessToken: 'token',
-			fetchImpl: (async (_url, init) => {
+			fetchImpl: async (_url, init) => {
 				if (init?.method === 'POST')
 					return new Response(null, {
 						headers: { location: 'https://storage.googleapis.com/upload/session' },
 					});
 				expect((init!.body as Uint8Array).buffer.byteLength).toBe(size);
 				return Response.json({ generation: '42' });
-			}) as typeof fetch,
+			},
 		});
 		await expect(
 			bucket.putStream(
@@ -725,7 +756,7 @@ describe('GCS streaming upload', () => {
 		const bucket = new GcsStorage({
 			bucket: 'lake',
 			accessToken: 'token',
-			fetchImpl: (async (_url, init) => {
+			fetchImpl: async (_url, init) => {
 				if (init?.method === 'POST')
 					return new Response(null, {
 						headers: { location: 'https://storage.googleapis.com/upload/session' },
@@ -733,12 +764,12 @@ describe('GCS streaming upload', () => {
 				const headers = new Headers(init?.headers);
 				ranges.push(headers.get('content-range')!);
 				if (ranges.length === 1) {
-					expect((init!.body as Uint8Array).length).toBe(8 * 1024 * 1024);
+					expect(init?.body).toHaveLength(8 * 1024 * 1024);
 					return new Response(null, { status: 308, headers: { Range: 'bytes=0-8388607' } });
 				}
 				expect(ended).toBe(true);
 				return Response.json({ generation: '42' });
-			}) as typeof fetch,
+			},
 		});
 		const size = 8 * 1024 * 1024 + 3;
 		const result = await bucket.putStream(
@@ -759,12 +790,12 @@ describe('GCS streaming upload', () => {
 		const bucket = new GcsStorage({
 			bucket: 'lake',
 			accessToken: 'token',
-			fetchImpl: (async (_url, init) => {
+			fetchImpl: async (_url, init) => {
 				methods.push(init!.method!);
 				return new Response(null, {
 					headers: { location: 'https://storage.googleapis.com/upload/session' },
 				});
-			}) as typeof fetch,
+			},
 		});
 		await expect(
 			bucket.putStream(
@@ -785,14 +816,14 @@ describe('GCS streaming failure recovery', () => {
 		const bucket = new GcsStorage({
 			bucket: 'lake',
 			accessToken: 'token',
-			fetchImpl: (async (_url, init) => {
+			fetchImpl: async (_url, init) => {
 				methods.push(init!.method!);
 				if (init?.method === 'POST')
 					return new Response(null, {
 						headers: { location: 'https://storage.googleapis.com/upload/session' },
 					});
 				return new Response(null, { status: init?.method === 'PUT' ? status : 200 });
-			}) as typeof fetch,
+			},
 		});
 		const promise = bucket.putStream(
 			'data',
@@ -812,12 +843,12 @@ describe('GCS streaming failure recovery', () => {
 		const bucket = new GcsStorage({
 			bucket: 'lake',
 			accessToken: 'token',
-			fetchImpl: (async (_url, init) => {
+			fetchImpl: async (_url, init) => {
 				methods.push(init!.method!);
 				return new Response(null, {
 					headers: { location: 'https://storage.googleapis.com/upload/session' },
 				});
-			}) as typeof fetch,
+			},
 		});
 		const failure = new Error('source failed');
 		await expect(
@@ -840,7 +871,7 @@ describe('GCS streaming failure recovery', () => {
 		const bucket = new GcsStorage({
 			bucket: 'lake',
 			accessToken: 'token',
-			fetchImpl: (async (_url, init) => {
+			fetchImpl: async (_url, init) => {
 				if (init?.method === 'POST')
 					return new Response(null, {
 						headers: { location: 'https://storage.googleapis.com/upload/session' },
@@ -861,7 +892,7 @@ describe('GCS streaming failure recovery', () => {
 				if (ranges.length === 3)
 					return new Response(null, { status: 308, headers: { Range: 'bytes=0-8388608' } });
 				return Response.json({ generation: '42' });
-			}) as typeof fetch,
+			},
 		});
 		await expect(
 			bucket.putStream(
@@ -887,7 +918,7 @@ describe('GCS streaming failure recovery', () => {
 			const bucket = new GcsStorage({
 				bucket: 'lake',
 				accessToken: 'token',
-				fetchImpl: (async (_url, init) => {
+				fetchImpl: async (_url, init) => {
 					methods.push(init!.method!);
 					if (init?.method === 'POST')
 						return new Response(null, {
@@ -898,7 +929,7 @@ describe('GCS streaming failure recovery', () => {
 						status: 308,
 						headers: range === null ? {} : { Range: range },
 					});
-				}) as typeof fetch,
+				},
 			});
 			await expect(
 				bucket.putStream(
@@ -919,14 +950,14 @@ describe('GCS streaming failure recovery', () => {
 		const bucket = new GcsStorage({
 			bucket: 'lake',
 			accessToken: 'token',
-			fetchImpl: (async (url, init) => {
+			fetchImpl: async (url, init) => {
 				requests.push({ url: String(url), init });
 				if (init?.method === 'POST')
 					return new Response(null, {
 						headers: { location: 'https://storage.googleapis.com/upload/session' },
 					});
 				return Response.json({ generation: '42' });
-			}) as typeof fetch,
+			},
 		});
 		await expect(
 			bucket.putStream(

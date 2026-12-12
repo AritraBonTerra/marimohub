@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { UnavailableError, ValidationError } from '../../../errors';
-import { isRecord } from '../../../internal/validation';
+import { asRecord, isRecord } from '../../../internal/validation';
 import type { IntegrationProbe } from '../../../ports/integrations';
 import { INTEGRATIONS_DIR } from '../bundle';
 import { validateTableData } from '../data-preview/previewResult';
@@ -89,7 +89,7 @@ const trinoConfig = z.strictObject({
 	client_tags: z
 		.array(z.strictObject({ value: z.string().min(1) }))
 		.refine((items) => new Set(items.map(({ value }) => value)).size === items.length, {
-			message: 'Duplicate client tag',
+			error: 'Duplicate client tag',
 		})
 		.meta({ 'x-unique-by': 'value' })
 		.default([]),
@@ -97,7 +97,7 @@ const trinoConfig = z.strictObject({
 	extra_credentials: z
 		.array(z.strictObject({ name: z.string().regex(IDENTIFIER_REGEX), value: zSecret() }))
 		.refine((items) => new Set(items.map(({ name }) => name)).size === items.length, {
-			message: 'Duplicate extra credential name',
+			error: 'Duplicate extra credential name',
 		})
 		.meta({ 'x-unique-by': 'name' })
 		.default([]),
@@ -403,9 +403,8 @@ export const trino = defineIntegration({
 			init: { headers },
 			carriesSecrets: config.auth.method !== 'none',
 			describe(body) {
-				const version = (body as { nodeVersion?: { version?: string } } | undefined)?.nodeVersion
-					?.version;
-				return version ? `Trino ${version}` : 'reachable';
+				const version = asRecord(asRecord(body)?.nodeVersion)?.version;
+				return typeof version === 'string' && version ? `Trino ${version}` : 'reachable';
 			},
 		});
 	},
@@ -554,10 +553,10 @@ async function trinoQuery(
 			const names = body.columns.map((column) =>
 				isRecord(column) && typeof column.name === 'string' ? column.name : undefined,
 			);
-			if (names.some((name) => name === undefined)) {
+			if (!names.every((name) => typeof name === 'string')) {
 				throw new UnavailableError('Trino returned an invalid result.');
 			}
-			columns = names as string[];
+			columns = names;
 		}
 		if (body.data !== undefined) {
 			if (!Array.isArray(body.data) || !body.data.every(Array.isArray)) {

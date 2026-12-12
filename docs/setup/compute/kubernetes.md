@@ -5,9 +5,8 @@ the cluster is ready:
 
 1. **Bake the client in:** `pnpm add @kubernetes/client-node` (bring-your-own
    dependency) and rebuild your server image.
-2. **Grant RBAC:** marimohub's ServiceAccount needs `pods` and `services` in the
-   kernel namespace, including `get` on Pods and `update` on Services.
-   Subdomain exposure also needs `ingresses`.
+2. **Grant RBAC:** Apply the [example Role](https://github.com/marimo-team/marimohub/blob/main/examples/kubernetes/rbac.yaml)
+   in the kernel namespace. For HTTP control, first replace the exec rule as described below. Include Pod `patch` permission for warm-pool metadata.
 3. **For subdomain exposure, configure ingress + TLS:** an ingress controller, a
    `*.{host}` DNS record, and either a matching wildcard TLS secret or an
    ingress-controller default certificate so each `{id}.{host}` kernel URL is
@@ -36,26 +35,59 @@ MARIMOHUB_COMPUTE_KUBERNETES_TLS_SECRET=marimo-kernels-wildcard-tls
 # MARIMOHUB_COMPUTE_KUBERNETES_RUN_AS_USER=1000  # also sets runAsNonRoot and fsGroup; the image workdir must be writable by this uid
 ```
 
+Outside the cluster, the hub uses the default kubeconfig or the file specified by `KUBECONFIG`.
+Inside the cluster, use an HTTPS API port such as 443. On ports 80, 8080, and 8001, the hub
+sends its service-account token over plaintext HTTP.
+
+### HTTP control
+
+Set `MARIMOHUB_COMPUTE_KUBERNETES_CONTROL=http` and supply the same random
+`MARIMOHUB_COMPUTE_KUBERNETES_AGENT_SECRET` (at least 32 bytes) to every API and
+maintenance replica. Drain sessions and warm pools before changing modes or rotating the secret.
+
+- **Image.** Use an agent-enabled sandbox image for every compute profile. Custom images
+  need Python 3.13+ with OpenSSL PSK support, `/usr/bin/tini`, and an executable copy of
+  `packages/compute-fargate/agent/fargate_agent.py` at `/usr/local/bin/marimohub-sandbox-agent`.
+- **RBAC.** Replace the example Role’s `pods/exec` rule with
+  `{ apiGroups: [''], resources: ['secrets'], verbs: ['create'] }`. Each kernel Pod owns
+  its immutable token Secret. Keep kernel ServiceAccounts isolated from other Pods and Secrets.
+  Both exposure modes require Service permissions.
+- **Network.** Allow only API and maintenance Pods to reach kernel Pod IPs on TCP 2717.
+  The agent uses TLS with a per-Pod pre-shared key to authenticate both peers before sending commands. Adapt the [proxy NetworkPolicy](https://github.com/marimo-team/marimohub/blob/main/examples/kubernetes/http-control/proxy-networkpolicy.yaml)
+  for your labels and surface ports, and verify your cluster enforces it. For subdomain
+  exposure, allow the ingress controller on notebook and surface ports only. Check all
+  policies selecting kernel Pods because their allowances combine.
+
+### Pod configuration
+
 `MARIMOHUB_COMPUTE_KUBERNETES_POD_LABELS` adds labels to Pods, Services, and
 Ingresses. Kubernetes label syntax applies, including empty values such as `team=`.
 The hub's management and selector labels take precedence.
 Pods ignore notebook identity labels supplied through this setting.
 
-Pods provisioned for an editor or app session include the `marimohub.io/project-id` and
-`marimohub.io/notebook-id` labels and the `marimohub.io/notebook-title` annotation.
-The hub captures the title at Pod creation. A notebook rename does not change an
-existing Pod. Titles retain spaces, punctuation, and Unicode. The hub omits the
-title annotation if it makes the total annotation size exceed 256 KiB.
-Existing Pods retain their original metadata, including Pods claimed from a warm pool.
-Warm-pool Pods and scheduled job Pods do not receive notebook identity metadata.
+Sandbox Pods use both `hub.marimo.io/` and `marimohub.io/` for the `sandbox-id` annotation
+and `sandbox-name` label. Editor and app Pods add `project-id` and `notebook-id` labels
+and a `notebook-title` annotation that keeps the original title across renames.
+For IDs longer than 63 characters or ending in `_`, the notebook label contains a hash.
+Read the full ID from the `hub.marimo.io/notebook-id` annotation.
 
-Titles can contain sensitive names. Anyone with Pod read access can read these
-titles. If kube-state-metrics exports the annotation, anyone with access to those
-metrics can also read the titles.
+After warm-pool handoff, the hub patches notebook identity in the background. It logs
+and counts failures while the session continues. Job Pods omit notebook identity.
 
-To display titles alongside resource metrics, allowlist this annotation in
-kube-state-metrics. Then join `kube_pod_annotations` to container metrics by
-cluster, namespace, and Pod.
+Pods with a named profile carry `hub.marimo.io/compute-profile`. Within the 256 KiB
+annotation limit, the profile takes priority, followed by the legacy title and then
+the current title.
+
+To group resource usage by profile, set kube-state-metrics'
+`--metric-annotations-allowlist='pods=[hub.marimo.io/compute-profile]'`. Join
+`kube_pod_annotations` to container metrics by cluster, namespace, and Pod.
+Use distinct editing and app profile names to report them separately. Pod readers
+can see notebook titles. Apply the same metrics access policy to both title keys.
+
+Services select `marimohub.io/sandbox-name`. Keep this label until selectors
+switch and the rollback window closes. Drain or relabel old-only Pods.
+When all writers emit the new keys and all live Pods carry them, switch policies,
+queries, and metrics allowlists. Historical metrics retain their original labels.
 
 `MARIMOHUB_COMPUTE_KUBERNETES_RUN_AS_USER` sets the Pod UID and matching
 `fsGroup`, with `runAsNonRoot: true` except for UID `0`.
@@ -63,15 +95,14 @@ If unset, the hub uses the template security context or leaves it unset.
 The UID must have write access to the image work directory. `fsGroup` affects
 mounted volumes only.
 
-Each sandbox ensure reads the Pod first. Only a `404` response triggers creation.
-Other read errors fail the ensure. If another writer creates the Pod between the read
-and the create, the hub accepts the `409` conflict as a reconnect.
+The hub reads the Pod before creation. On `404`, it creates the Pod. On a create
+conflict, it reads the Pod again. Other read errors stop the operation.
 
-The hub reuses existing Pods without a create request or specification changes. The ensure fails if the Pod:
+The hub reuses a Pod under these conditions.
 
-- is terminating
-- lacks the `app.kubernetes.io/managed-by=marimohub` label
-- has a different `marimohub.io/sandbox-id` annotation
+- The Pod has no deletion timestamp.
+- Its `app.kubernetes.io/managed-by` label is `marimohub`.
+- At least one sandbox ID annotation is present. Every ID present matches the requested sandbox.
 
 Services and Ingresses reconcile their routes on every ensure.
 
@@ -157,8 +188,8 @@ Container security fields take precedence over Pod security fields.
 **Managed fields.** Templates must omit:
 
 - Metadata other than `labels` and `annotations`, including the Pod name and
-  namespace. Reserved management and notebook identity labels and annotations
-  are also prohibited.
+  namespace. Reserved management and notebook identity labels and annotations, and the
+  compute-profile annotation, are also prohibited.
 - Container `image`, `command`, `args`, `ports`, and `resources`. MarimoHub
   supplies these from runtime configuration and compute profiles.
 - Extra containers, `initContainers`, `ephemeralContainers`, Pod-level

@@ -12,7 +12,7 @@ import type { NotebookId, ProjectId } from '../../ids';
 import { paths } from '../../paths';
 import { sha256Hex } from '../../internal/sha256';
 import { PublicPublicationHeadSchema } from '../../publicPublication';
-import { SourceSchema, readStored } from '../../schema';
+import { NotebookMetaSchema, SourceSchema, readStored } from '../../schema';
 import {
 	PUBLIC_PUBLICATION_RETENTION_MS,
 	PublicPublicationService,
@@ -69,6 +69,52 @@ const publish = async (files: { path: string; sha256: string }[] = [], versionId
 	);
 
 describe('PublicPublicationService', () => {
+	it.each([false, true])(
+		'reviews and stages the moved workspace with stale legacy files = %s',
+		async (stale) => {
+			const destination = await services.projects.createProject(
+				{ name: 'Destination', description: '' },
+				ACTOR,
+			);
+			const meta = await services.notebooks.getNotebookMeta(pid, nid);
+			const moved = await services.moves.move({
+				source: pid,
+				destination: destination.id,
+				notebookId: nid,
+				actor: ACTOR,
+				expectedVersion: meta.updated_at,
+				authorize: async () => {},
+			});
+			pid = destination.id;
+			expect(moved.workspace_generation).toBeTruthy();
+			if (stale) {
+				await writeWorkspace('helpers.py', 'stale');
+				await writeWorkspace('old.csv', 'obsolete');
+			}
+			const workspace = nb().workspaceAt(moved.workspace_generation);
+			await bucket.put(workspace.workspaceFile('notebook.py'), enc('uncommitted'));
+			await bucket.put(workspace.workspaceFile('pyproject.toml'), enc('uncommitted'));
+			const review = await preview();
+			expect(review.files.map((file) => file.path)).not.toContain('old.csv');
+			const helpers = review.files.find((file) => file.path === 'helpers.py');
+			expect(helpers?.sha256).toBe(await sha256Hex('from lib import util\n'));
+			const { publication } = await publish(review.files);
+			const prefix = nb().publicPublicationRecord(publication.publication_id).filesPrefix;
+			expect(await (await bucket.get(`${prefix}helpers.py`))?.text()).toBe(
+				'from lib import util\n',
+			);
+			const version = nb().version(publication.version_id);
+			for (const [file, key] of [
+				['notebook.py', version.code],
+				['pyproject.toml', version.deps],
+			] as const) {
+				expect(await (await bucket.get(prefix + file))?.text()).toBe(
+					await (await bucket.get(key))?.text(),
+				);
+			}
+		},
+	);
+
 	it('lists publishable files and preselects modules the entry notebook imports', async () => {
 		const result = await preview();
 		const source = await services.notebooks.getNotebook(pid, nid);
@@ -230,7 +276,7 @@ describe('PublicPublicationService', () => {
 	});
 
 	it('refuses while the notebook is moving or labeled', async () => {
-		const meta = await (await bucket.get(nb().meta))!.json<Record<string, unknown>>();
+		const meta = NotebookMetaSchema.parse(await (await bucket.get(nb().meta))?.json());
 		await bucket.put(nb().meta, JSON.stringify({ ...meta, move_id: 'move-1' }));
 		await expect(publish([], 'ignored')).rejects.toBeInstanceOf(MoveInProgressError);
 		await bucket.put(

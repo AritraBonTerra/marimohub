@@ -24,6 +24,11 @@ import type { IndexedJob, JobsService } from './JobsService';
 import type { JobRunService } from './JobRunService';
 import { isSandboxHoldingRunStatus, isTerminalRunStatus } from './runState';
 
+const projectReads = PromiseMemo.namespace<Awaited<ReturnType<ProjectService['getProject']>>>();
+const notebookReads =
+	PromiseMemo.namespace<Awaited<ReturnType<NotebookService['getNotebookMeta']>>>();
+const jobReads = PromiseMemo.namespace<JobDefinition>();
+
 const IDLE_RECOVERY_BATCH = 25;
 
 export interface JobSchedulerConfig {
@@ -164,7 +169,7 @@ export class JobScheduler {
 	private readonly metrics: Metrics;
 	private readonly now: () => number;
 
-	constructor(private deps: JobSchedulerDeps) {
+	constructor(private readonly deps: JobSchedulerDeps) {
 		this.metrics = deps.metrics ?? noopMetrics;
 		this.now = deps.now ?? (() => Date.now());
 	}
@@ -190,59 +195,80 @@ export class JobScheduler {
 		};
 		const now = this.now();
 		const snapshot = await this.deps.catalog.getCurrentSnapshot();
+		const fireReads = new PromiseMemo();
+		const idle: IndexedJob[] = [];
+		const due = indexedJobs(snapshot).flatMap((job) => {
+			const { entry, projectId, notebookId } = job;
+			let occurrence: number | null;
+			try {
+				occurrence = this.dueOccurrence(
+					{ ...entry, project_id: projectId, notebook_id: notebookId },
+					now,
+				);
+			} catch (error) {
+				result.errors++;
+				logOperationalError(
+					'job_schedule_invalid',
+					{
+						operation: 'job.scheduler.parse',
+						project_id: projectId,
+						notebook_id: notebookId,
+						job_id: entry.id,
+					},
+					error,
+				);
+				return [];
+			}
+			if (occurrence === null) {
+				idle.push(job);
+				return [];
+			}
+			const occurrenceId = `${projectId}/${notebookId}/${entry.id}/${occurrence}`;
+			return this.completedOccurrences.has(occurrenceId)
+				? []
+				: [{ ...job, occurrence, occurrenceId }];
+		});
+		const operations = await mapWithConcurrency(due, 4, ({ projectId, notebookId, entry }) =>
+			this.deps.runs.lastJobOperation(projectId, notebookId, entry.id).catch((): undefined => {}),
+		);
 		const beforeFire = await this.deps.runs.listActiveSnapshot();
 		const activeJobs = new Set(
 			beforeFire.entries.flatMap(({ marker, run }) =>
-				run && !isTerminalRunStatus(run.status) ? [`${marker.project_id}:${marker.job_id}`] : [],
+				run && !isTerminalRunStatus(run.status)
+					? [`${marker.project_id}/${marker.notebook_id}/${marker.job_id}`]
+					: [],
 			),
 		);
-		const fireReads = new PromiseMemo();
-		const idle: IndexedJob[] = [];
-		await mapWithConcurrency(
-			beforeFire.complete ? indexedJobs(snapshot) : [],
-			4,
-			async (indexed) => {
-				const { projectId, notebookId, entry } = indexed;
-				try {
-					const occurrence = this.dueOccurrence(
-						{ ...entry, project_id: projectId, notebook_id: notebookId },
-						now,
-					);
-					if (occurrence === null) {
-						idle.push(indexed);
-						return;
-					}
-					const occurrenceId = `${projectId}/${notebookId}/${entry.id}/${occurrence}`;
-					if (this.completedOccurrences.has(occurrenceId)) return;
-					const jobKey = `${projectId}:${entry.id}`;
-					const fired = await this.fire(
-						projectId,
-						notebookId,
-						entry,
-						now,
-						activeJobs.has(jobKey),
-						fireReads,
-					);
-					if (fired !== 'none') this.completedOccurrences.set(occurrenceId, occurrence);
-					if (fired === 'fired') result.fired++;
-					else if (fired === 'repaired') result.repaired++;
-					else if (fired === 'skipped') result.skipped++;
-					if (fired === 'fired' || fired === 'repaired') activeJobs.add(jobKey);
-				} catch (err) {
-					result.errors++;
-					logOperationalError(
-						'job_fire_failed',
-						{
-							operation: 'job.scheduler.fire',
-							project_id: projectId,
-							notebook_id: notebookId,
-							job_id: entry.id,
-						},
-						err,
-					);
-				}
-			},
-		);
+		await mapWithConcurrency(beforeFire.complete ? due : [], 4, async (indexed, i) => {
+			const { projectId, notebookId, entry, occurrence, occurrenceId } = indexed;
+			try {
+				const fired = await this.fire(
+					projectId,
+					notebookId,
+					entry,
+					now,
+					activeJobs.has(`${projectId}/${notebookId}/${entry.id}`),
+					operations[i],
+					fireReads,
+				);
+				if (fired !== 'none') this.completedOccurrences.set(occurrenceId, occurrence);
+				if (fired === 'fired') result.fired++;
+				else if (fired === 'repaired') result.repaired++;
+				else if (fired === 'skipped') result.skipped++;
+			} catch (err) {
+				result.errors++;
+				logOperationalError(
+					'job_fire_failed',
+					{
+						operation: 'job.scheduler.fire',
+						project_id: projectId,
+						notebook_id: notebookId,
+						job_id: entry.id,
+					},
+					err,
+				);
+			}
+		});
 
 		result.errors += await this.recoverIdleIndexes(idle, now, fireReads);
 
@@ -288,6 +314,7 @@ export class JobScheduler {
 					result.markersPruned++;
 				} catch (err) {
 					result.errors++;
+					if (run.status === 'cancelled' && run.sandbox_id) running.push(run);
 					logOperationalError(
 						'job_finalization_failed',
 						{ operation: 'job.scheduler.finalize', run_id: run.run_id },
@@ -315,9 +342,33 @@ export class JobScheduler {
 				if (!run.eligible_at || Date.parse(run.eligible_at) <= now) queued.push(run);
 				continue;
 			}
-			if (await this.watchdog(run, now)) {
-				result.timedOut++;
+			if (run.stop_request && Date.parse(run.stop_request.deadline_at) <= now) {
+				try {
+					const { run: stopped } = await this.deps.runs.cancel(run, run.stop_request.requested_by);
+					await this.finalize(stopped);
+				} catch (error) {
+					result.errors++;
+					running.push(run);
+					logOperationalError(
+						'job_stop_cleanup_failed',
+						{ operation: 'job.scheduler.stop', run_id: run.run_id },
+						error,
+					);
+				}
 				continue;
+			}
+			try {
+				if (await this.watchdog(run, now)) {
+					result.timedOut++;
+					continue;
+				}
+			} catch (error) {
+				result.errors++;
+				logOperationalError(
+					'job_watchdog_failed',
+					{ operation: 'job.scheduler.watchdog', run_id: run.run_id },
+					error,
+				);
 			}
 			running.push(run);
 		}
@@ -410,12 +461,13 @@ export class JobScheduler {
 		notebookId: JobRun['notebook_id'],
 		entry: SnapshotJobEntry,
 		now: number,
-		hasActive: boolean,
+		activeAtScan: boolean,
+		observedOperation: string | null | undefined,
 		cache: PromiseMemo,
 	): Promise<'fired' | 'repaired' | 'skipped' | 'existing' | 'none'> {
 		const jobId = entry.id;
 		const jobRef = { project_id: projectId, notebook_id: notebookId, id: jobId };
-		return this.deps.runs.withJobMutation(jobRef, async () => {
+		return this.deps.runs.withJobMutation(jobRef, async (previousOperation) => {
 			if (await this.deps.jobs.isDeleting(jobRef)) return 'none';
 			const job = await this.loadJob(projectId, notebookId, jobId, cache);
 			if (!job) return 'none';
@@ -433,6 +485,22 @@ export class JobScheduler {
 			const occurrence = this.dueOccurrence(job, now);
 			if (occurrence === null) return 'none';
 			const scheduledFor = new Date(occurrence).toISOString();
+			let hasActive = activeAtScan;
+			// A manual submission or retry can win the job claim after the shared scan.
+			if (
+				job.concurrency_policy === 'forbid' &&
+				(previousOperation === undefined || previousOperation !== observedOperation)
+			) {
+				const current = await this.deps.runs.listActiveSnapshot(projectId);
+				if (!current.complete) return 'none';
+				hasActive = current.entries.some(
+					({ marker, run }) =>
+						marker.notebook_id === notebookId &&
+						marker.job_id === jobId &&
+						run &&
+						!isTerminalRunStatus(run.status),
+				);
+			}
 			const outcome = job.concurrency_policy === 'forbid' && hasActive ? 'skip' : 'run';
 			const runId = createRunId();
 			const claim = await this.deps.runs.claimOccurrence(
@@ -478,15 +546,15 @@ export class JobScheduler {
 		cache = new PromiseMemo(),
 	): Promise<JobDefinition | null> {
 		try {
-			const project = await cache.read(['project', projectId], () =>
+			const project = await projectReads(cache).read([projectId], () =>
 				this.deps.projects.getProject(projectId),
 			);
 			if (project.status === 'deleted') return null;
-			const notebook = await cache.read(['notebook', projectId, notebookId], () =>
+			const notebook = await notebookReads(cache).read([projectId, notebookId], () =>
 				this.deps.notebooks.getNotebookMeta(projectId, notebookId),
 			);
 			if (notebook.status === 'deleted') return null;
-			return await cache.read(['job', projectId, notebookId, jobId], () =>
+			return await jobReads(cache).read([projectId, notebookId, jobId], () =>
 				this.deps.jobs.getJob(projectId, notebookId, jobId),
 			);
 		} catch (err) {
@@ -513,7 +581,8 @@ export class JobScheduler {
 	}
 
 	private async cancelRunIfDeleted(run: JobRun, cache?: PromiseMemo): Promise<boolean> {
-		if (await this.loadJob(run.project_id, run.notebook_id, run.job_id, cache)) return false;
+		const job = await this.loadJob(run.project_id, run.notebook_id, run.job_id, cache);
+		if (job && !(await this.deps.jobs.isDeleting(job))) return false;
 		await this.deps.runs.cancel(run, SYSTEM_ACTOR);
 		return true;
 	}
@@ -624,6 +693,9 @@ export class JobScheduler {
 	private async finalizeLocked(finished: JobRun): Promise<void> {
 		const marker = await this.deps.runs.getMarker(finished);
 		if (!marker) return;
+		if (finished.status === 'cancelled' && finished.sandbox_id) {
+			await this.deps.compute.create(SandboxId.parse(finished.sandbox_id)).destroy();
+		}
 		// A locator write that fails must retry on the next tick before any alert is sent.
 		await this.deps.runs.publishProjectRun(finished);
 		await this.afterRun(finished, marker.continuation_run_id);
@@ -634,13 +706,18 @@ export class JobScheduler {
 	private async afterRun(finished: JobRun, continuationRunId: RunId): Promise<void> {
 		if (!isTerminalRunStatus(finished.status)) return;
 		await this.audit(finished);
-		if (finished.status === 'cancelled') return;
+		if (finished.status === 'cancelled' || finished.stop_request) return;
 		const job = await this.loadJob(finished.project_id, finished.notebook_id, finished.job_id);
 		if (!job) return;
 		const failed = finished.status === 'failed' || finished.status === 'timed_out';
 		const retry = job.retry;
 		if (failed && retry && finished.attempt <= retry.max_retries) {
 			if (await this.deps.jobs.isDeleting(job)) return;
+			// The continuation may already have finished and released its own marker.
+			if (
+				await this.deps.runs.runExists(job.project_id, job.notebook_id, job.id, continuationRunId)
+			)
+				return;
 			const current = await this.loadJob(job.project_id, job.notebook_id, job.id);
 			if (!current) return;
 			const retryRun = await this.deps.runs.enqueue({
@@ -651,6 +728,7 @@ export class JobScheduler {
 				scheduledFor: finished.scheduled_for,
 				parameters: finished.parameters,
 				tags: finished.tags,
+				metadata: finished.initial_metadata,
 				sourceVersionId: finished.source_version_id,
 				timeoutSeconds: finished.timeout_seconds,
 				attempt: finished.attempt + 1,
@@ -751,7 +829,7 @@ export class JobScheduler {
 					{ project_id: projectId, notebook_id: notebookId, id: entry.id },
 					retentionMs,
 					now,
-					Math.max(retentionMs, Number(this.deps.config.catchupWindowMs)),
+					Math.max(retentionMs, this.deps.config.catchupWindowMs),
 					100,
 					deadline,
 				);

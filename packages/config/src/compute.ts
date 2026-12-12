@@ -8,7 +8,11 @@ import { createWandbCompute } from '@marimo-hub/compute-coreweave/wandb';
 import { DockerCompute } from '@marimo-hub/compute-container/docker';
 import { PodmanCompute } from '@marimo-hub/compute-container/podman';
 import { E2bCompute } from '@marimo-hub/compute-e2b';
-import { FargateCompute, validateFargateTaskDefinition } from '@marimo-hub/compute-fargate';
+import {
+	DEFAULT_AGENT_PORT,
+	FargateCompute,
+	validateFargateTaskDefinition,
+} from '@marimo-hub/compute-fargate';
 import {
 	KubernetesCompute,
 	loadPodTemplateFile,
@@ -29,7 +33,7 @@ import { surfacePorts } from './surfaces';
 const COMPUTE_BACKEND_VALUES = [
 	...(CONFIG_SPEC.find((g) => g.selector === 'MARIMOHUB_COMPUTE_BACKEND')?.backends ?? [])
 		.map((b) => b.selectorValue)
-		.filter((v): v is string => Boolean(v)),
+		.filter(Boolean),
 	// Wiring-level aliases the registry does not list as first-class backends.
 	'noop',
 	'cloudflare',
@@ -327,7 +331,7 @@ function parseLabels(env: Env, key: string): Record<string, string> | undefined 
 }
 
 // Linux uids are unsigned 32-bit; Kubernetes rejects negatives at admission.
-const MAX_UID = 0xffff_ffff;
+const MAX_UID = 0xff_ff_ff_ff;
 
 function parseRunAsUser(env: Env, key: string): number | undefined {
 	const uid = parseIntEnv(env, key);
@@ -685,7 +689,12 @@ export function makeCompute(env: Env, opts?: ComputeOptions): SandboxProvider {
 					},
 				);
 			}
-			if (pullPolicy && !['Always', 'IfNotPresent', 'Never'].includes(pullPolicy)) {
+			if (
+				pullPolicy !== undefined &&
+				pullPolicy !== 'Always' &&
+				pullPolicy !== 'IfNotPresent' &&
+				pullPolicy !== 'Never'
+			) {
 				throw new ConfigError(
 					`Invalid MARIMOHUB_COMPUTE_KUBERNETES_IMAGE_PULL_POLICY: ${pullPolicy}`,
 					{
@@ -694,7 +703,15 @@ export function makeCompute(env: Env, opts?: ComputeOptions): SandboxProvider {
 					},
 				);
 			}
+			const control = env.MARIMOHUB_COMPUTE_KUBERNETES_CONTROL?.trim() || 'exec';
+			if (control !== 'exec' && control !== 'http')
+				throw new ConfigError('Invalid Kubernetes control mode', {
+					variable: 'MARIMOHUB_COMPUTE_KUBERNETES_CONTROL',
+					remediation: 'Use exec or http.',
+				});
 			const provider = new KubernetesCompute({
+				control,
+				agentSecret: env.MARIMOHUB_COMPUTE_KUBERNETES_AGENT_SECRET,
 				podTemplate,
 				exposureMode: opts?.sandboxExposureMode,
 				namespace: env.MARIMOHUB_COMPUTE_KUBERNETES_NAMESPACE,
@@ -712,14 +729,17 @@ export function makeCompute(env: Env, opts?: ComputeOptions): SandboxProvider {
 				tlsSecretName: proxyExposure ? undefined : env.MARIMOHUB_COMPUTE_KUBERNETES_TLS_SECRET,
 				serviceAccountName: env.MARIMOHUB_COMPUTE_KUBERNETES_SERVICE_ACCOUNT,
 				imagePullSecret: env.MARIMOHUB_COMPUTE_KUBERNETES_IMAGE_PULL_SECRET,
-				imagePullPolicy: pullPolicy as 'Always' | 'IfNotPresent' | 'Never' | undefined,
+				imagePullPolicy: pullPolicy,
 				resources: hasResources ? resources : undefined,
 				extraLabels: parseLabels(env, 'MARIMOHUB_COMPUTE_KUBERNETES_POD_LABELS'),
 				runAsUser: parseRunAsUser(env, 'MARIMOHUB_COMPUTE_KUBERNETES_RUN_AS_USER'),
 				podReadyTimeout:
 					podReadySeconds === undefined ? undefined : Millis.seconds(podReadySeconds),
 			});
-			return withWarmPoolSupport(provider, { maxLifetimeMs: null, configuration: podTemplate });
+			return withWarmPoolSupport(provider, {
+				maxLifetimeMs: null,
+				configuration: control === 'http' ? { control, podTemplate } : podTemplate,
+			});
 		}
 		case 'fargate': {
 			if (env.MARIMOHUB_COMPUTE_IMAGE?.trim()) {
@@ -751,7 +771,8 @@ export function makeCompute(env: Env, opts?: ComputeOptions): SandboxProvider {
 				}
 				return values;
 			};
-			const agentPort = parseIntEnv(env, 'MARIMOHUB_COMPUTE_FARGATE_AGENT_PORT') ?? 2717;
+			const agentPort =
+				parseIntEnv(env, 'MARIMOHUB_COMPUTE_FARGATE_AGENT_PORT') ?? DEFAULT_AGENT_PORT;
 			if (!Number.isSafeInteger(agentPort) || agentPort < 1 || agentPort > 65_535) {
 				throw new ConfigError(
 					`Invalid MARIMOHUB_COMPUTE_FARGATE_AGENT_PORT: ${env.MARIMOHUB_COMPUTE_FARGATE_AGENT_PORT}`,

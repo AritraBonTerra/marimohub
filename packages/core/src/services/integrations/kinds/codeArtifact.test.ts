@@ -115,7 +115,7 @@ describe('CodeArtifact integration', () => {
 			user_email: 'test@example.com',
 			allow_server_ambient: {},
 			...(federation as object),
-		} as never);
+		});
 		expect(resolveFederatedCredentials).not.toHaveBeenCalled();
 		for (const [, options] of s.resolve.mock.calls) {
 			expect(options.federatedCredentials).toBeUndefined();
@@ -374,7 +374,7 @@ describe('CodeArtifact failure boundaries', () => {
 		);
 		const error = await s.project
 			.resolveForSession(s.projectId, context)
-			.catch((err: Error) => err);
+			.catch((err: unknown) => err);
 		expect(error).toBeInstanceOf(Error);
 		expect((error as Error).message).not.toMatch(/secret-value|private\/locator/);
 		expect(s.resolve).not.toHaveBeenCalled();

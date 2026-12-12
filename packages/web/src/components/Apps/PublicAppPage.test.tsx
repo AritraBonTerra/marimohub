@@ -28,50 +28,41 @@ describe('PublicAppLinkPage', () => {
 		const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
 			const url = String(input);
 			if (url.includes('/api/v1/theme')) {
-				return new Response(JSON.stringify({ success: true, data: {} }), {
-					status: 200,
-					headers: { 'Content-Type': 'application/json' },
-				});
+				return Response.json({ success: true, data: {} });
 			}
 			if (url.includes('/api/v1/me')) {
-				return new Response(
-					JSON.stringify({ success: false, error: { code: 'UNAUTHORIZED', message: 'Login' } }),
-					{ status: 401, headers: { 'Content-Type': 'application/json' } },
+				return Response.json(
+					{ success: false, error: { code: 'UNAUTHORIZED', message: 'Login' } },
+					{ status: 401 },
 				);
 			}
 			if (url.includes('/api/public/v1/apps/team/sales')) {
-				return new Response(
-					JSON.stringify({
-						success: true,
-						data: {
-							slug: 'team/sales',
-							title: 'Public Sales App',
-							heartbeat_interval_seconds: 30,
-							startup_timeout_seconds: 60,
-						},
-					}),
-					{ status: 200, headers: { 'Content-Type': 'application/json' } },
-				);
+				return Response.json({
+					success: true,
+					data: {
+						slug: 'team/sales',
+						title: 'Public Sales App',
+						heartbeat_interval_seconds: 30,
+						startup_timeout_seconds: 60,
+					},
+				});
 			}
 			if (url.includes('/api/public/v1/visits')) {
-				return new Response(
-					JSON.stringify({
-						success: true,
-						data: {
-							slug: 'team/sales',
-							status: 'running',
-							sandbox_url: 'https://sb-123.sandbox.example.net/',
-							visit_token: 'v1.opaque-token',
-							heartbeat_interval_seconds: 30,
-							startup_timeout_seconds: 60,
-						},
-					}),
-					{ status: 200, headers: { 'Content-Type': 'application/json' } },
-				);
+				return Response.json({
+					success: true,
+					data: {
+						slug: 'team/sales',
+						status: 'running',
+						sandbox_url: 'https://sb-123.sandbox.example.net/',
+						visit_token: 'v1.opaque-token',
+						heartbeat_interval_seconds: 30,
+						startup_timeout_seconds: 60,
+					},
+				});
 			}
-			return new Response(
-				JSON.stringify({ success: false, error: { code: 'NOT_FOUND', message: 'Not found' } }),
-				{ status: 404, headers: { 'Content-Type': 'application/json' } },
+			return Response.json(
+				{ success: false, error: { code: 'NOT_FOUND', message: 'Not found' } },
+				{ status: 404 },
 			);
 		});
 		vi.stubGlobal('fetch', fetchMock);
@@ -92,23 +83,20 @@ describe('PublicAppLinkPage', () => {
 		const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
 			const url = String(input);
 			if (url.includes('/api/v1/theme')) {
-				return new Response(JSON.stringify({ success: true, data: {} }), {
-					status: 200,
-					headers: { 'Content-Type': 'application/json' },
-				});
+				return Response.json({ success: true, data: {} });
 			}
 			if (url.includes('/api/v1/me')) {
-				return new Response(
-					JSON.stringify({ success: false, error: { code: 'UNAUTHORIZED', message: 'Login' } }),
-					{ status: 401, headers: { 'Content-Type': 'application/json' } },
+				return Response.json(
+					{ success: false, error: { code: 'UNAUTHORIZED', message: 'Login' } },
+					{ status: 401 },
 				);
 			}
-			return new Response(
-				JSON.stringify({
+			return Response.json(
+				{
 					success: false,
 					error: { code: 'NOT_FOUND', message: 'App link not found' },
-				}),
-				{ status: 404, headers: { 'Content-Type': 'application/json' } },
+				},
+				{ status: 404 },
 			);
 		});
 		vi.stubGlobal('fetch', fetchMock);

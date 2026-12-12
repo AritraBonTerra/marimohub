@@ -1,14 +1,18 @@
 import { sleep } from './async';
 import type { HostEvent } from './events';
-import { acceptsEvent, sse } from './protocol';
+import { acceptsEvent, isRecord, sse } from './protocol';
 import type { ErrorResponder, EventKinds } from './protocol';
 
 export type SendEvent = (event: HostEvent) => Promise<void>;
 
-export function eventStream(
+/**
+ * An SSE response fed by `work`, which writes whole frames. It pings every 15 seconds, stops
+ * `work` when the client disconnects, and ends the response when `work` settles; `work`
+ * reports its own failures.
+ */
+export function sseResponse(
 	request: Request,
-	work: (send: SendEvent, signal: AbortSignal) => Promise<void>,
-	toResponse: ErrorResponder,
+	work: (write: (frame: string) => Promise<void>, signal: AbortSignal) => Promise<void>,
 ): Response {
 	const cancelled = new AbortController();
 	const signal = AbortSignal.any([request.signal, cancelled.signal]);
@@ -30,17 +34,8 @@ export function eventStream(
 		}
 	};
 	void ping().catch(() => {});
-	void work(async (event) => write(sse(event)), signal)
-		.catch(async (error: unknown) => {
-			if (!signal.aborted) {
-				await write(
-					sse({
-						event: 'effect/httpapi/stream/failure',
-						data: (await toResponse(error).json()) as Record<string, unknown>,
-					}),
-				).catch(() => {});
-			}
-		})
+	void work(write, signal)
+		.catch(() => {})
 		.finally(() => {
 			signal.removeEventListener('abort', aborted);
 			cancelled.abort();
@@ -73,9 +68,31 @@ export function eventStream(
 	);
 }
 
+export function eventStream(
+	request: Request,
+	work: (send: SendEvent, signal: AbortSignal) => Promise<void>,
+	toResponse: ErrorResponder,
+): Response {
+	return sseResponse(request, async (write, signal) => {
+		try {
+			await work(async (event) => write(sse(event)), signal);
+		} catch (error) {
+			if (signal.aborted) return;
+			const data: unknown = await toResponse(error).json();
+			if (!isRecord(data)) return;
+			await write(
+				sse({
+					event: 'effect/httpapi/stream/failure',
+					data,
+				}),
+			).catch(() => {});
+		}
+	});
+}
+
 function eventKey(event: HostEvent): string {
-	const value = event.data[event.event] as { id?: string } | undefined;
-	return `${event.event}:${value?.id ?? ''}`;
+	const value = event.data[event.event];
+	return `${event.event}:${isRecord(value) && typeof value.id === 'string' ? value.id : ''}`;
 }
 
 /** Diffs successive catalog snapshots into record, change, and removal events with a resumable cursor. */
@@ -84,7 +101,7 @@ export class CatalogStream {
 	private cursor = 0;
 	private readonly epoch = crypto.randomUUID();
 
-	constructor(private types: EventKinds) {}
+	constructor(private readonly types: EventKinds) {}
 
 	async change(event: HostEvent, send: SendEvent) {
 		if (event.event.endsWith('.removed') && typeof event.data.id === 'string') {
@@ -103,7 +120,8 @@ export class CatalogStream {
 		// Children disappear before their parents.
 		for (const [key, event] of [...this.previous].reverse()) {
 			if (current.has(key)) continue;
-			const value = event.data[event.event] as { id: string };
+			const value = event.data[event.event];
+			if (!isRecord(value) || typeof value.id !== 'string') continue;
 			await this.emit(
 				{ event: `${event.event}.removed`, data: { id: value.id, time: new Date().toISOString() } },
 				send,

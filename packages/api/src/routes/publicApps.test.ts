@@ -1,24 +1,27 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, assert, describe, expect, it, vi } from 'vitest';
 import {
 	ALL_APP_POOL_NAMESPACES,
 	AppPoolStore,
+	AppPoolService,
+	SandboxProvisioner,
+	WarmPoolService,
+	WarmPoolStore,
 	createServices,
+	ProjectIntegrationsStore,
+	defaultRegistry,
 	paths,
 	DEFAULT_APP_POOL_POLICY,
 	Millis,
 	ProxyExposure,
 	PublicPublicationManifestSchema,
+	PublicPublicationHeadSchema,
+	NotebookMetaSchema,
+	SessionId,
 	sessionAppPoolNamespace,
 	sessionAudience,
 	SubdomainExposure,
 } from '@marimo-hub/core';
-import type {
-	DeepLink,
-	NotebookId,
-	ProjectId,
-	ProjectIntegrationsService,
-	Session,
-} from '@marimo-hub/core';
+import type { NotebookId, ProjectId } from '@marimo-hub/core';
 import {
 	ACTOR,
 	localResourceSecurity,
@@ -30,7 +33,12 @@ import {
 import type { ApiDeps, PublicAppsConfig } from '../context';
 import { createInitializedBucket, createTestApi, expectError, expectOk } from '../testing';
 import type { TestApiOptions } from '../testing';
-import { PUBLIC_VISIT_COOKIE_NAME, PUBLIC_VISIT_TOKEN_HEADER } from './publicApps';
+import {
+	PublicAppInfoSchema,
+	PublicAppVisitSchema,
+	PUBLIC_VISIT_COOKIE_NAME,
+	PUBLIC_VISIT_TOKEN_HEADER,
+} from './publicApps';
 import {
 	CLIENT_REQUESTS_PER_MINUTE,
 	MAX_CONCURRENT_WAITERS,
@@ -83,12 +91,6 @@ async function setupProjectAndNotebook() {
 	return { bucket, services, project, notebook };
 }
 
-type SessionView = {
-	session_id: string;
-	sandbox_url?: string;
-	app_assignment?: { visit_id: string; generation: string };
-};
-
 async function publishLink(
 	client: ReturnType<typeof createTestApi>,
 	pid: ProjectId,
@@ -96,7 +98,7 @@ async function publishLink(
 	{ slug, allowProjectIntegrations }: { slug: string; allowProjectIntegrations?: boolean },
 ) {
 	const base = `/projects/${pid}/notebooks/${nid}/deep-links`;
-	const link = await expectOk<DeepLink>(await client.request('POST', base, { slug }));
+	const link = await expectOk(await client.request('POST', base, { slug }), 'deep-links.register');
 	await expectOk(
 		await client.request('PATCH', `${base}/${slug}`, {
 			registration_id: link.registration_id,
@@ -107,12 +109,13 @@ async function publishLink(
 }
 
 async function openVisit(client: ReturnType<typeof createTestApi>, slug: string) {
-	return expectOk<{ status: string; visit_token: string }>(
+	return expectOk(
 		await client.app.request('/api/public/v1/visits', {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({ slug }),
 		}),
+		PublicAppVisitSchema.parse,
 	);
 }
 
@@ -123,7 +126,10 @@ describe('Public app links', () => {
 		const { bucket, project, notebook } = await setupProjectAndNotebook();
 		const manager = createTestApi({ bucket });
 		const base = `/projects/${project.id}/notebooks/${notebook.id}/deep-links`;
-		const link = await expectOk<DeepLink>(await manager.request('POST', base, { slug: 'sales' }));
+		const link = await expectOk(
+			await manager.request('POST', base, { slug: 'sales' }),
+			'deep-links.register',
+		);
 
 		// Enabling fails with 422 while deployment gate is off.
 		await expectError(
@@ -165,7 +171,10 @@ describe('Public app links', () => {
 				deps: { publicApps: makePublicConfig() },
 			});
 			const base = `/projects/${project.id}/notebooks/${notebook.id}/deep-links`;
-			const link = await expectOk<DeepLink>(await request('POST', base, { slug: 'sales' }));
+			const link = await expectOk(
+				await request('POST', base, { slug: 'sales' }),
+				'deep-links.register',
+			);
 			await expectOk(
 				await request('PATCH', `${base}/sales`, {
 					registration_id: link.registration_id,
@@ -192,7 +201,10 @@ describe('Public app links', () => {
 
 		// Multi-segment slug colliding with `/visits/current` must work unambiguously!
 		const slug = 'a/visits/current';
-		const link = await expectOk<DeepLink>(await manager.request('POST', base, { slug }));
+		const link = await expectOk(
+			await manager.request('POST', base, { slug }),
+			'deep-links.register',
+		);
 
 		// PAT callers cannot enable public access (SESSION_ONLY_SECURITY).
 		const patManager = createTestApi({
@@ -229,11 +241,12 @@ describe('Public app links', () => {
 		);
 
 		// Manager enables public access over interactive session.
-		const published = await expectOk<DeepLink>(
+		const published = await expectOk(
 			await manager.request('PATCH', `${base}/${slug}`, {
 				registration_id: link.registration_id,
 				access: { mode: 'public' },
 			}),
+			'deep-links.updateAccess',
 		);
 		expect(published.access.mode).toBe('public');
 		expect(published.access.grant_id).toBeTruthy();
@@ -257,12 +270,9 @@ describe('Public app links', () => {
 		expect(resolveRes.status).toBe(200);
 		expect(resolveRes.headers.get('x-robots-tag')).toBe('noindex, nofollow');
 		expect(resolveRes.headers.get('cache-control')).toBe('no-store');
-		const resolved = (await resolveRes.json()) as {
-			success: true;
-			data: Record<string, unknown>;
-		};
-		expect(resolved.data.title).toBe('Sales Dashboard');
-		expect(resolved.data.slug).toBe(slug);
+		const resolved = await expectOk(resolveRes, PublicAppInfoSchema.parse);
+		expect(resolved.title).toBe('Sales Dashboard');
+		expect(resolved.slug).toBe(slug);
 		// Must never leak internal identifiers.
 		expect(JSON.stringify(resolved)).not.toContain(project.id);
 		expect(JSON.stringify(resolved)).not.toContain(notebook.id);
@@ -286,27 +296,20 @@ describe('Public app links', () => {
 			body: JSON.stringify({ slug }),
 		});
 		expect(startRes.status).toBe(200);
-		const visitBody = (await startRes.json()) as {
-			success: true;
-			data: {
-				slug: string;
-				status: string;
-				sandbox_url: string | null;
-				visit_token: string;
-			};
-		};
-		expect(visitBody.data.status).toBe('running');
-		expect(visitBody.data.visit_token.startsWith('v1.')).toBe(true);
+		const visitBody = await expectOk(startRes, PublicAppVisitSchema.parse);
+		expect(visitBody.status).toBe('running');
+		expect(visitBody.visit_token.startsWith('v1.')).toBe(true);
 		expect(startRes.headers.get('set-cookie')).toBeNull();
 
-		expect(new URL(visitBody.data.sandbox_url!).host).not.toBe('hub.example.com');
+		assert(visitBody.sandbox_url);
+		expect(new URL(visitBody.sandbox_url).host).not.toBe('hub.example.com');
 
 		// Visit token MUST NOT grant access to any authenticated `/api/v1/*` route.
 		const meRes = await anon.app.request('/api/v1/me', {
 			headers: {
-				[PUBLIC_VISIT_TOKEN_HEADER]: visitBody.data.visit_token,
-				Authorization: `Bearer ${visitBody.data.visit_token}`,
-				Cookie: `${PUBLIC_VISIT_COOKIE_NAME}=${visitBody.data.visit_token}`,
+				[PUBLIC_VISIT_TOKEN_HEADER]: visitBody.visit_token,
+				Authorization: `Bearer ${visitBody.visit_token}`,
+				Cookie: `${PUBLIC_VISIT_COOKIE_NAME}=${visitBody.visit_token}`,
 			},
 		});
 		expect(meRes.status).toBe(401);
@@ -314,8 +317,8 @@ describe('Public app links', () => {
 			`/api/v1/projects/${project.id}/notebooks/${notebook.id}`,
 			{
 				headers: {
-					[PUBLIC_VISIT_TOKEN_HEADER]: visitBody.data.visit_token,
-					Cookie: `${PUBLIC_VISIT_COOKIE_NAME}=${visitBody.data.visit_token}`,
+					[PUBLIC_VISIT_TOKEN_HEADER]: visitBody.visit_token,
+					Cookie: `${PUBLIC_VISIT_COOKIE_NAME}=${visitBody.visit_token}`,
 				},
 			},
 		);
@@ -324,7 +327,7 @@ describe('Public app links', () => {
 		// Heartbeat succeeds with X-MH-Visit-Token.
 		const hbRes = await anon.app.request('/api/public/v1/visits/heartbeat', {
 			method: 'POST',
-			headers: { [PUBLIC_VISIT_TOKEN_HEADER]: visitBody.data.visit_token },
+			headers: { [PUBLIC_VISIT_TOKEN_HEADER]: visitBody.visit_token },
 		});
 		expect(hbRes.status).toBe(200);
 
@@ -337,33 +340,35 @@ describe('Public app links', () => {
 
 		// Disable works even when deployment gate is turned off, and immediately destroys live public sandbox!
 		const managerGateOff = createTestApi({ bucket, compute });
-		const disabled = await expectOk<DeepLink>(
+		const disabled = await expectOk(
 			await managerGateOff.request('PATCH', `${base}/${slug}`, {
 				registration_id: link.registration_id,
 				access: { mode: 'inherit' },
 			}),
+			'deep-links.updateAccess',
 		);
 		expect(disabled.access).toEqual({ mode: 'inherit' });
 
 		// The old token immediately fails and the sandbox behind the copied URL is gone.
 		const hbAfterRevoke = await anon.app.request('/api/public/v1/visits/heartbeat', {
 			method: 'POST',
-			headers: { [PUBLIC_VISIT_TOKEN_HEADER]: visitBody.data.visit_token },
+			headers: { [PUBLIC_VISIT_TOKEN_HEADER]: visitBody.visit_token },
 		});
 		expect(hbAfterRevoke.status).toBe(404);
 		expect(await services.sessions.listActivePublicApps()).toHaveLength(0);
 
 		// Re-enabling rotates grant_id so old tokens are never revived.
-		const republished = await expectOk<DeepLink>(
+		const republished = await expectOk(
 			await manager.request('PATCH', `${base}/${slug}`, {
 				registration_id: link.registration_id,
 				access: { mode: 'public' },
 			}),
+			'deep-links.updateAccess',
 		);
 		expect(republished.access.grant_id).not.toBe(published.access.grant_id);
 		const hbOldTokenAfterRepublish = await anon.app.request('/api/public/v1/visits/heartbeat', {
 			method: 'POST',
-			headers: { [PUBLIC_VISIT_TOKEN_HEADER]: visitBody.data.visit_token },
+			headers: { [PUBLIC_VISIT_TOKEN_HEADER]: visitBody.visit_token },
 		});
 		expect(hbOldTokenAfterRepublish.status).toBe(404);
 	});
@@ -380,7 +385,12 @@ describe('Public app links', () => {
 		const client = createTestApi({
 			bucket,
 			compute,
-			deps: { publicApps: makePublicConfig({ maxLifetimeMs: Millis.minutes(30) }) },
+			deps: {
+				publicApps: makePublicConfig({
+					maxLifetimeMs: Millis.minutes(30),
+					idleTimeoutMs: Millis.minutes(3),
+				}),
+			},
 		});
 		const base = `/projects/${project.id}/notebooks/${notebook.id}`;
 
@@ -393,8 +403,9 @@ describe('Public app links', () => {
 		expect(fake.calls.setEnvVars.some((vars) => 'MARIMOHUB_APP_JOBS' in vars)).toBe(false);
 		compute.createFromSnapshot.mockClear();
 
-		const link = await expectOk<DeepLink>(
+		const link = await expectOk(
 			await client.request('POST', `${base}/deep-links`, { slug: 'bounds' }),
+			'deep-links.register',
 		);
 		await expectOk(
 			await client.request('PATCH', `${base}/deep-links/bounds`, {
@@ -415,8 +426,12 @@ describe('Public app links', () => {
 			expect.objectContaining({
 				reuse: false,
 				maxLifetimeMs: Millis.minutes(32),
+				sessionIdleTimeoutMs: Millis.minutes(3),
 				deploymentSecrets: false,
 			}),
+		);
+		expect((await services.sessions.listActivePublicApps())[0].idle_timeout_ms).toBe(
+			Millis.minutes(3),
 		);
 		expect(fake.calls.setEnvVars).toContainEqual(
 			expect.objectContaining({ MARIMOHUB_APP_JOBS: 'off' }),
@@ -440,16 +455,15 @@ describe('Public app links', () => {
 		});
 		await publishLink(client, project.id, notebook.id, { slug: 'one' });
 		const two = await publishLink(client, project.id, notebook.id, { slug: 'two' });
-		const { sandbox_url, visit_token } = await expectOk<{
-			sandbox_url: string;
-			visit_token: string;
-		}>(
+		const { sandbox_url, visit_token } = await expectOk(
 			await client.app.request('/api/public/v1/visits', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ slug: 'one' }),
 			}),
+			PublicAppVisitSchema.parse,
 		);
+		assert(sandbox_url);
 		const request = () =>
 			new Request(`https://hub.example.com${new URL(sandbox_url).pathname}`, {
 				headers: { Cookie: `${PUBLIC_VISIT_COOKIE_NAME}=${visit_token}` },
@@ -487,23 +501,25 @@ describe('Public app links', () => {
 		});
 		expect(client.deps.jobs).toBeDefined();
 		const base = `/projects/${project.id}/notebooks/${notebook.id}/deep-links`;
-		const link = await expectOk<DeepLink>(await client.request('POST', base, { slug: 'jobs' }));
+		const link = await expectOk(
+			await client.request('POST', base, { slug: 'jobs' }),
+			'deep-links.register',
+		);
 		await expectOk(
 			await client.request('PATCH', `${base}/jobs`, {
 				registration_id: link.registration_id,
 				access: { mode: 'public' },
 			}),
 		);
-		const { sandbox_url, visit_token } = await expectOk<{
-			sandbox_url: string;
-			visit_token: string;
-		}>(
+		const { sandbox_url, visit_token } = await expectOk(
 			await client.app.request('/api/public/v1/visits', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ slug: 'jobs' }),
 			}),
+			PublicAppVisitSchema.parse,
 		);
+		assert(sandbox_url);
 		const sandboxPath = new URL(sandbox_url).pathname;
 		expect(
 			await authorizeProxyRequest(
@@ -543,15 +559,10 @@ describe('Public app links', () => {
 		expect(headers.has('x-mhub-app-jobs-url')).toBe(false);
 	});
 
-	it('passes project-only integration scope only when double-opted-in (Option A)', async () => {
+	it('passes project-only integration scope only when both the link and deployment opt in', async () => {
 		const { bucket, project, notebook } = await setupProjectAndNotebook();
-		const resolveForSession = vi.fn(async () => ({
-			files: [],
-			vars: { BQ_PROJECT: 'demo' },
-			attachments: [],
-			warnings: [],
-		}));
-		const integrations = { resolveForSession } as unknown as ProjectIntegrationsService;
+		const integrations = new ProjectIntegrationsStore({ bucket, registry: defaultRegistry() });
+		const resolveForSession = vi.spyOn(integrations, 'resolveForSession');
 		const publicApps = makePublicConfig({ allowProjectIntegrations: true });
 		const compute = makeFakeCompute();
 		const manager = createTestApi({ bucket, compute, deps: { publicApps, integrations } });
@@ -567,12 +578,16 @@ describe('Public app links', () => {
 		const base = `/projects/${project.id}/notebooks/${notebook.id}/deep-links`;
 
 		// Link 1: credential-free (default)
-		const plain = await expectOk<DeepLink>(await manager.request('POST', base, { slug: 'plain' }));
-		await expectOk<DeepLink>(
+		const plain = await expectOk(
+			await manager.request('POST', base, { slug: 'plain' }),
+			'deep-links.register',
+		);
+		await expectOk(
 			await manager.request('PATCH', `${base}/plain`, {
 				registration_id: plain.registration_id,
 				access: { mode: 'public' },
 			}),
+			'deep-links.updateAccess',
 		);
 		const plainStart = await anon.app.request('/api/public/v1/visits', {
 			method: 'POST',
@@ -583,12 +598,16 @@ describe('Public app links', () => {
 		expect(resolveForSession).not.toHaveBeenCalled();
 
 		// Link 2: opted into project-scoped integrations (isolated pool, scope: 'project-only')
-		const bq = await expectOk<DeepLink>(await manager.request('POST', base, { slug: 'bq-demo' }));
-		await expectOk<DeepLink>(
+		const bq = await expectOk(
+			await manager.request('POST', base, { slug: 'bq-demo' }),
+			'deep-links.register',
+		);
+		await expectOk(
 			await manager.request('PATCH', `${base}/bq-demo`, {
 				registration_id: bq.registration_id,
 				access: { mode: 'public', allow_project_integrations: true },
 			}),
+			'deep-links.updateAccess',
 		);
 		const bqStart = await anon.app.request('/api/public/v1/visits', {
 			method: 'POST',
@@ -597,11 +616,7 @@ describe('Public app links', () => {
 		});
 		expect(bqStart.status).toBe(200);
 		expect(resolveForSession).toHaveBeenCalledOnce();
-		const callArgs = resolveForSession.mock.calls[0] as unknown[];
-		const callCtx = callArgs[1] as {
-			scope?: string;
-			resolveFederatedCredentials?: unknown;
-		};
+		const [, callCtx] = resolveForSession.mock.calls[0];
 		expect(callCtx.scope).toBe('project-only');
 		expect(callCtx.resolveFederatedCredentials).toBeUndefined();
 	});
@@ -646,8 +661,9 @@ describe('Public app links', () => {
 				allowProjectIntegrations,
 			});
 			const sessionsPath = `/projects/${project.id}/notebooks/${notebook.id}/sessions`;
-			const member = await expectOk<SessionView>(
+			const member = await expectOk(
 				await client.request('POST', sessionsPath, { mode: 'app', app_visit_id: 'member' }),
+				'sessions.create',
 			);
 			const { visit_token } = await openVisit(client, 'demo');
 			const [{ session_id: publicId }] = await services.sessions.listActivePublicApps();
@@ -658,8 +674,9 @@ describe('Public app links', () => {
 					),
 				);
 
-			const { items } = await expectOk<{ items: SessionView[] }>(
+			const { items } = await expectOk(
 				await client.request('GET', `/projects/${project.id}/sessions`),
+				'sessions.list',
 			);
 			const listed = new Map(items.map((session) => [session.session_id, session]));
 			expect(listed.get(publicId)).toMatchObject({
@@ -799,12 +816,16 @@ describe('Public app links', () => {
 			},
 		});
 		const base = `/projects/${project.id}/notebooks/${notebook.id}/deep-links`;
-		const link = await expectOk<DeepLink>(await superAdmin.request('POST', base, { slug: 'kpi' }));
-		await expectOk<DeepLink>(
+		const link = await expectOk(
+			await superAdmin.request('POST', base, { slug: 'kpi' }),
+			'deep-links.register',
+		);
+		await expectOk(
 			await superAdmin.request('PATCH', `${base}/kpi`, {
 				registration_id: link.registration_id,
 				access: { mode: 'public' },
 			}),
+			'deep-links.updateAccess',
 		);
 		const startRes = await anon.app.request('/api/public/v1/visits', {
 			method: 'POST',
@@ -918,10 +939,10 @@ describe('Public access changes', () => {
 				paths.project(project.id).notebook(notebook.id).workspaceFile(path),
 				new TextEncoder().encode('a,b\n'),
 			);
-			const preview = await expectOk<{
-				version_id: string;
-				files: { path: string; sha256: string }[];
-			}>(await client.request('GET', `${base}/deep-links/publish-preview`));
+			const preview = await expectOk(
+				await client.request('GET', `${base}/deep-links/publish-preview`),
+				'deep-links.publishPreview',
+			);
 			return {
 				version_id: preview.version_id,
 				files: preview.files
@@ -947,10 +968,45 @@ describe('Public access changes', () => {
 		};
 	}
 
+	it('rejects a reused sandbox when a republish lands during the kernel probe', async () => {
+		const probe = vi.fn<NonNullable<ApiDeps['kernelProbe']>>();
+		const t = await setup({ deps: { kernelProbe: probe } });
+		await openVisit(t.client, 'one');
+		const body = await t.changedPublication();
+		probe.mockImplementationOnce(async () => {
+			await t.services.publicPublications.publish(t.project.id, t.notebook.id, body, ACTOR);
+			return 'alive';
+		});
+		const response = await t.client.app.request('/api/public/v1/visits', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ slug: 'one' }),
+		});
+		expect(probe).toHaveBeenCalledOnce();
+		expect(response.status).toBe(503);
+		expect(await response.json()).toMatchObject({
+			success: false,
+			error: { code: 'START_FAILED' },
+		});
+	});
+
+	it('keeps a public pool member when only the kernel probe times out', async () => {
+		const probe = vi.fn<NonNullable<ApiDeps['kernelProbe']>>().mockResolvedValue('unresponsive');
+		const t = await setup({ deps: { kernelProbe: probe } });
+		await openVisit(t.client, 'one');
+		const [original] = await t.live();
+		const invalidate = vi.spyOn(AppPoolService.prototype, 'invalidate');
+		expect((await openVisit(t.client, 'one')).status).toBe('running');
+		expect(probe).toHaveBeenCalledOnce();
+		expect(invalidate).not.toHaveBeenCalled();
+		expect((await t.live()).map((s) => s.session_id)).toEqual([original.session_id]);
+	});
+
 	it('turning one of two links off stops every public sandbox and the other link reopens', async () => {
 		const t = await setup();
-		const member = await expectOk<SessionView>(
+		const member = await expectOk(
 			await t.client.request('POST', `${t.base}/sessions`, { mode: 'app', app_visit_id: 'm' }),
+			'sessions.create',
 		);
 		const visits = [await openVisit(t.client, 'one'), await openVisit(t.client, 'two')];
 		const before = await t.live();
@@ -972,10 +1028,7 @@ describe('Public access changes', () => {
 		expect(await t.heartbeat(reopened.visit_token)).toBe(200);
 
 		expect(
-			await t.services.sessions.getSession(
-				t.project.id,
-				member.session_id as Session['session_id'],
-			),
+			await t.services.sessions.getSession(t.project.id, SessionId.parse(member.session_id)),
 		).toMatchObject({ status: 'running' });
 		expect(
 			(await new AppPoolStore(t.bucket).read(t.project.id, t.notebook.id))?.members,
@@ -1140,7 +1193,10 @@ describe('Public access changes', () => {
 		// Repeating under the new slug only finishes the teardown.
 		t.state.failDestroy = false;
 		expect(
-			await expectOk<DeepLink>(await rename(t.client, 'team/two', renamed.registration_id)),
+			await expectOk(
+				await rename(t.client, 'team/two', renamed.registration_id),
+				'deep-links.rename',
+			),
 		).toEqual(renamed);
 		expect(t.destroyed).toEqual(new Set(before.map((session) => session.sandbox_id)));
 		expect(await t.live()).toEqual([]);
@@ -1333,7 +1389,7 @@ describe('Public access changes', () => {
 			poll(controller.signal),
 		);
 		await vi.waitFor(() => expect(sleep).toHaveBeenCalledTimes(MAX_CONCURRENT_WAITERS));
-		const overflow = await expectOk<{ status: string }>(await poll());
+		const overflow = await expectOk(await poll(), PublicAppVisitSchema.parse);
 		expect(overflow.status).toBe('starting');
 		expect(sleep).toHaveBeenCalledTimes(MAX_CONCURRENT_WAITERS);
 
@@ -1446,16 +1502,12 @@ describe('Public publications', () => {
 		return { bucket, services, project, notebook, nb, client, base };
 	}
 
-	type Preview = {
-		version_id: string;
-		files: { path: string; sha256: string; size_bytes: number; preselected: boolean }[];
-	};
-
 	it('publishes the reviewed preselection and serves it in later previews', async () => {
 		const { client, base } = await setup();
 		expect(await expectOk(await client.request('GET', `${base}/publication`))).toBeNull();
-		const preview = await expectOk<Preview & { saved_at: string }>(
+		const preview = await expectOk(
 			await client.request('GET', `${base}/publish-preview`),
+			'deep-links.publishPreview',
 		);
 		expect(preview.files.map(({ path, preselected }) => [path, preselected])).toEqual([
 			['data.csv', false],
@@ -1465,11 +1517,12 @@ describe('Public publications', () => {
 		const files = preview.files
 			.filter((file) => file.preselected)
 			.map(({ path, sha256 }) => ({ path, sha256 }));
-		const publication = await expectOk<{ publication_id: string; files: { path: string }[] }>(
+		const publication = await expectOk(
 			await client.request('POST', `${base}/publication`, {
 				version_id: preview.version_id,
 				files,
 			}),
+			'deep-links.publish',
 		);
 		expect(publication.files.map((file) => file.path).sort()).toEqual([
 			'helpers.py',
@@ -1478,13 +1531,16 @@ describe('Public publications', () => {
 			'pyproject.toml',
 		]);
 		expect(
-			await expectOk<{ publication: { publication_id: string } }>(
+			await expectOk(
 				await client.request('GET', `${base}/publish-preview`),
+				'deep-links.publishPreview',
 			),
 		).toMatchObject({ publication: { publication_id: publication.publication_id } });
-		const active = await expectOk<{ publication_id: string; version_saved_at: string }>(
+		const active = await expectOk(
 			await client.request('GET', `${base}/publication`),
+			'deep-links.publication',
 		);
+		assert(active);
 		expect(active.publication_id).toBe(publication.publication_id);
 		// The version ID and its saved_at come from separate clock reads.
 		expect(
@@ -1494,7 +1550,10 @@ describe('Public publications', () => {
 
 	it('refuses to make a link public before the notebook is published', async () => {
 		const { client, base } = await setup();
-		const link = await expectOk<DeepLink>(await client.request('POST', base, { slug: 'dash' }));
+		const link = await expectOk(
+			await client.request('POST', base, { slug: 'dash' }),
+			'deep-links.register',
+		);
 		const refused = await client.request('PATCH', `${base}/dash`, {
 			registration_id: link.registration_id,
 			access: { mode: 'public' },
@@ -1512,8 +1571,9 @@ describe('Public publications', () => {
 		['a drifted hash', { path: 'helpers.py', sha256: '0'.repeat(64) }, 409],
 	] as const)('refuses %s', async (_, file, status) => {
 		const { client, base, services, project, notebook } = await setup();
-		const { version_id } = await expectOk<Preview>(
+		const { version_id } = await expectOk(
 			await client.request('GET', `${base}/publish-preview`),
+			'deep-links.publishPreview',
 		);
 		await expectError(
 			await client.request('POST', `${base}/publication`, {
@@ -1527,8 +1587,9 @@ describe('Public publications', () => {
 
 	it('refuses over a token, with the gate off, while moving, or with security labels', async () => {
 		const { bucket, client, base, services, project, notebook, nb } = await setup();
-		const { version_id } = await expectOk<Preview>(
+		const { version_id } = await expectOk(
 			await client.request('GET', `${base}/publish-preview`),
+			'deep-links.publishPreview',
 		);
 		const publish = (api = client) =>
 			api.request('POST', `${base}/publication`, { version_id, files: [] });
@@ -1550,7 +1611,7 @@ describe('Public publications', () => {
 		});
 		await expectError(await publish(token), 403);
 
-		const meta = await (await bucket.get(nb.meta))!.json<Record<string, unknown>>();
+		const meta = NotebookMetaSchema.parse(await (await bucket.get(nb.meta))?.json());
 		await bucket.put(nb.meta, JSON.stringify({ ...meta, move_id: 'move-1' }));
 		const moving = await publish();
 		expect(moving.status).toBe(409);
@@ -1675,17 +1736,18 @@ describe('Public launches', () => {
 		});
 		const base = `/projects/${project.id}/notebooks/${notebook.id}`;
 		const publish = async (approved: string[]) => {
-			const preview = await expectOk<{
-				version_id: string;
-				files: { path: string; sha256: string }[];
-			}>(await client.request('GET', `${base}/deep-links/publish-preview`));
-			return expectOk<{ publication_id: string; version_id: string }>(
+			const preview = await expectOk(
+				await client.request('GET', `${base}/deep-links/publish-preview`),
+				'deep-links.publishPreview',
+			);
+			return expectOk(
 				await client.request('POST', `${base}/deep-links/publication`, {
 					version_id: preview.version_id,
 					files: preview.files
 						.filter((file) => approved.includes(file.path))
 						.map(({ path, sha256 }) => ({ path, sha256 })),
 				}),
+				'deep-links.publish',
 			);
 		};
 		await publish(['data/approved.csv']);
@@ -1728,6 +1790,55 @@ describe('Public launches', () => {
 		expect(files.get('notebook.py')).toBe('print("v1")\n');
 		expect(files.get('data/approved.csv')).toBe('approved\n');
 		expect([...files.keys()].filter((path) => /other|\.env|\.git/.test(path))).toEqual([]);
+	});
+
+	it('passes only staged files to the provisioner for a Git-backed public app', async () => {
+		const t = await setup({ git: true });
+		const head = await readHead(t);
+		const provision = vi.spyOn(SandboxProvisioner.prototype, 'provision');
+		await t.visit();
+		const [options] = provision.mock.calls[0];
+		expect(options.workspacePrefix).toBe(
+			t.nb.publicPublicationRecord(head.publication_id).filesPrefix,
+		);
+		expect(options.workspaceArchive).toBeUndefined();
+		expect(options.workspaceOverlay).toBeUndefined();
+		expect(options.gitPrefix).toBeUndefined();
+	});
+
+	it('skips warm pools and filesystem snapshots for public launches', async () => {
+		// Git-backed notebooks disable snapshot restore even for member launches.
+		const t = await setupProjectAndNotebook();
+		await t.services.notebooks.setFsSnapshot(t.project.id, t.notebook.id, {
+			snapshot_id: 'snap-editor',
+			captured_at: new Date().toISOString(),
+		});
+		const compute = makeFakeSnapshotCompute();
+		const warmPool = new WarmPoolService(
+			new WarmPoolStore(t.bucket, 'kubernetes'),
+			compute,
+			t.services.sessions,
+			{
+				enabled: true,
+				size: 1,
+				profiles: [{ key: 'default', resources: {} }],
+				creationTimeoutMs: 300_000,
+				minimumRemainingMs: 60_000,
+			},
+		);
+		const reserve = vi.spyOn(warmPool, 'reserve');
+		const client = createTestApi({
+			bucket: t.bucket,
+			compute,
+			deps: { publicApps: makePublicConfig(), warmPool },
+		});
+		await publishLink(client, t.project.id, t.notebook.id, { slug: 'dash' });
+		const provision = vi.spyOn(SandboxProvisioner.prototype, 'provision');
+		expect((await openVisit(client, 'dash')).status).toBe('running');
+		expect(reserve).not.toHaveBeenCalled();
+		const [options] = provision.mock.calls[0];
+		expect(options.restoreFilesystemSnapshotId).toBeUndefined();
+		expect(options.existingSandbox).toBeUndefined();
 	});
 
 	it('a Git sync does not change a running or newly started visit', async () => {
@@ -1871,12 +1982,13 @@ describe('Public launches', () => {
 			{ code: 'print("v2")\n' },
 			ACTOR,
 		);
-		const member = await expectOk<SessionView>(
+		const member = await expectOk(
 			await t.client.request('POST', `${t.base}/sessions`, { mode: 'app', app_visit_id: 'm' }),
+			'sessions.create',
 		);
 		const session = await t.services.sessions.getSession(
 			t.project.id,
-			member.session_id as Session['session_id'],
+			SessionId.parse(member.session_id),
 		);
 		const files = t.files(session.sandbox_id!);
 		expect(files.get('notebook.py')).toBe('print("v2")\n');
@@ -1889,6 +2001,6 @@ describe('Public launches', () => {
 
 	async function readHead(t: Awaited<ReturnType<typeof setup>>) {
 		const object = await t.bucket.get(t.nb.publicPublication);
-		return object!.json<{ publication_id: string }>();
+		return PublicPublicationHeadSchema.parse(await object?.json());
 	}
 });

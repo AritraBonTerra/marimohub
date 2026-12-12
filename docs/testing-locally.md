@@ -175,13 +175,26 @@ From the repository root:
 
 ```bash
 uv venv .context/marimo-test
-uv pip install --python .context/marimo-test/bin/python 'marimo==0.24.2'
+uv pip install --python .context/marimo-test/bin/python "marimo==$(node scripts/marimo-version.mjs)"
 MARIMO_INTEGRATION_PYTHON="$PWD/.context/marimo-test/bin/python" \
   pnpm --filter @marimo-hub/core test src/services/runtime/kernelBootstrap.integration.test.ts
 ```
 
 For another runtime, replace the marimo version. Without `MARIMO_INTEGRATION_PYTHON`,
 the normal test suite skips these tests.
+
+## Live job run integration tests
+
+These tests run and follow notebooks with the live job runner. They need a marimo
+release that serves the host protocol:
+
+```bash
+MARIMO_HOST_INTEGRATION_PYTHON="/path/to/python-with-host-protocol-marimo" \
+  pnpm --filter @marimo-hub/core test src/services/jobs/liveRunner.integration.test.ts
+```
+
+For the export fallback, point `MARIMO_LEGACY_INTEGRATION_PYTHON` at an interpreter
+with a pre-host-protocol marimo release. The default test run skips this suite.
 
 ## Thumbnail and app security tests
 

@@ -6,6 +6,7 @@ import {
 } from '@marimo-hub/core/jobs';
 import type { JobCapabilities } from '@marimo-hub/core/jobs';
 import {
+	RunIdSchema,
 	BadRequestError,
 	ForbiddenError,
 	toPublicJobRun,
@@ -215,6 +216,7 @@ export async function triggerJobRun(
 				triggeredBy: user.id,
 				parameters: body?.parameters ?? current.parameters,
 				tags: body?.tags,
+				metadata: body?.metadata,
 				sourceVersionId:
 					(await deps.services.notebooks.getNotebookSource(project.id, notebook.id))
 						.current_version_id ?? undefined,
@@ -236,10 +238,16 @@ export async function triggerJobRun(
 		if (typeof replay === 'function') return replay(enqueue);
 		if (!replay?.key) return enqueue();
 		let created: JobRun | undefined;
-		const runId = await idempotentOperation(deps, replay.scope, replay.key, async () => {
-			created = await enqueue();
-			return created.run_id;
-		});
+		const runId = await idempotentOperation(
+			deps,
+			replay.scope,
+			replay.key,
+			RunIdSchema.parse,
+			async () => {
+				created = await enqueue();
+				return created.run_id;
+			},
+		);
 		return created ?? withAbortSignal(loadJobRun(deps, job, runId), signal);
 	});
 }
@@ -248,6 +256,22 @@ export async function loadJobRun(deps: ApiDeps, job: JobDefinition, rid: RunId) 
 	const run = await deps.services.jobRuns.getRun(job.project_id, job.notebook_id, job.id, rid);
 	if (run.job_id !== job.id) throw new NotFoundError(`Run ${rid} not found`);
 	return run;
+}
+
+/** A run whose rendered output the user may read. Anything else is a 404. */
+export async function loadReadableRun(
+	deps: ApiDeps,
+	user: AuthenticatedPrincipal,
+	pid: ProjectId,
+	nid: NotebookId,
+	jid: JobId,
+	rid: RunId,
+) {
+	const target = await loadAuthorizedJob(deps, user, pid, nid, jid);
+	const run = await loadJobRun(deps, target.job, rid);
+	if (!(await getJobCapabilities(deps, target, target.job, run)).canReadHtml)
+		throw new NotFoundError('Run output not found');
+	return { target, run };
 }
 
 export async function getJobCapabilities(
@@ -271,6 +295,17 @@ export async function getJobCapabilities(
 		editor: editor.allowed,
 		triggerAllowed: trigger.allowed,
 	});
+}
+
+export async function requestJobRunStop(
+	deps: ApiDeps,
+	target: Awaited<ReturnType<typeof loadAuthorizedJob>>,
+	run: JobRun,
+	graceSeconds?: number,
+) {
+	if (!(await getJobCapabilities(deps, target, target.job, run)).canStop)
+		throw new ForbiddenError('Caller cannot stop this run');
+	return deps.services.jobRuns.requestStop(run, target.user.id, graceSeconds);
 }
 
 export async function authorizeJobTrigger(

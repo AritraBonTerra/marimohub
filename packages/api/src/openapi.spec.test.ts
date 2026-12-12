@@ -60,6 +60,16 @@ describe('OpenAPI spec', () => {
 		expect(committed).toEqual(doc);
 	});
 
+	it('documents public app resolution and visit operations', () => {
+		expect(doc.paths).toMatchObject({
+			'/api/public/v1/apps/{slug}': { get: { operationId: 'public-apps.resolve' } },
+			'/api/public/v1/visits': { post: { operationId: 'public-apps.startVisit' } },
+			'/api/public/v1/visits/current': { get: { operationId: 'public-apps.currentVisit' } },
+			'/api/public/v1/visits/heartbeat': { post: { operationId: 'public-apps.heartbeatVisit' } },
+			'/api/public/v1/visits/leave': { post: { operationId: 'public-apps.leaveVisit' } },
+		});
+	});
+
 	it('constrains integration identifiers, timestamps, and version numbers', () => {
 		const schemas = (
 			doc as {

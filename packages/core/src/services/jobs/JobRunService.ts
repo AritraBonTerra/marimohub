@@ -1,3 +1,4 @@
+import { createRunCredential, hashRunCredential, parseRunCredential } from './runCredential';
 import { readRetentionCursor, writeRetentionCursor } from '../catalog/retentionCursor';
 import type { RetentionCursor } from '../catalog/retentionCursor';
 import { encodeTime } from 'ulidx';
@@ -9,7 +10,13 @@ import { BUCKET_SCAN_CONCURRENCY } from '../../constants';
 import { mapWithConcurrency } from '../../concurrency';
 import { forEachConcurrentUntilFailure } from '../../async';
 import { Millis, sleep } from '../../duration';
-import { NotFoundError, UnavailableError } from '../../errors';
+import {
+	BadRequestError,
+	ConflictError,
+	ForbiddenError,
+	NotFoundError,
+	UnavailableError,
+} from '../../errors';
 import { createRunId, JobId, NotebookId, RunId } from '../../ids';
 import type { ProjectId, UserId, VersionId } from '../../ids';
 import { logOperationalError } from '../../operationalLog';
@@ -20,6 +27,9 @@ import {
 	JobOccurrenceSchema,
 	JobRunMarkerSchema,
 	JobRunSchema,
+	RunMetadataSchema,
+	RunMetadataPatchSchema,
+	RunStopBodySchema,
 	ProjectRunIndexSchema,
 	parseStoredJobRun,
 	readStored,
@@ -61,6 +71,7 @@ export interface EnqueueRunInput {
 	scheduledFor?: string;
 	parameters?: JobParameters;
 	tags?: RunTags;
+	metadata?: JobRun['metadata'];
 	sourceVersionId?: VersionId;
 	timeoutSeconds: number;
 	attempt?: number;
@@ -122,6 +133,18 @@ function isOperationHolderLive(holder: string): boolean {
 	return Number.isFinite(expires) && expires > Date.now();
 }
 
+// An absent claim has never changed. A held or legacy claim cannot validate an active-run scan.
+function releasedOperation(raw: unknown): string | undefined {
+	return raw &&
+		typeof raw === 'object' &&
+		'holder' in raw &&
+		raw.holder === null &&
+		'last_operation' in raw &&
+		typeof raw.last_operation === 'string'
+		? raw.last_operation
+		: undefined;
+}
+
 function operationHolderToken(holder: string): string {
 	return holder.slice(holder.indexOf(':') + 1);
 }
@@ -155,13 +178,10 @@ export class JobRunService {
 	 * Drops the source's released or expired operation claims once a moved notebook has left it.
 	 * A live claim stays with its holder: deleting it would admit a second holder for the job.
 	 */
-	async finishMove(source: ProjectId, nid: NotebookId): Promise<void> {
+	async finishMove(source: ProjectId, nid: NotebookId, bucket = this.bucket): Promise<void> {
 		const idle: string[] = [];
-		for (const key of await listAllKeys(
-			this.bucket,
-			paths.jobOperationClaimsForNotebook(source, nid),
-		)) {
-			const object = await this.bucket.get(key);
+		for (const key of await listAllKeys(bucket, paths.jobOperationClaimsForNotebook(source, nid))) {
+			const object = await bucket.get(key);
 			if (!object) continue;
 			let holder: string | null = null;
 			try {
@@ -171,17 +191,20 @@ export class JobRunService {
 			}
 			if (!holder || !isOperationHolderLive(holder)) idle.push(key);
 		}
-		if (idle.length > 0) await this.bucket.delete(idle);
-		await this.deleteProjectLocators(source, nid);
+		if (idle.length > 0) await bucket.delete(idle);
+		await this.deleteProjectLocators(source, nid, undefined, bucket);
 	}
 
 	/** Must run before the per-job run index it derives from is deleted. */
-	async deleteProjectLocators(pid: ProjectId, nid: NotebookId, jid?: JobId): Promise<void> {
+	async deleteProjectLocators(
+		pid: ProjectId,
+		nid: NotebookId,
+		jid?: JobId,
+		bucket = this.bucket,
+	): Promise<void> {
 		const locators = await this.listProjectRunIndexs(pid, nid, jid);
 		if (locators.length > 0)
-			await this.bucket.delete(
-				locators.map((locator) => paths.project(pid).runIndex(locator.run_id)),
-			);
+			await bucket.delete(locators.map((locator) => paths.project(pid).runIndex(locator.run_id)));
 	}
 
 	/** Project locators share their file names with per-job history entries, so no record is read. */
@@ -208,26 +231,42 @@ export class JobRunService {
 	}
 
 	constructor(
-		private bucket: Bucket,
-		private metrics: Metrics = noopMetrics,
+		private readonly bucket: Bucket,
+		private readonly metrics: Metrics = noopMetrics,
 	) {}
 
 	private runPaths(run: Pick<JobRun, 'project_id' | 'notebook_id' | 'job_id' | 'run_id'>) {
 		return paths.project(run.project_id).notebook(run.notebook_id).job(run.job_id).run(run.run_id);
 	}
 
+	async lastJobOperation(
+		pid: ProjectId,
+		nid: NotebookId,
+		jid: JobId,
+	): Promise<string | null | undefined> {
+		const object = await this.bucket.get(paths.jobOperationClaim(pid, nid, jid));
+		return object ? releasedOperation(await object.json()) : null;
+	}
+
 	async withJobMutation<T>(
 		job: Pick<JobDefinition, 'project_id' | 'notebook_id' | 'id'>,
-		work: () => Promise<T>,
+		work: (previousOperation?: string | null) => Promise<T>,
 	): Promise<T> {
 		const key = paths.jobOperationClaim(job.project_id, job.notebook_id, job.id);
 		const token = createRunId();
 		let holder = `${Date.now() + JOB_OPERATION_TTL_MS}:${token}`;
+		let previousOperation: string | null | undefined = null;
 		const claim = {
 			bucket: this.bucket,
 			key,
-			serialize: (value: string | null) => JSON.stringify({ holder: value }),
-			parseHolder: parseOperationHolder,
+			serialize: (value: string | null) =>
+				JSON.stringify(
+					value === null ? { holder: null, last_operation: token } : { holder: value },
+				),
+			parseHolder: (raw: unknown) => {
+				previousOperation = releasedOperation(raw);
+				return parseOperationHolder(raw);
+			},
 			isHolderLive: async (value: string) => isOperationHolderLive(value),
 		};
 		for (let attempt = 0; attempt < JOB_OPERATION_WAIT_ATTEMPTS; attempt++) {
@@ -242,7 +281,7 @@ export class JobRunService {
 							if (renewed) holder = renewed;
 							else leaseLost = true;
 						})
-						.catch((err) => {
+						.catch((err: unknown) => {
 							leaseLost = true;
 							logOperationalError(
 								'job_operation_renew_failed',
@@ -260,7 +299,7 @@ export class JobRunService {
 					void renew();
 				}, JOB_OPERATION_TTL_MS / 3);
 				try {
-					const result = await work();
+					const result = await work(previousOperation);
 					if (leaseLost) throw new UnavailableError('Job mutation lease was lost');
 					return result;
 				} finally {
@@ -306,6 +345,8 @@ export class JobRunService {
 			status: 'queued',
 			trigger: input.trigger,
 			tags: input.tags,
+			metadata: input.metadata,
+			initial_metadata: input.metadata,
 			...(input.triggeredBy ? { triggered_by: input.triggeredBy } : {}),
 			...(input.scheduledFor ? { scheduled_for: input.scheduledFor } : {}),
 			...(input.sourceVersionId ? { source_version_id: input.sourceVersionId } : {}),
@@ -674,17 +715,41 @@ export class JobRunService {
 		event: RunEvent,
 		patch: (run: JobRun) => Partial<JobRun> = () => ({}),
 	): Promise<{ run: JobRun; transitioned: boolean }> {
+		const outcome = await this.updateRun(ref, (current) => {
+			const next = nextRunStatus(current.status, event);
+			if (next === null) return null;
+			const status = current.stop_request && isTerminalRunStatus(next) ? 'cancelled' : next;
+			const update = patch(current);
+			if (Object.hasOwn(update, 'tags')) throw new Error('Run tags are immutable');
+			if (Object.hasOwn(update, 'metadata') || Object.hasOwn(update, 'initial_metadata'))
+				throw new Error('Use the metadata update operation');
+			return {
+				...current,
+				...update,
+				status,
+				...(status === 'cancelled' && current.stop_request && event !== 'cancel'
+					? { cancelled_by: current.stop_request.requested_by }
+					: {}),
+			};
+		});
+		if (outcome.transitioned) {
+			this.metrics.increment('jobs.runs.transition', 1, { event, status: outcome.run.status });
+		}
+		return outcome;
+	}
+
+	private async updateRun(
+		ref: Pick<JobRun, 'project_id' | 'notebook_id' | 'job_id' | 'run_id'>,
+		update: (current: JobRun) => JobRun | null,
+	) {
 		const key = this.runPaths(ref).record;
-		const outcome = await mutateObjectWithOutcome(
+		const result = await mutateObjectWithOutcome(
 			this.bucket,
 			key,
 			(raw) => parseStoredJobRun(raw, key),
 			(current) => {
-				const status = nextRunStatus(current.status, event);
-				if (status === null) return null;
-				const update = patch(current);
-				if (Object.hasOwn(update, 'tags')) throw new Error('Run tags are immutable');
-				return JobRunSchema.parse({ ...current, ...update, status });
+				const value = update(current);
+				return value ? JobRunSchema.parse(value) : null;
 			},
 			{
 				notFound: () => new NotFoundError(`Run ${ref.run_id} not found`),
@@ -692,10 +757,108 @@ export class JobRunService {
 				onExhausted: () => this.metrics.increment('jobs.runs.cas.exhausted'),
 			},
 		);
-		if (outcome.written) {
-			this.metrics.increment('jobs.runs.transition', 1, { event, status: outcome.value.status });
-		}
-		return { run: outcome.value, transitioned: outcome.written };
+		return { run: result.value, transitioned: result.written };
+	}
+
+	async patchMetadata(ref: JobRun, patch: unknown): Promise<JobRun> {
+		const parsed = RunMetadataPatchSchema.safeParse(patch);
+		if (!parsed.success) throw new BadRequestError('Invalid metadata patch');
+		const { run } = await this.updateRun(ref, (current) => {
+			const now = Date.now();
+			if (
+				isTerminalRunStatus(current.status) ||
+				(current.deadline_at && Date.parse(current.deadline_at) <= now) ||
+				(current.stop_request && Date.parse(current.stop_request.deadline_at) <= now)
+			)
+				throw new ConflictError('Run no longer accepts metadata');
+			const metadata = { ...current.metadata, ...parsed.data };
+			for (const key of Object.keys(metadata)) {
+				if (metadata[key] === null) delete metadata[key];
+			}
+			const bounded = RunMetadataSchema.safeParse(metadata);
+			if (!bounded.success) throw new BadRequestError('Metadata exceeds its bounds');
+			return { ...current, metadata: bounded.data };
+		});
+		return run;
+	}
+
+	async requestStop(ref: JobRun, by: UserId, graceSeconds?: number) {
+		if (!RunStopBodySchema.safeParse({ grace_seconds: graceSeconds }).success)
+			throw new BadRequestError('Grace must be an integer from 1 to 300 seconds');
+		if (graceSeconds === undefined) return this.cancel(ref, by);
+		return this.updateRun(ref, (current) => {
+			if (isTerminalRunStatus(current.status) || current.stop_request) return null;
+			const now = Date.now();
+			if (current.status !== 'running')
+				return {
+					...current,
+					status: 'cancelled',
+					cancelled_by: by,
+					finished_at: new Date(now).toISOString(),
+				};
+
+			const deadline = Math.min(
+				now + graceSeconds * 1000,
+				current.deadline_at ? Date.parse(current.deadline_at) : Infinity,
+			);
+			return {
+				...current,
+				stop_request: {
+					requested_by: by,
+					requested_at: new Date(now).toISOString(),
+					deadline_at: new Date(deadline).toISOString(),
+				},
+			};
+		});
+	}
+
+	async acknowledgeStop(ref: JobRun): Promise<JobRun> {
+		const { run } = await this.updateRun(ref, (current) => {
+			if (isTerminalRunStatus(current.status)) return null;
+			if (!current.stop_request) throw new ConflictError('No stop was requested');
+			const now = Date.now();
+			const finishedAt = new Date(now).toISOString();
+			const stopRequest = { ...current.stop_request };
+			if (now < Date.parse(stopRequest.deadline_at)) stopRequest.acknowledged_at = finishedAt;
+			return {
+				...current,
+				status: 'cancelled',
+				cancelled_by: stopRequest.requested_by,
+				finished_at: finishedAt,
+				stop_request: stopRequest,
+			};
+		});
+		return run;
+	}
+
+	async issueExecutionCredential(ref: JobRun): Promise<string> {
+		const token = createRunCredential(ref);
+		const hash = await hashRunCredential(token);
+		await this.updateRun(ref, (current) => {
+			if (current.status !== 'provisioning' || current.execution_credential_hash)
+				throw new ConflictError('Run credential already issued or execution ended');
+			return { ...current, execution_credential_hash: hash };
+		});
+		return token;
+	}
+
+	async authenticateExecution(token: string): Promise<JobRun> {
+		const claims = parseRunCredential(token);
+		if (!claims) throw new ForbiddenError('Invalid run credential');
+		const run = await this.getRun(
+			claims.project_id,
+			claims.notebook_id,
+			claims.job_id,
+			claims.run_id,
+		);
+		if (
+			run.attempt !== claims.attempt ||
+			run.execution_credential_hash !== (await hashRunCredential(token)) ||
+			!run.deadline_at ||
+			Date.parse(run.deadline_at) <= Date.now()
+		)
+			throw new ForbiddenError('Invalid or expired run credential');
+		return run;
 	}
 
 	async cancel(
@@ -803,16 +966,18 @@ export class JobRunService {
 			if (source)
 				await this.publishProjectRun(await readStoredJobRun(source, this.runPaths(marker).record));
 		}
-		await this.bucket.delete(paths.jobRunMarker(run.project_id, run.run_id)).catch((err) => {
-			logOperationalError(
-				'job_run_marker_delete_failed',
-				{
-					operation: 'job.run.marker.delete',
-					object: paths.jobRunMarker(run.project_id, run.run_id),
-				},
-				err,
-			);
-		});
+		await this.bucket
+			.delete(paths.jobRunMarker(run.project_id, run.run_id))
+			.catch((err: unknown) => {
+				logOperationalError(
+					'job_run_marker_delete_failed',
+					{
+						operation: 'job.run.marker.delete',
+						object: paths.jobRunMarker(run.project_id, run.run_id),
+					},
+					err,
+				);
+			});
 	}
 
 	async getMarker(run: Pick<JobRun, 'project_id' | 'run_id'>): Promise<JobRunMarker | null> {

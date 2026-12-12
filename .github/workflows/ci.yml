@@ -19,14 +19,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [backend, web]
-    runs-on: ${{ vars.CI_RUNNER_SMALL || 'ubuntu-latest' }}
+        suite: [backend, api-config, core-server, web]
+    runs-on: ${{ vars.CI_RUNNER_LARGE || vars.CI_RUNNER_SMALL || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1
         with:
-          version: 1.3.0
+          version-file: pnpm-workspace.yaml
           node-version-file: '.node-version'
           sfw: true
           cache: true
@@ -45,15 +45,30 @@ jobs:
 
       # Keep the package graph sequential so child processes cannot exhaust the
       # runner's process limit under a cold cache.
-      # Each package's `test` script runs the `test:vitest` task from
-      # @marimo-hub/vite-config, which excludes Vitest's own on-disk caches from
-      # Vite Task tracking so unchanged packages replay from the restored cache.
       # Vitest's module cache is not persisted between runs, so skip writing it.
-      - name: Test backend
+      - name: Test API and config
+        if: matrix.suite == 'api-config'
+        run: >-
+          vp run --filter '@marimo-hub/api' --filter '@marimo-hub/config'
+          --concurrency-limit 1 --verbose test --configLoader=runner --pool=threads --no-fsModuleCache
+
+      - name: Test core and server
+        if: matrix.suite == 'core-server'
+        run: >-
+          vp run --filter '@marimo-hub/core' --filter '@marimo-hub/server'
+          --concurrency-limit 1 --verbose test:vitest --configLoader=runner --pool=threads --no-fsModuleCache
+
+      - name: Test repository root
         if: matrix.suite == 'backend'
-        run: |
-          vp run --verbose test:root --configLoader=runner --pool=threads --no-fsModuleCache
-          vp run --filter '@marimo-hub/*' --filter '!@marimo-hub/web' --concurrency-limit 1 --verbose test --configLoader=runner --pool=threads --no-fsModuleCache
+        run: vp run --verbose test:root --configLoader=runner --pool=threads --no-fsModuleCache
+
+      - name: Test remaining backend packages
+        if: matrix.suite == 'backend'
+        run: >-
+          vp run --filter '@marimo-hub/*' --filter '!@marimo-hub/web'
+          --filter '!@marimo-hub/api' --filter '!@marimo-hub/config'
+          --filter '!@marimo-hub/core' --filter '!@marimo-hub/server'
+          --concurrency-limit 1 --verbose test --configLoader=runner --pool=threads --no-fsModuleCache
 
       - name: Test web
         if: matrix.suite == 'web'
@@ -99,7 +114,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1
         with:
-          version: 1.3.0
+          version-file: pnpm-workspace.yaml
           node-version-file: '.node-version'
           sfw: true
           cache: true
@@ -111,13 +126,13 @@ jobs:
   runtime-integrations:
     name: Runtime integrations
     # The Chromium AppArmor profile and Playwright install-deps target Ubuntu 24.04.
-    runs-on: ${{ vars.CI_RUNNER_SMALL || 'ubuntu-24.04' }}
+    runs-on: ${{ vars.CI_RUNNER_LARGE || vars.CI_RUNNER_SMALL || 'ubuntu-24.04' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1
         with:
-          version: 1.3.0
+          version-file: pnpm-workspace.yaml
           node-version-file: '.node-version'
           sfw: true
           cache: true
@@ -132,7 +147,7 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/uv-python"
           "$RUNNER_TEMP/uv-python/bin/pip" install "uv==$UV_INTEGRATION_VERSION"
-          PATH="$RUNNER_TEMP/uv-python/bin:$PATH" MARIMOHUB_UV_INTEGRATION=1 vp test packages/core/src/services/runtime/marimoLaunch.integration.test.ts packages/compute-local/src/runtimePackages.integration.test.ts --configLoader=runner --pool=threads
+          PATH="$RUNNER_TEMP/uv-python/bin:$PATH" MARIMOHUB_UV_INTEGRATION=1 vp test packages/core/src/services/runtime/marimoLaunch.integration.test.ts packages/compute-local/src/runtimePackages.integration.test.ts packages/notebook-bridge/src/artifact.test.ts --configLoader=runner --pool=threads
 
       # An apt mirror stall here once consumed the whole job budget; fail fast instead.
       - name: Install Chromium for thumbnail rendering
@@ -141,12 +156,8 @@ jobs:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/thumbnail-browsers
         run: |
           python3 -m venv "$RUNNER_TEMP/thumbnail-python"
-          MARIMO_INTEGRATION_VERSION="$(sed -n 's/^ARG MARIMO_VERSION=//p' images/marimo-sandbox/Dockerfile)"
-          if [[ ! "$MARIMO_INTEGRATION_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Missing or invalid sandbox marimo version"
-            exit 1
-          fi
-          "$RUNNER_TEMP/thumbnail-python/bin/pip" install "marimo==$MARIMO_INTEGRATION_VERSION" playwright==1.58.0 opentelemetry-sdk==1.40.0 opentelemetry-exporter-otlp-proto-http==1.40.0
+          MARIMO_INTEGRATION_VERSION="$(node scripts/marimo-version.mjs)"
+          "$RUNNER_TEMP/uv-python/bin/uv" pip install --python "$RUNNER_TEMP/thumbnail-python" "marimo==$MARIMO_INTEGRATION_VERSION" playwright==1.58.0 opentelemetry-sdk==1.40.0 opentelemetry-exporter-otlp-proto-http==1.40.0
           # The Azure mirror can trickle data indefinitely without hitting apt's timeout.
           if [ -f /etc/apt/apt-mirrors.txt ]; then
             sudo sed -i '/azure\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt
@@ -157,7 +168,6 @@ jobs:
           Acquire::http::Timeout "30";
           Acquire::https::Timeout "30";
           EOF
-          sudo apt-get update
           "$RUNNER_TEMP/thumbnail-python/bin/python" -m playwright install-deps chromium
           "$RUNNER_TEMP/thumbnail-python/bin/python" -m playwright install chromium
 
@@ -166,7 +176,7 @@ jobs:
       - name: Prepare logging integration environments
         timeout-minutes: 8
         run: |
-          MARIMO_INTEGRATION_VERSION="$(sed -n 's/^ARG MARIMO_VERSION=//p' images/marimo-sandbox/Dockerfile)"
+          MARIMO_INTEGRATION_VERSION="$(node scripts/marimo-version.mjs)"
           LOGGING_FIXTURES=packages/core/src/services/runtime/fixtures
           UV="$RUNNER_TEMP/uv-python/bin/uv"
           "$UV" venv --python "$RUNNER_TEMP/thumbnail-python/bin/python" "$RUNNER_TEMP/logging-env-missing"
@@ -211,7 +221,7 @@ jobs:
           METADATA: ${{ needs.metadata-postgres.result }}
 
   verify:
-    runs-on: ${{ vars.CI_RUNNER_SMALL || 'ubuntu-latest' }}
+    runs-on: ${{ vars.CI_RUNNER_LARGE || vars.CI_RUNNER_SMALL || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -219,7 +229,7 @@ jobs:
       # Socket Firewall (sfw). SHA-pinned so a moved tag can't change what runs.
       - uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1
         with:
-          version: 1.3.0
+          version-file: pnpm-workspace.yaml
           node-version-file: '.node-version'
           sfw: true
           cache: true
@@ -339,8 +349,7 @@ jobs:
         run: docker logs marimohub-ci
 
   dependency-review:
-    # Needs the dependency graph, which forks have off by default.
-    if: github.event_name == 'pull_request' && github.repository == 'marimo-team/marimohub'
+    if: github.event_name == 'pull_request' && !github.event.repository.fork && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ${{ vars.CI_RUNNER_SMALL || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:

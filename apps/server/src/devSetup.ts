@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { linkSync, mkdirSync, mkdtempDisposableSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ApiDeps } from '@marimo-hub/api';
 import {
@@ -14,7 +14,7 @@ import {
 } from '@marimo-hub/core';
 import type { CreateIntegrationInput, CreateNotebookInput } from '@marimo-hub/core';
 
-const DEV_STORAGE_ROOT = fileURLToPath(new URL('../../../.context/dev-storage', import.meta.url));
+const DEV_CONTEXT = fileURLToPath(new URL('../../../.context/', import.meta.url));
 const DEV_NOTEBOOK_SEED_CLAIM = '_system/dev/local-notebook-seed.json';
 const DEV_NOTEBOOK_SEED_LEASE_MS = 30_000;
 const DEV_NOTEBOOK_SEED_RENEW_MS = DEV_NOTEBOOK_SEED_LEASE_MS / 3;
@@ -27,32 +27,31 @@ const DEV_USER = {
 	name: 'Local Dev Super Admin',
 } as const;
 
-const DEV_KEK_PATH = fileURLToPath(new URL('../../../.context/dev-secrets-kek', import.meta.url));
-
-function readDevKek(): string | undefined {
-	try {
-		return readFileSync(DEV_KEK_PATH, 'utf8').trim() || undefined;
-	} catch {
-		return undefined;
-	}
+function readDevKek(kekPath: string): string {
+	const key = readFileSync(kekPath, 'utf8').trim();
+	if (!key) throw new Error(`Empty persisted development secrets key at ${kekPath}`);
+	return key;
 }
 
-// A committed KEK would let anyone with the source decrypt persisted dev
-// secrets, so generate a random one instead. Ephemeral storage gets a
-// per-process key; MARIMOHUB_DEV_PERSIST needs the same key across restarts,
-// so it is kept in the gitignored .context dir (created once, `wx` so a
-// concurrent startup keeps the winner's key).
-function devSecretsKek(durableStorage: boolean): string {
+function devSecretsKek(durableStorage: boolean, kekPath: string): string {
 	if (!durableStorage) return randomBytes(32).toString('base64');
-	const existing = readDevKek();
-	if (existing) return existing;
-	const kek = randomBytes(32).toString('base64');
-	mkdirSync(dirname(DEV_KEK_PATH), { recursive: true });
 	try {
-		writeFileSync(DEV_KEK_PATH, `${kek}\n`, { flag: 'wx', mode: 0o600 });
-		return kek;
-	} catch {
-		return readDevKek() ?? kek;
+		return readDevKek(kekPath);
+	} catch (error) {
+		if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+	}
+	mkdirSync(dirname(kekPath), { recursive: true });
+	using staging = mkdtempDisposableSync(`${kekPath}-`);
+	const stagedKey = join(staging.path, 'key');
+	const key = randomBytes(32).toString('base64');
+	writeFileSync(stagedKey, `${key}\n`, { mode: 0o600 });
+	try {
+		// Publish the complete key only if another process hasn't already won.
+		linkSync(stagedKey, kekPath);
+		return key;
+	} catch (error) {
+		if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error;
+		return readDevKek(kekPath);
 	}
 }
 
@@ -306,13 +305,14 @@ async function seedWelcomeNotebook(deps: Pick<ApiDeps, 'bucket' | 'services'>): 
 
 export function localDevEnv(
 	env: Record<string, string | undefined>,
+	contextDir = DEV_CONTEXT,
 ): Record<string, string | undefined> {
 	const durableStorage = env.MARIMOHUB_DEV_PERSIST === 'true';
 	return {
 		...env,
 		MARIMOHUB_STORAGE_BACKEND: durableStorage ? 'fs' : 'memory',
 		MARIMOHUB_ALLOW_EPHEMERAL_STORAGE: durableStorage ? 'false' : 'true',
-		MARIMOHUB_STORAGE_FS_ROOT: durableStorage ? DEV_STORAGE_ROOT : undefined,
+		MARIMOHUB_STORAGE_FS_ROOT: durableStorage ? join(contextDir, 'dev-storage') : undefined,
 		MARIMOHUB_COMPUTE_BACKEND: 'local',
 		MARIMOHUB_AUTH_BACKEND: 'dev',
 		MARIMOHUB_AUTH_DEV_USER_ID: DEV_USER.id,
@@ -326,7 +326,9 @@ export function localDevEnv(
 		// but keeps the config honest for anyone pointing dev at a real backend.
 		MARIMOHUB_DATA_PREVIEW_IMAGE:
 			env.MARIMOHUB_DATA_PREVIEW_IMAGE ?? 'ghcr.io/marimo-team/marimo-sandbox:latest',
-		MARIMOHUB_SECRETS_KEK: env.MARIMOHUB_SECRETS_KEK ?? devSecretsKek(durableStorage),
+		MARIMOHUB_SECRETS_KEK:
+			env.MARIMOHUB_SECRETS_KEK ??
+			devSecretsKek(durableStorage, join(contextDir, 'dev-secrets-kek')),
 	};
 }
 

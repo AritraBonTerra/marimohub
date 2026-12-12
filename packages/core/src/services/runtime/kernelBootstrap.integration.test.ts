@@ -1,11 +1,17 @@
 import { spawn, exec as nodeExec } from 'node:child_process';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MARIMO_PORT } from '../../constants';
 import type { SandboxInstance } from '../../ports/sandbox';
+import {
+	disableHtmlAutoExport,
+	HTML_SNAPSHOT_POLICY_DIR,
+	htmlSnapshotPolicyFiles,
+} from './htmlSnapshotPolicy';
+import { shellQuote } from './shell';
 import { bootstrapKernel } from './kernelBootstrap';
 import { createKernelAuthToken, KERNEL_AUTH_TOKEN_FILE } from './kernelAuth';
 import { executeInKernel, listKernelSessions } from './kernelExecute';
@@ -20,10 +26,11 @@ afterEach(async () => {
 async function runtime(
 	autoRun: boolean,
 	prefix = '',
-	fault?: 'fail' | 'delay',
+	fault?: 'fail' | 'delay' | 'startup-delay' | 'catalog-delay' | 'attachment-delay',
 	authenticated = true,
-	bridge = false,
+	options: { bridge?: boolean; disableHtmlSnapshots?: boolean } = {},
 ) {
+	const { bridge, disableHtmlSnapshots } = options;
 	const root = await mkdtemp(join(tmpdir(), 'mhub-bootstrap-'));
 	cleanup.push(() => rm(root, { recursive: true, force: true }));
 	const token = createKernelAuthToken();
@@ -33,7 +40,7 @@ async function runtime(
 	await writeFile(
 		join(root, 'notebook.py'),
 		`import marimo
-app = marimo.App()
+app = marimo.App(${disableHtmlSnapshots ? 'auto_download=["html", "markdown"]' : ''})
 @app.cell
 def _():
     from pathlib import Path
@@ -64,7 +71,7 @@ if __name__ == "__main__":
     import uvicorn
     original_run = uvicorn.Server.run
     uvicorn.Server.run = lambda self: original_run(self, sockets=[listener])
-    if ${fault ? 'True' : 'False'}:
+    if ${fault === 'fail' || fault === 'delay' ? 'True' : 'False'}:
         from marimo._session.session import SessionImpl as Session
         original = Session.instantiate
         def faulty(self, *args, **kwargs):
@@ -75,32 +82,87 @@ if __name__ == "__main__":
             original(self, *args, **kwargs)
             import time
             time.sleep(2)
-        Session.instantiate = faulty
+        if ${fault === 'fail' ? 'True' : 'False'}:
+            from importlib.metadata import version
+            if tuple(map(int, version("marimo").split(".")[:2])) >= (0, 26):
+                # Connection-time initialization replaced the HTTP instantiate endpoint.
+                from marimo._server.session_manager import SessionManager
+                create = SessionManager.create_session
+                async def fail_creation(self, *args, **kwargs):
+                    from pathlib import Path
+                    if not Path("recover").exists():
+                        raise RuntimeError("private initialization error")
+                    return await create(self, *args, **kwargs)
+                SessionManager.create_session = fail_creation
+            else:
+                Session.instantiate = faulty
+        else:
+            Session.instantiate = faulty
+    if ${fault === 'startup-delay' ? 'True' : 'False'}:
+        import asyncio
+        from marimo._server.session_manager import SessionManager
+        create = SessionManager._create_session
+        async def delayed_startup(self, *args, **kwargs):
+            session = await create(self, *args, **kwargs)
+            await asyncio.sleep(2)
+            return session
+        SessionManager._create_session = delayed_startup
+    if ${fault === 'catalog-delay' || fault === 'attachment-delay' ? 'True' : 'False'}:
+        import asyncio
+        from marimo._server.host.session import SessionEventStream
+        prepare = SessionEventStream._prepare_session
+        async def delayed_catalog(self, session):
+            SessionEventStream._prepare_session = prepare
+            await prepare(self, session)
+            await asyncio.sleep(${fault === 'attachment-delay' ? 2 : 0.25})
+        SessionEventStream._prepare_session = delayed_catalog
     sys.argv[0] = "marimo"
     from marimo._cli.cli import main
     main(prog_name="marimo")
 `;
 	const launcher = join(root, bridge ? 'custom bridge.py' : 'marimo');
 	await writeFile(launcher, serverMain);
-	const child = spawn(
-		python!,
-		[
-			launcher,
-			'--quiet',
-			'edit',
-			'notebook.py',
-			'--headless',
-			...(authenticated ? ['--token', '--token-password-file', tokenFile] : ['--no-token']),
-			'--host',
-			'127.0.0.1',
-			...(prefix ? [`--base-url=${prefix}`] : []),
-		],
-		{
-			cwd: root,
-			stdio: ['ignore', 'pipe', 'pipe'],
-			detached: true,
-		},
-	);
+	const args = [
+		launcher,
+		'--quiet',
+		'edit',
+		'notebook.py',
+		'--headless',
+		...(authenticated ? ['--token', '--token-password-file', tokenFile] : ['--no-token']),
+		'--host',
+		'127.0.0.1',
+		...(prefix ? [`--base-url=${prefix}`] : []),
+	];
+	let executable = python!;
+	let argv = args;
+	if (disableHtmlSnapshots) {
+		for (const file of htmlSnapshotPolicyFiles) {
+			const path = join(root, file.path);
+			await mkdir(dirname(path), { recursive: true });
+			await writeFile(path, file.content);
+		}
+		executable = 'sh';
+		argv = [
+			'-c',
+			disableHtmlAutoExport(
+				join(root, HTML_SNAPSHOT_POLICY_DIR),
+				`exec ${[python!, ...args].map(shellQuote).join(' ')}`,
+			),
+		];
+	}
+	const child = spawn(executable, argv, {
+		cwd: root,
+		env: disableHtmlSnapshots
+			? {
+					...process.env,
+					_MARIMO_APP_OVERLOAD_AUTO_DOWNLOAD: '[html]',
+					MARIMO_SERVER_ASGI_MIDDLEWARE_ALLOWLIST: 'another_plugin',
+					MARIMO_SERVER_ASGI_MIDDLEWARE_DENYLIST: 'other, MARIMOHUB_HTML_SNAPSHOT_POLICY',
+				}
+			: process.env,
+		stdio: ['ignore', 'pipe', 'pipe'],
+		detached: true,
+	});
 	cleanup.push(async () => {
 		if (child.exitCode === null && child.pid) {
 			const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
@@ -170,6 +232,14 @@ if __name__ == "__main__":
 		sandbox,
 		request,
 		async execute(code: string) {
+			// Ready permits a running kernel; state assertions need its startup cell to finish.
+			if (autoRun) {
+				await expect
+					.poll(() => readFile(join(root, 'runs.txt'), 'utf8').catch(() => ''), {
+						timeout: 10_000,
+					})
+					.toBe('x');
+			}
 			const sessions = await listKernelSessions(base, request);
 			expect(sessions).toHaveLength(1);
 			return executeInKernel(
@@ -190,11 +260,15 @@ from websockets.sync.client import connect
 cfg = json.loads(sys.stdin.readline())
 auth = {"Authorization": "Bearer " + cfg["token"]}
 with connect(cfg["base"].replace("http:", "ws:") + "/ws?session_id=browser-session", additional_headers=auth) as ws:
+    cells = []
     while True:
         event = json.loads(ws.recv(timeout=15))
-        if event.get("op") == "kernel-ready":
+        if event.get("event") == "cell":
+            cells.append(event["data"]["cell"])
+        notification = event.get("data", {}).get("marimo", {}) if event.get("event") == "marimo" else event
+        if notification.get("op") == "kernel-ready":
             break
-    if "autoRun" in cfg:
+    if "autoRun" in cfg and event.get("op") == "kernel-ready":
         class Token(HTMLParser):
             def handle_starttag(self, tag, attrs):
                 if tag == "marimo-server-token":
@@ -207,7 +281,7 @@ with connect(cfg["base"].replace("http:", "ws:") + "/ws?session_id=browser-sessi
         body = json.dumps({"objectIds": [], "values": [], "autoRun": cfg["autoRun"]}).encode()
         with urlopen(Request(cfg["base"] + "/api/kernel/instantiate", data=body, headers=headers), timeout=15) as response:
             assert json.load(response)["success"] is True
-    print(json.dumps(event["data"]), flush=True)
+    print(json.dumps(event["data"] if event.get("op") == "kernel-ready" else {"codes": [cell["code"] for cell in cells], "cell_ids": [cell["id"] for cell in cells]}), flush=True)
     sys.stdin.readline()
 `;
 	const browserProcess = spawn(python!, ['-c', browser], { stdio: 'pipe' });
@@ -221,7 +295,7 @@ with connect(cfg["base"].replace("http:", "ws:") + "/ws?session_id=browser-sessi
 	});
 	await expect.poll(() => output.includes('\n'), { timeout: 15_000 }).toBe(true);
 	const ready = JSON.parse(output.split('\n')[0]) as {
-		resumed: boolean;
+		resumed?: boolean;
 		codes: string[];
 		cell_ids: string[];
 	};
@@ -229,6 +303,39 @@ with connect(cfg["base"].replace("http:", "ws:") + "/ws?session_id=browser-sessi
 }
 
 describe.skipIf(!python)('real marimo headless bootstrap', () => {
+	it('skips notebook-requested HTML auto-exports and still exports Markdown and manual HTML', async () => {
+		const rt = await runtime(true, '/nested/prefix', undefined, true, {
+			disableHtmlSnapshots: true,
+		});
+		await attachBrowser(rt, true);
+		const headers = { Authorization: `Bearer ${rt.token}` };
+		const page = await (await fetch(`${rt.base}/`, { headers })).text();
+		const skewToken = page.match(/<marimo-server-token\s+data-token="([^"]+)"/)?.[1];
+		expect(skewToken).toBeTruthy();
+		const post = (path: string, body: object) =>
+			fetch(`${rt.base}/api/export/${path}`, {
+				method: 'POST',
+				headers: {
+					...headers,
+					'Marimo-Session-Id': 'browser-session',
+					'Marimo-Server-Token': skewToken!,
+					'Content-Type': 'application/json',
+				},
+				body: JSON.stringify(body),
+			});
+		const body = { download: true, files: [], includeCode: true };
+		expect((await post('auto_export/html', body)).status).toBe(304);
+		expect((await post('auto_export/markdown', { download: false })).status).toBe(200);
+		const manual = await post('html', body);
+		expect(manual.status).toBe(200);
+		expect(await manual.text()).toContain('<html');
+		await expect
+			.poll(() => readFile(join(rt.root, '__marimo__/notebook.md'), 'utf8').catch(() => ''))
+			.toContain('initial_value');
+		await expect(readFile(join(rt.root, '__marimo__/notebook.html'))).rejects.toMatchObject({
+			code: 'ENOENT',
+		});
+	}, 30_000);
 	it.each([
 		{ authenticated: false, autoRun: true },
 		{ authenticated: false, autoRun: false },
@@ -236,7 +343,9 @@ describe.skipIf(!python)('real marimo headless bootstrap', () => {
 	])(
 		'bootstraps a bridge with auth=$authenticated and auto execution=$autoRun without a browser',
 		async ({ authenticated, autoRun }) => {
-			const rt = await runtime(autoRun, '/bridge/prefix', undefined, authenticated, true);
+			const rt = await runtime(autoRun, '/bridge/prefix', undefined, authenticated, {
+				bridge: true,
+			});
 			if (!authenticated) {
 				expect(await bootstrapKernel(rt.sandbox, { timeoutMs: 5_000 })).toMatchObject({
 					status: 'awaiting_client',
@@ -329,23 +438,35 @@ async with cm.get_context() as ctx:
 		expect(await listKernelSessions(rt.base, rt.request)).toEqual([]);
 	}, 30_000);
 
-	it.each(['fail', 'delay'] as const)(
+	it.each(['fail', 'delay', 'startup-delay', 'attachment-delay'] as const)(
 		'recovers from initialization %s without rerunning cells',
 		async (fault) => {
 			const rt = await runtime(true, '', fault);
 			expect(
-				await bootstrapKernel(rt.sandbox, { timeoutMs: fault === 'delay' ? 1_000 : 5_000 }),
-			).toMatchObject({ status: fault === 'delay' ? 'initializing' : 'unavailable' });
+				await bootstrapKernel(rt.sandbox, { timeoutMs: fault === 'fail' ? 5_000 : 1_000 }),
+			).toMatchObject({ status: fault === 'fail' ? 'unavailable' : 'initializing' });
 			if (fault === 'fail') await writeFile(join(rt.root, 'recover'), '');
 			expect(await bootstrapKernel(rt.sandbox, { timeoutMs: 10_000 })).toMatchObject({
 				status: 'ready',
 			});
-			expect(
-				await rt.execute('from pathlib import Path; print(Path("runs.txt").read_text())'),
-			).toMatchObject({ success: true, stdout: 'x\n' });
+			const result = await rt.execute(
+				'from pathlib import Path; print(Path("runs.txt").read_text())',
+			);
+			expect(result, JSON.stringify(result)).toMatchObject({ success: true, stdout: 'x\n' });
 		},
 		30_000,
 	);
+
+	it('waits for kernel initialization after the host catalog is ready', async () => {
+		const rt = await runtime(true, '', 'catalog-delay');
+		expect(await bootstrapKernel(rt.sandbox, { timeoutMs: 10_000 })).toMatchObject({
+			status: 'ready',
+		});
+		const result = await rt.execute(
+			'from pathlib import Path; print(Path("runs.txt").read_text())',
+		);
+		expect(result, JSON.stringify(result)).toMatchObject({ success: true, stdout: 'x\n' });
+	}, 30_000);
 
 	it('retries initialization within one wait window without rerunning cells', async () => {
 		const rt = await runtime(true, '', 'delay');
@@ -399,7 +520,7 @@ async with cm.get_context() as ctx:
 		expect(await rt.execute('live_values.append(73)')).toMatchObject({ success: true });
 		const oldId = (await listKernelSessions(rt.base, rt.request))[0].id;
 		const { browserProcess, ready } = await attachBrowser(rt);
-		expect(ready.resumed).toBe(true);
+		if (ready.resumed !== undefined) expect(ready.resumed).toBe(true);
 		expect(ready.codes).toContain('edited_value = 17; live_values = []');
 		const newId = (await listKernelSessions(rt.base, rt.request))[0].id;
 		expect(newId).toBe('browser-session');

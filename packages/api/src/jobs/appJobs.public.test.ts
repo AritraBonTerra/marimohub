@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { paths, signAppJobCredential, signProxyToken } from '@marimo-hub/core';
-import type { PublicJobRun } from '@marimo-hub/core';
+import { JobRunResponseSchema } from './schemas';
 import { authorizeProxyRequest } from '../sandboxProxy';
 import { expectOk } from '../testing';
-import type { Page } from '../pagination';
+import { z } from 'zod';
 import { createAppJobsFixture } from '../testing/appJobs';
 
 const OPERATIONS = ['refresh', 'trigger', 'get_run', 'list_active_runs', 'list_project_runs'];
@@ -21,11 +21,17 @@ async function assertDenied(
 describe('app jobs and public apps', () => {
 	it('keeps member triggers and history working', async () => {
 		const f = await createAppJobsFixture();
-		const run = await expectOk<PublicJobRun>(await f.call('trigger'));
+		const run = await expectOk(await f.call('trigger'), JobRunResponseSchema.loose().parse);
 		expect(run.triggered_by).toBe(f.user);
-		const history = await expectOk<Page<PublicJobRun>>(await f.call('list_project_runs', {}));
+		const history = await expectOk(
+			await f.call('list_project_runs', {}),
+			z.object({ items: z.array(JobRunResponseSchema) }).parse,
+		);
 		expect(history.items.map((item) => item.run_id)).toEqual([run.run_id]);
-		const { credential } = await expectOk<{ credential: string }>(await f.call('refresh', {}));
+		const { credential } = await expectOk(
+			await f.call('refresh', {}),
+			z.object({ credential: z.string() }).parse,
+		);
 		expect((await f.call('list_active_runs', undefined, credential)).status).toBe(200);
 	});
 
@@ -40,7 +46,7 @@ describe('app jobs and public apps', () => {
 	it('neither issues nor accepts credentials for public-audience sessions', async () => {
 		const f = await createAppJobsFixture();
 		const key = paths.session(f.project.id, f.visit.session_id);
-		const stored = (await (await f.bucket.get(key))!.json()) as object;
+		const stored = z.looseObject({}).parse(await (await f.bucket.get(key))?.json());
 		await f.bucket.put(key, JSON.stringify({ ...stored, audience: 'public' }));
 
 		const decision = await authorizeProxyRequest(

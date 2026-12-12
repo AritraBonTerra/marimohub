@@ -1,9 +1,12 @@
+import { ChatUploadsSchema, decodeChatFile } from './attachments';
+import type { ChatUpload } from './attachments';
 import { ulid } from 'ulidx';
 import { z } from 'zod';
 import type { Bucket } from '../../ports/bucket';
 import type { NotebookId, ProjectId, UserId } from '../../ids';
 import { paths } from '../../paths';
 import { readStored } from '../../schema';
+import { deleteByPrefix } from '../catalog/storage';
 import { withCasRetry } from '../catalog/cas';
 import {
 	ConflictError,
@@ -26,6 +29,8 @@ import {
 	summarizeConversation,
 } from './schema';
 import type {
+	ChatRating,
+	FeedbackTarget,
 	Conversation,
 	ConversationContinuation,
 	ConversationMessage,
@@ -89,6 +94,27 @@ const DEFAULT_TITLE = 'New conversation';
 const FAILED_MESSAGE =
 	'The response stopped before it finished. Review tool activity and continue the saved task.';
 
+function assistantMessage(conversation: Conversation, messageId: string) {
+	return conversation.messages.find((item) => item.id === messageId && item.role === 'assistant');
+}
+
+function withoutFeedback(head: StoredConversation) {
+	return JSON.stringify({
+		...head,
+		feedback_targets: undefined,
+		messages: head.messages.map((message) => ({
+			...message,
+			metadata: { ...message.metadata, rating: undefined },
+		})),
+	});
+}
+
+function feedbackTarget(head: StoredConversation, expected: FeedbackTarget) {
+	return head.feedback_targets?.find(
+		(item) => item.traceId === expected.traceId && item.destinationId === expected.destinationId,
+	);
+}
+
 export class ConversationService {
 	private readonly leaseDurationMs: number;
 	private readonly stopPollMs: number;
@@ -147,11 +173,11 @@ export class ConversationService {
 		pid: ProjectId,
 		owner: UserId,
 		id: string,
-		change: (head: StoredConversation) => void,
+		change: (head: StoredConversation) => void | false,
 	): Promise<StoredConversation> {
 		return withCasRetry(this.bucket, async (cas) => {
 			const { key, body, conversation } = await this.read(pid, owner, id);
-			change(conversation);
+			if (change(conversation) === false) return conversation;
 			const next = StoredConversationSchema.parse(conversation);
 			await cas.put(key, JSON.stringify(next), { onlyIfEtagMatches: body.etag });
 			return next;
@@ -218,8 +244,8 @@ export class ConversationService {
 		return ConversationSchema.parse((await this.read(pid, owner, id)).conversation);
 	}
 
-	async create(pid: ProjectId, owner: UserId, title = DEFAULT_TITLE): Promise<Conversation> {
-		const trimmed = title.trim();
+	async create(pid: ProjectId, owner: UserId, title?: string): Promise<Conversation> {
+		const trimmed = (title ?? DEFAULT_TITLE).trim();
 		if (trimmed.length === 0 || trimmed.length > 120)
 			throw new ValidationError('Title must contain 1–120 characters');
 		const timestamp = new Date(this.now()).toISOString();
@@ -234,7 +260,11 @@ export class ConversationService {
 		const key = this.key(pid, owner, conversation.id);
 		const indexKey = this.indexKey(pid, owner);
 		try {
-			await this.bucket.put(key, JSON.stringify(conversation), { onlyIfNotExists: true });
+			await this.bucket.put(
+				key,
+				JSON.stringify({ ...conversation, auto_title: title === undefined }),
+				{ onlyIfNotExists: true },
+			);
 			await this.mutateIndex(pid, owner, async (stale) => {
 				const ids = await this.liveIds(pid, owner, stale);
 				if (ids.length >= CHAT_LIMITS.conversationsPerProject)
@@ -287,7 +317,95 @@ export class ConversationService {
 		await this.mutateIndex(pid, owner, (ids) =>
 			ids.includes(id) ? ids.filter((entry) => entry !== id) : null,
 		);
+		await deleteByPrefix(this.bucket, paths.conversationAttachments(pid, owner, id));
 		await this.bucket.delete(key);
+	}
+
+	async attachment(pid: ProjectId, owner: UserId, id: string, fileId: string) {
+		const { conversation } = await this.read(pid, owner, id);
+		const file = conversation.messages
+			.flatMap((message) => message.metadata.attachments ?? [])
+			.find((item) => item.id === fileId);
+		if (!file) throw new NotFoundError('Attachment not found');
+		const body = await this.bucket.get(paths.conversationAttachments(pid, owner, id) + file.id);
+		if (!body) throw new NotFoundError('Attachment not found');
+		return { file, bytes: await body.bytes() };
+	}
+
+	async rateMessage(
+		pid: ProjectId,
+		owner: UserId,
+		cid: string,
+		messageId: string,
+		rating: ChatRating | null,
+	) {
+		const head = await this.mutate(pid, owner, cid, (conversation) => {
+			const message = assistantMessage(conversation, messageId);
+			if (!message) throw new NotFoundError('Assistant message not found');
+			if (this.live(conversation.pending) && message === conversation.messages.at(-1))
+				throw new ConflictError('Wait for this response to finish');
+			message.metadata.rating = rating ?? undefined;
+		});
+		return {
+			targets: head.feedback_targets?.filter((target) => target.messageId === messageId) ?? [],
+		};
+	}
+
+	async recordTraceExport(pid: ProjectId, owner: UserId, cid: string, target: FeedbackTarget) {
+		let rating: ChatRating | undefined;
+		await this.mutate(pid, owner, cid, (conversation) => {
+			const reply = assistantMessage(conversation, target.messageId);
+			if (!reply || feedbackTarget(conversation, target)) {
+				rating = undefined;
+				return false;
+			}
+			rating = reply.metadata.rating;
+			(conversation.feedback_targets ??= []).push(target);
+		});
+		return rating;
+	}
+
+	async confirmFeedback(
+		pid: ProjectId,
+		owner: UserId,
+		cid: string,
+		expected: FeedbackTarget,
+		synced: FeedbackTarget['synced'],
+	) {
+		let accepted = false;
+		await this.mutate(pid, owner, cid, (head) => {
+			const target = feedbackTarget(head, expected);
+			const rating = head.messages.find((item) => item.id === expected.messageId)?.metadata.rating;
+			accepted =
+				!!target &&
+				!target.obsoleteId &&
+				target.synced?.id === expected.synced?.id &&
+				rating === synced?.rating;
+			if (accepted && target) {
+				target.obsoleteId = target.synced?.id;
+				target.synced = synced;
+			} else if (target && synced) {
+				(target.rejectedIds ??= []).push(synced.id);
+			}
+		});
+		return accepted;
+	}
+
+	async confirmFeedbackRemoval(
+		pid: ProjectId,
+		owner: UserId,
+		cid: string,
+		expected: FeedbackTarget,
+		id: string,
+	) {
+		await this.mutate(pid, owner, cid, (head) => {
+			const target = feedbackTarget(head, expected);
+			if (!target) return false;
+			if (target.obsoleteId === id) target.obsoleteId = undefined;
+			else if (target.rejectedIds?.includes(id))
+				target.rejectedIds = target.rejectedIds.filter((item) => item !== id);
+			else return false;
+		});
 	}
 
 	async setWorkingNotebook(
@@ -452,12 +570,14 @@ export class ConversationService {
 		content: string,
 		complete: CompleteTurn,
 		options: {
+			attachments?: ChatUpload[];
 			resume?: boolean;
 			acknowledgeUncertain?: boolean;
 			readOnlyToolNames?: ReadonlySet<string>;
 		} = {},
 	): Promise<Conversation> {
-		const text = content.trim();
+		const uploads = ChatUploadsSchema.parse(options.attachments ?? []);
+		const text = content.trim() || uploads.map((file) => file.name).join(', ');
 		if (!text || text.length > CHAT_LIMITS.messageCharacters)
 			throw new ValidationError(
 				`Message must contain 1–${CHAT_LIMITS.messageCharacters} characters`,
@@ -501,10 +621,26 @@ export class ConversationService {
 			id: ulid(),
 			expires_at: new Date(this.now() + this.leaseDurationMs).toISOString(),
 		};
+		const files = uploads.map((upload) => {
+			const bytes = decodeChatFile(upload);
+			return {
+				bytes,
+				metadata: {
+					id: crypto.randomUUID(),
+					name: upload.name,
+					mediaType: upload.mediaType,
+					size: bytes.length,
+				},
+			};
+		});
 		const assistantId = ulid();
 		const claimed: StoredConversation = StoredConversationSchema.parse({
 			...previous,
-			title: previous.messages.length > 0 ? previous.title : text.slice(0, 120),
+			title:
+				previous.messages.length === 0 && (previous.auto_title ?? previous.title === DEFAULT_TITLE)
+					? text.slice(0, 120)
+					: previous.title,
+			auto_title: undefined,
 			updated_at: timestamp,
 			pending,
 			permission_decisions: undefined,
@@ -521,17 +657,56 @@ export class ConversationService {
 				{
 					id: ulid(),
 					role: 'user',
-					metadata: { created_at: timestamp },
-					parts: [{ type: 'text', text }],
+					metadata: {
+						created_at: timestamp,
+						...(files.length > 0 && { attachments: files.map((file) => file.metadata) }),
+					},
+					parts: content.trim() ? [{ type: 'text', text }] : [],
 				},
 				{ id: assistantId, role: 'assistant', metadata: { created_at: timestamp }, parts: [] },
 			],
 		} satisfies StoredConversation);
+		const staged: string[] = [];
 		try {
-			await this.bucket.put(key, JSON.stringify(claimed), { onlyIfEtagMatches: body.etag });
+			for (const file of files) {
+				const fileKey = paths.conversationAttachments(pid, owner, id) + file.metadata.id;
+				staged.push(fileKey);
+				await this.bucket.put(fileKey, file.bytes, { onlyIfNotExists: true });
+			}
 		} catch (error) {
-			if (error instanceof PreconditionFailedError)
-				throw new ConflictError('Conversation changed; refresh and retry');
+			// A failed acknowledgement may follow a successful write. Only a collision proves the key belongs to another upload.
+			if (error instanceof PreconditionFailedError) staged.pop();
+			if (staged.length > 0) await this.bucket.delete(staged);
+			throw error;
+		}
+		let claimMayHaveCommitted = false;
+		try {
+			let etag: string | undefined = body.etag;
+			const newMessages = claimed.messages.slice(previous.messages.length);
+			await withCasRetry(
+				this.bucket,
+				async (cas) => {
+					if (etag === undefined) {
+						const latest = await this.read(pid, owner, id);
+						if (withoutFeedback(latest.conversation) !== withoutFeedback(previous))
+							throw new ConflictError('Conversation changed; refresh and retry');
+						// Feedback can arrive while uploads are staged. Preserve it without admitting a competing turn.
+						claimed.feedback_targets = latest.conversation.feedback_targets;
+						claimed.messages = [...latest.conversation.messages, ...newMessages];
+						etag = latest.body.etag;
+					}
+					claimMayHaveCommitted = true;
+					await cas.put(key, JSON.stringify(claimed), { onlyIfEtagMatches: etag });
+				},
+				{
+					onConflict: () => {
+						etag = undefined;
+						claimMayHaveCommitted = false;
+					},
+				},
+			);
+		} catch (error) {
+			if (!claimMayHaveCommitted && staged.length > 0) await this.bucket.delete(staged);
 			throw error;
 		}
 

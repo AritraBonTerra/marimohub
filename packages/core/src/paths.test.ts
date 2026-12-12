@@ -81,6 +81,7 @@ describe('paths', () => {
 		const nb = paths.project(pid).notebook(nid);
 		expect(nb).toMatchInlineSnapshot(`
 			{
+			  "agentHistory": [Function],
 			  "base": "projects/proj_01HXY11111ABCDEFGHJKMN/notebooks/nb_01HXYZ22222PQRSTUVWXYZ",
 			  "code": "projects/proj_01HXY11111ABCDEFGHJKMN/notebooks/nb_01HXYZ22222PQRSTUVWXYZ/workspace/notebook.py",
 			  "deepLinkIndex": [Function],
@@ -98,6 +99,7 @@ describe('paths', () => {
 			  "publicPublication": "projects/proj_01HXY11111ABCDEFGHJKMN/notebooks/nb_01HXYZ22222PQRSTUVWXYZ/public-publication.json",
 			  "publicPublicationRecord": [Function],
 			  "publicPublicationsPrefix": "projects/proj_01HXY11111ABCDEFGHJKMN/notebooks/nb_01HXYZ22222PQRSTUVWXYZ/public-publications/",
+			  "publishRequestPrefix": [Function],
 			  "readme": "projects/proj_01HXY11111ABCDEFGHJKMN/notebooks/nb_01HXYZ22222PQRSTUVWXYZ/README.md",
 			  "source": "projects/proj_01HXY11111ABCDEFGHJKMN/notebooks/nb_01HXYZ22222PQRSTUVWXYZ/source.json",
 			  "thumbnail": "projects/proj_01HXY11111ABCDEFGHJKMN/notebooks/nb_01HXYZ22222PQRSTUVWXYZ/thumbnail.json",
@@ -105,11 +107,22 @@ describe('paths', () => {
 			  "thumbnailImage": [Function],
 			  "thumbnailImages": "projects/proj_01HXY11111ABCDEFGHJKMN/notebooks/nb_01HXYZ22222PQRSTUVWXYZ/thumbnails/",
 			  "version": [Function],
+			  "workspaceAt": [Function],
 			  "workspaceFile": [Function],
 			  "workspaceMutationClaim": "projects/proj_01HXY11111ABCDEFGHJKMN/notebooks/nb_01HXYZ22222PQRSTUVWXYZ/workspace_mutation_claim.json",
 			  "workspacePrefix": "projects/proj_01HXY11111ABCDEFGHJKMN/notebooks/nb_01HXYZ22222PQRSTUVWXYZ/workspace/",
 			}
 		`);
+	});
+
+	it('selects the workspace root for a published move or an unmoved notebook', () => {
+		const nb = paths.project(pid).notebook(nid);
+		const generation = '01ARZ3NDEKTSV4RRFFQ69G5FAV';
+		expect(nb.workspaceAt().workspacePrefix).toBe(nb.workspacePrefix);
+		expect(nb.workspaceAt().workspaceFile('dir/file')).toBe(nb.workspaceFile('dir/file'));
+		expect(nb.workspaceAt(generation).workspaceFile('dir/file')).toBe(
+			`${nb.base}/workspace-generations/${generation}/dir/file`,
+		);
 	});
 
 	it('proposal paths', () => {

@@ -11,9 +11,10 @@ URL: https://hub.example.com/api/host/v1
 Authorization: Bearer <hub-token>
 ```
 
-Use a personal access token, a service-account token, or a configured external access token.
-Hub authorization rules apply: permissions, notebook security labels, token grants, and account
-suspension. Browser cookies do not authorize requests.
+Every request requires a bearer token (personal, service-account, or configured external access
+token). The hub returns `401` for missing or invalid credentials before reading the request body.
+For requests with a body, the hub checks the credentials again after reading the last byte. Hub permissions,
+notebook security labels, token grants, and account suspension still apply.
 
 The upstream transport is loopback-only. This endpoint adds authenticated remote connections.
 It has no local discovery record and does not claim full v1 conformance.
@@ -38,8 +39,10 @@ All paths are relative to `/api/host/v1`.
 | `notebook.edit`     | `POST /notebooks/{id}/edits`                           | Runtime                 |
 | `notebook.save`     | `POST /notebooks/{id}/save`                            | Runtime and hub storage |
 | `runtime.run`       | `POST /notebooks/{id}/runtime/runs`                    | Runtime                 |
-| `runtime.interrupt` | `DELETE /notebooks/{id}/runtime/runs/{run_id}`         | Runtime                 |
-| `runtime.input`     | `POST /notebooks/{id}/runtime/inputs/{input_id}/reply` | Runtime                 |
+| `runtime.cancel`    | `DELETE /notebooks/{id}/runtime/runs/{run_id}`         | Runtime                 |
+| `input.reply`       | `POST /notebooks/{id}/runtime/inputs/{input_id}/reply` | Runtime                 |
+| `runtime.execute`   | `POST /notebooks/{id}/runtime/execute`                 | Runtime                 |
+| `runtime.interrupt` | `POST /notebooks/{id}/runtime/interrupt`               | Runtime                 |
 
 The `host` event lists the implemented operations. Project and notebook records list the
 operations that the caller can use, even before a runtime starts.
@@ -47,15 +50,22 @@ operations that the caller can use, even before a runtime starts.
 The hub owns notebook IDs. Each ID combines the project and notebook IDs with `:`. Treat these
 IDs as opaque.
 
-- Projects have `root: null`. Notebooks have `path: null`.
+- Projects have `root: null`. Notebooks have `path: null` and expose their modification time as `modified_at`.
 - `notebook.create` requires `project_id` and `name`. A `path` returns `400`.
 - `notebook.update` changes `name` and keeps the ID. A `path` returns `501`.
 
-Creation and renaming need no compute. Notebook streams, `runtime.start`, `notebook.edit`,
-`notebook.save`, and `runtime.run` start or reuse an editor sandbox. They require the same
-permissions as editor sessions. `runtime.interrupt` and `runtime.input` act only on existing
-work. Without a running runtime, they return `no-runtime` and start nothing. Readers can use the
-catalog but cannot open notebook streams, even with `types=cell,document`.
+Creation and renaming need no compute. Notebook streams, edits, saves, and execution requests
+start or reuse an editor sandbox. They require editor-session permissions. Readers can use the
+catalog but cannot open notebook streams, even with `kinds=cell,document`.
+
+- `runtime.run` runs notebook cells. Its body is `{ "cells": [{ "id": "c1", "etag": "..." }] }`.
+  Each cell's `etag` is optional.
+- `runtime.execute` runs scratch Python with `{ "code": "..." }`. Assignments stay local to the
+  call, but changes to shared objects persist.
+- `runtime.cancel` targets one run. `runtime.interrupt` interrupts active work and cancels queued
+  runs. Both requests have no body and return `202` acknowledgements. Stream events report completion.
+- Cancellation, interruption, and input replies require an existing runtime. Without one, they
+  return `409 no-runtime` and start nothing.
 
 An operation that starts a sandbox, such as `runtime.start`, waits up to 60 seconds for it to
 become ready. Then it returns `503` and releases the `Idempotency-Key` claim. Retry with the same
@@ -74,7 +84,7 @@ Shared mode reuses the existing editor sandbox. Exclusive mode keeps the current
 ownership, also when the deployment default changes.
 
 If another user owns an exclusive editor, the host returns a `409` problem response of type
-`tag:marimo.io,2026:host/decision-required`. Its decision has three options:
+`urn:marimo:problem:decision-required`. Its decision has three options:
 
 | Option      | Result                                                                        |
 | ----------- | ----------------------------------------------------------------------------- |
@@ -102,7 +112,7 @@ it never start a replacement.
 
 ## Runtime connection
 
-The sandbox image must already support the host protocol. The hub installs no dependencies.
+The sandbox image must support the [pinned host protocol contract](https://github.com/marimo-team/marimo/blob/ce8f85a2635fe1b79302f8b0fd9af1d7e0f85474/protocols/host/spec.md). The hub installs no dependencies.
 
 The host relay is a Python client that the hub runs inside the sandbox. It identifies the marimo
 process and reads that process's private discovery record from its state directory. It checks
@@ -121,8 +131,9 @@ upstream cursor.
 Every mutation requires an `Idempotency-Key` of 1–256 characters. The key is scoped to the
 authenticated user across all routes.
 
-- Shared storage claims each key before work starts. Successful responses stay available for
-  five minutes, across API instances and process restarts.
+- Shared storage claims each key before work starts. A successful hub-only response expires five
+  minutes after completion. For runtime-bound requests, the five-minute window starts at the
+  original claim. Receipts survive API instance changes and process restarts.
 - While a claim or unexpired receipt exists, a changed method, path, body, or `If-Match` value
   with the same key returns `409`.
 - Concurrent identical requests share work. A concurrent request on another instance waits up to
@@ -132,9 +143,11 @@ authenticated user across all routes.
   mutations. Only an unknown outcome keeps a claim.
 - Runtime requests bind to a session before dispatch. Retries use that session and never start a
   replacement after a lost reply.
-- A repeated `runtime.run` request refreshes its run record from the runtime for the first four
-  minutes. Later retries return the stored response. Thus the hub never re-dispatches a run after
-  the runtime's own receipt can have expired.
+- Retries of `runtime.run` and `runtime.execute` can refresh the run record during the first four minutes
+  after the original claim. During the final minute, retries replay an available successful
+  response, including when a previous refresh stalled.
+- Retries of accepted cancellations and interruptions return the original acknowledgement. They
+  do not interrupt later work, even after runtime replacement.
 
 | Claim                                                                                       | Release                                                                                                                                           |
 | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -145,26 +158,29 @@ authenticated user across all routes.
 Before you recover a claim that never expires, inspect the notebook. A new key can duplicate the
 mutation.
 
-Maintenance compacts expired receipts in pages of 100 records and deletes them 24 hours later.
-It keeps unresolved claims. Maintenance instances share cleanup progress.
+After a receipt expires, maintenance discards its response and retains one record per key.
 
 Request cancellation stops the wait. It cannot terminate a dispatched sandbox command or undo an
-accepted mutation. To stop a run, use `runtime.interrupt`. If the original session is still
-available, retry a cancelled save with the same key to complete hub storage capture.
+accepted mutation. Use `runtime.cancel` to stop one run, or `runtime.interrupt` to interrupt all work.
+If the original session is available, retry a cancelled save with the same key to finish storage capture.
 
 ## Streams
 
-Both streams accept `types`. Unknown kinds return `400`. Notebook streams also accept `run_id`.
-The hub forwards both filters to the runtime.
+Both streams accept `kinds`. Unknown kinds return `400`. The `output` filter includes
+execution outputs and `output.removed` events.
+
+Notebook streams also forward `run_id`. For filtered streams, the hub serves `notebook`
+and `attachment` itself and requests `runtime` upstream to track state. Clients receive
+the kinds they requested.
 
 - Heartbeat comments arrive every 15 seconds.
 - Reconnection with `Last-Event-ID` sends `reset` and a fresh snapshot. The hub keeps no
   downstream replay log.
 - Notebook streams recheck the bearer token and notebook access when the catalog changes, and at
   least every 30 seconds. A revoked token or permission ends the stream.
-- The hub recomputes the catalog when the catalog pointer changes, and otherwise every five
-  seconds. Permission and session changes can take that long to appear. Catalog polling can omit
-  intermediate states.
+- `kinds=host` returns static host operations and rechecks the bearer token without reading the catalog.
+- Other catalog streams refresh when the catalog pointer changes or every five seconds. Permission
+  and session changes can take that long to appear. Polling can omit intermediate states.
 - Runtime events keep their upstream order within each batch.
 
 If the compute adapter supports `connectExisting`, catalog discovery uses it. Other adapters
@@ -172,18 +188,21 @@ report only the runtime records that this API process already observed. Catalog 
 therefore wait for connections to active runtimes. Clients share one refresh per session, with a
 five-second cache between refreshes. If a connection fails, the catalog omits its runtime records
 but keeps project and notebook records. Catalog requests never start a sandbox. To skip runtime
-discovery, use `types=host,project,notebook`.
+discovery, use `kinds=host,project,notebook`.
 
-The hub tracks one client attachment per downstream connection. Client attachments and catalog
-change correlation are process-local. For complete attachment presence, route all host streams to
-one dedicated API instance. Per-client affinity is not sufficient. Shared mutation receipts do not
-make presence information deployment-wide. On Cloudflare Workers, host streams cannot be pinned to
-one isolate, so attachment presence in the catalog is partial.
+Each open notebook stream creates an attachment. Its `created_at` records when the stream opened.
+Its `identity` is the optional `Marimo-Attachment-Identity` header value, or `null` if omitted.
+Notebook and catalog streams emit attachment records only when `kinds` is omitted or includes
+`attachment`. Catalog streams include attachments only for notebooks the caller can see.
+
+Attachments and catalog change correlation are local to each API process. Route all host streams to
+one API instance for complete presence across clients. On Cloudflare Workers, streams can reach
+different isolates, so the catalog shows only the attachments on its isolate.
 
 ## Limits
 
-Request bodies have a 2 MiB limit. Runtime event batches have an 8 MiB limit. Oversized or
-incomplete snapshots return errors, not partial data.
+Authenticated requests with bodies over 2 MiB receive `413`. Runtime event batches are limited
+to 8 MiB. The hub rejects oversized or incomplete snapshots.
 
 ## Examples
 

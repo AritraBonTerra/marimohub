@@ -1,3 +1,5 @@
+import { asRecord } from '@marimo-hub/core/validation';
+import type { StopTarget } from './sessionStop';
 import { stopSessionSafely } from './sessionStop';
 import { retrySessionAdmission } from './sessionRetry';
 import { readSessionStart } from './sessionStartupStream';
@@ -7,6 +9,7 @@ import { MAX_RESOLVED_USERS } from '@marimo-hub/core/constants';
 import {
 	useInfiniteQuery,
 	useQueryClient,
+	skipToken,
 	useQuery,
 	useSuspenseQuery,
 	infiniteQueryOptions,
@@ -17,7 +20,7 @@ import {
 	keepPreviousData,
 } from '@tanstack/react-query';
 import type { InfiniteData, QueryClient } from '@tanstack/react-query';
-import { useEffect, useRef } from 'react';
+import { useLayoutEffect, useRef } from 'react';
 import { apiClient, apiData, apiDataWithResponse, apiErrorFromResponse } from './client';
 import { useApiMutation, useInvalidate } from './mutation';
 import { isApiErrorCode, isNotFoundError, notebookPath, workspaceArchivePath } from './request';
@@ -193,12 +196,15 @@ export function useApproveCliDeviceAuthorization() {
 export function useCliDeviceAuthorizationPreview(userCode: string | null) {
 	return useQuery({
 		queryKey: ['cli-device-authorization', userCode],
-		queryFn: () =>
-			apiData(
-				apiClient.GET('/api/v1/me/cli-device-authorizations/{userCode}', {
-					params: { path: { userCode: userCode as string } },
-				}),
-			),
+		queryFn:
+			userCode === null
+				? skipToken
+				: () =>
+						apiData(
+							apiClient.GET('/api/v1/me/cli-device-authorizations/{userCode}', {
+								params: { path: { userCode } },
+							}),
+						),
 		enabled: userCode !== null,
 		retry: false,
 	});
@@ -216,12 +222,15 @@ export function useApproveScopedCliDeviceAuthorization() {
 export function useOAuthAuthorizationPreview(id: string | null) {
 	return useQuery({
 		queryKey: ['oauth-authorization', id],
-		queryFn: () =>
-			apiData(
-				apiClient.GET('/api/v1/me/oauth-authorizations/{id}', {
-					params: { path: { id: id as string } },
-				}),
-			),
+		queryFn:
+			id === null
+				? skipToken
+				: () =>
+						apiData(
+							apiClient.GET('/api/v1/me/oauth-authorizations/{id}', {
+								params: { path: { id } },
+							}),
+						),
 		enabled: id !== null,
 		retry: false,
 	});
@@ -289,7 +298,7 @@ export type UserDirectory = Record<string, ResolvedUser>;
  * result is held fresh for a while to avoid re-fetching as rows re-render.
  */
 export function useUsersQuery(ids: readonly (string | undefined)[]) {
-	const unique = [...new Set(ids.filter((id): id is string => Boolean(id)))].sort();
+	const unique = [...new Set(ids.filter(Boolean))].sort();
 	return useQuery({
 		queryKey: userKeys.resolve(unique),
 		queryFn: async ({ signal }): Promise<UserDirectory> => {
@@ -570,12 +579,14 @@ export function useUpdateProjectAlert(projectId: string) {
 		({
 			id,
 			updatedAt,
+			retainedKinds,
 			...body
 		}: {
 			id: string;
 			updatedAt: string;
 			name?: string;
 			kinds?: ProjectAlertKind[];
+			retainedKinds?: string[];
 			enabled?: boolean;
 		} & (
 			| { type: 'slack'; webhook_url?: string }
@@ -588,6 +599,12 @@ export function useUpdateProjectAlert(projectId: string) {
 						header: { 'if-match': updatedAt },
 					},
 					body,
+					...(retainedKinds?.length && body.kinds
+						? {
+								bodySerializer: () =>
+									JSON.stringify({ ...body, kinds: [...(body.kinds ?? []), ...retainedKinds] }),
+							}
+						: {}),
 				}),
 			),
 		() => [projectKeys.alerts(projectId)],
@@ -828,6 +845,7 @@ export function useIntegrationDetailQuery(scope: IntegrationsScope, integrationI
 				? integrationKeys.orgDetail(integrationId ?? '')
 				: projectKeys.integration(scope.pid, integrationId ?? ''),
 		enabled: Boolean(integrationId),
+		refetchOnMount: 'always',
 		queryFn: async () => {
 			const iid = integrationId ?? '';
 			const result = await apiDataWithResponse(
@@ -842,6 +860,19 @@ export function useIntegrationDetailQuery(scope: IntegrationsScope, integrationI
 				etag: result.response.headers.get('etag') ?? undefined,
 			};
 		},
+	});
+}
+
+export function useInheritedSettingsQuery(pid: string, iid: string) {
+	return useQuery({
+		queryKey: projectKeys.inheritedSettings(pid, iid),
+		refetchOnMount: 'always',
+		queryFn: () =>
+			apiData(
+				apiClient.GET('/api/v1/projects/{pid}/integrations/{iid}/inherited-settings', {
+					params: { path: { pid, iid } },
+				}),
+			),
 	});
 }
 
@@ -891,8 +922,7 @@ export function useUpdateIntegration(scope: IntegrationsScope) {
 			),
 		onSuccess: (_data, variables) => invalidate(...integrationsInvalidations(scope, variables.id)),
 		onError: (err, variables) => {
-			// A 412 means the cached ETag is stale. Refetch so the "reload and try
-			// again" guidance in the toast is a re-render away, not a re-open.
+			// Reopening the editor after a conflict must load the current version.
 			if (isApiErrorCode(err, 'PRECONDITION_FAILED')) {
 				invalidate(...integrationsInvalidations(scope, variables.id));
 			}
@@ -1046,7 +1076,7 @@ export function resetBrowseRefreshBudgetForTests(): void {
 
 /** Server operations a refetch of this query costs (one per retained page). */
 function refetchCost(query: { state: { data?: unknown } }): number {
-	const data = query.state.data as { pages?: unknown[] } | undefined;
+	const data = asRecord(query.state.data);
 	return Array.isArray(data?.pages) ? Math.max(data.pages.length, 1) : 1;
 }
 
@@ -1201,7 +1231,7 @@ function useAbortableBrowseMutation<TInput, TData>(
 	identityKey: string,
 ) {
 	const active = useRef<AbortController | undefined>(undefined);
-	useEffect(
+	useLayoutEffect(
 		() => () => {
 			active.current?.abort();
 		},
@@ -1217,9 +1247,8 @@ function useAbortableBrowseMutation<TInput, TData>(
 			});
 		},
 		undefined,
-		// Consumers render preview failures inline; aborts (unmount, supersede)
-		// must not surface as toasts either.
 		{ suppressErrorToast: true },
+		[identityKey],
 	);
 }
 
@@ -1438,7 +1467,7 @@ export function useObjectVersionsQuery(
 	});
 }
 
-export function useObjectPreview(projectId: string, integrationId: string) {
+export function useObjectPreview(projectId: string, integrationId: string, etag?: string) {
 	return useAbortableBrowseMutation(
 		(input: { bucket: string; key: string; version_id?: string; limit?: number }, signal) =>
 			apiData(
@@ -1448,7 +1477,7 @@ export function useObjectPreview(projectId: string, integrationId: string) {
 					signal,
 				}),
 			),
-		`${projectId}\0${integrationId}`,
+		JSON.stringify([projectId, integrationId, etag]),
 	);
 }
 
@@ -1554,6 +1583,7 @@ export function useCreateNotebook(projectId: string) {
 			description: string;
 			code: string;
 			base_image?: string;
+			app_base_image?: string;
 			compute_profile?: string;
 			app_compute_profile?: string;
 		}) =>
@@ -1598,6 +1628,7 @@ export function useCreateSyncedNotebook(projectId: string) {
 			sync_mode?: 'push' | 'pull';
 			fork?: { base_branch: string };
 			base_image?: string;
+			app_base_image?: string;
 			compute_profile?: string;
 			app_compute_profile?: string;
 		}) => {
@@ -1709,6 +1740,7 @@ export function useUpdateNotebook(projectId: string) {
 			notebookId: string;
 			title?: string;
 			base_image?: string | null;
+			app_base_image?: string | null;
 			compute_profile?: string | null;
 			app_compute_profile?: string | null;
 		}) =>
@@ -2047,6 +2079,14 @@ export function useJobRunsQuery(projectId: string, notebookId: string, jobId: st
 		queryFn: async ({ signal }): Promise<RunPoll> => {
 			const page = await fetchPage(null, signal);
 			signal.throwIfAborted();
+			if (!page.next_cursor) {
+				if (client.getQueryData(historyKey)) {
+					// The head now contains every run. The next expansion must use its own cursor.
+					await client.resetQueries({ queryKey: historyKey, exact: true });
+					signal.throwIfAborted();
+				}
+				return { ...page, observed: page.items, refreshQueue: [] };
+			}
 			const previous = client.getQueryData<RunPoll>(latestKey);
 			const observed = mergeJobRuns(page.items, previous?.observed ?? [], ...historyRuns()).map(
 				(run) => {
@@ -2215,6 +2255,52 @@ export function useJobRunLogsQuery(
 	});
 }
 
+const RUN_FOLLOW_RETRY_MS = 2000;
+/** Replace the view this long before its credential expires. */
+const RUN_FOLLOW_RENEW_MARGIN_MS = 60_000;
+
+/**
+ * The live view of a run that is executing, or null while its notebook server is not
+ * answering yet. The view embeds a short-lived credential, so it is never reused from cache.
+ */
+export function useJobRunFollowQuery(
+	projectId: string,
+	notebookId: string,
+	jobId: string,
+	runId: string,
+	enabled: boolean,
+) {
+	return useQuery({
+		queryKey: jobKeys.runFollow(projectId, notebookId, jobId, runId),
+		queryFn: async () => {
+			try {
+				return await apiData(
+					apiClient.POST('/api/v1/projects/{pid}/notebooks/{nid}/jobs/{jid}/runs/{rid}/follow', {
+						params: { path: { pid: projectId, nid: notebookId, jid: jobId, rid: runId } },
+					}),
+				);
+			} catch (error) {
+				if (isApiErrorCode(error, 'RUN_NOT_FOLLOWABLE')) return null;
+				throw error;
+			}
+		},
+		enabled,
+		gcTime: 0,
+		staleTime: Number.POSITIVE_INFINITY,
+		// A new view remounts the frame, so refetch only when the current one must be replaced.
+		refetchOnWindowFocus: false,
+		refetchOnReconnect: false,
+		refetchInterval: (query) => {
+			const view = query.state.data;
+			if (!view) return RUN_FOLLOW_RETRY_MS;
+			return Math.max(
+				Date.parse(view.expires_at) - Date.now() - RUN_FOLLOW_RENEW_MARGIN_MS,
+				RUN_FOLLOW_RETRY_MS,
+			);
+		},
+	});
+}
+
 // Sessions
 
 export function projectSessionsQueryOptions(projectId: string) {
@@ -2378,8 +2464,8 @@ export function useStopSession(
 ) {
 	const invalidate = useInvalidate();
 	return useApiMutation(
-		async (sessionId: string) => {
-			await stopSessionSafely(projectId, notebookId, sessionId).finally(() =>
+		async (target: StopTarget) => {
+			await stopSessionSafely(projectId, notebookId, target).finally(() =>
 				invalidate(sessionKeys.listByProject(projectId), sessionKeys.editor(projectId, notebookId)),
 			);
 		},
@@ -2388,15 +2474,19 @@ export function useStopSession(
 	);
 }
 
+export function getEditorSessionState(projectId: string, notebookId: string, signal?: AbortSignal) {
+	return apiData(
+		apiClient.GET('/api/v1/projects/{pid}/notebooks/{nid}/editor-session', {
+			params: { path: { pid: projectId, nid: notebookId } },
+			signal,
+		}),
+	);
+}
+
 export function editorSessionQueryOptions(projectId: string, notebookId: string) {
 	return queryOptions({
 		queryKey: sessionKeys.editor(projectId, notebookId),
-		queryFn: () =>
-			apiData(
-				apiClient.GET('/api/v1/projects/{pid}/notebooks/{nid}/editor-session', {
-					params: { path: { pid: projectId, nid: notebookId } },
-				}),
-			),
+		queryFn: ({ signal }) => getEditorSessionState(projectId, notebookId, signal),
 	});
 }
 

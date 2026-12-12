@@ -5,6 +5,7 @@ import type { Session } from '@/types';
 
 const retained = {
 	session_id: 'session',
+	can: { attach: true, stop: true },
 	status: 'running',
 	stop: {
 		id: 'prior',
@@ -88,12 +89,30 @@ describe('safe session stop decisions', () => {
 		},
 	);
 
+	it('ends recovery if stop permission was revoked before the session read', async () => {
+		const stop = vi.spyOn(apiClient, 'DELETE');
+		vi.spyOn(apiClient, 'GET').mockResolvedValue(
+			state({ ...retained, can: { ...retained.can, stop: false } }),
+		);
+		const decision = vi.fn();
+		await expect(
+			stopSessionSafely(
+				'p',
+				'n',
+				{ recoverSessionId: 's', signal: new AbortController().signal },
+				decision,
+			),
+		).rejects.toMatchObject({ code: 'FORBIDDEN' });
+		expect(stop).not.toHaveBeenCalled();
+		expect(decision).not.toHaveBeenCalled();
+	});
+
 	it('treats a missing session during reconciliation as stopped', async () => {
 		vi.spyOn(apiClient, 'DELETE').mockResolvedValue(success(202));
 		vi.spyOn(apiClient, 'GET').mockResolvedValue({
 			error: { success: false, error: { code: 'NOT_FOUND', message: 'Gone' } },
 			response: new Response(null, { status: 404 }),
-		} as never);
+		});
 		await expect(stopSessionSafely('p', 'n', 's')).resolves.toBeUndefined();
 	});
 	it('ends bounded pending polling without another mutation or a force decision', async () => {
@@ -134,7 +153,7 @@ describe('safe session stop decisions', () => {
 			.mockResolvedValueOnce({
 				error: { success: false, error: { code: 'SERVICE_UNAVAILABLE', message: 'Busy' } },
 				response: new Response(null, { status: 503 }),
-			} as never)
+			})
 			.mockResolvedValueOnce(
 				state({ ...retained, stop: { ...retained.stop!, outcome: 'stopped' } }),
 			);

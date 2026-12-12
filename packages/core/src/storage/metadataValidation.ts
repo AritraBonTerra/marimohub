@@ -1,3 +1,4 @@
+import { asRecord } from '../internal/validation';
 import { MetadataTransferError } from '../errors';
 import { WarmPoolRecordSchema } from '../services/runtime/WarmPoolStore';
 import { AppPoolSchema } from '../services/runtime/AppPoolRouter';
@@ -17,7 +18,10 @@ import { classifyMetadataKey, MAINTENANCE_LOCK_KEY_PATTERN } from './metadataKey
 import { CursorSchema } from '../services/catalog/retentionCursor';
 import { SnapshotExpiryCursorSchema } from '../services/catalog/MaintenanceService';
 import { LockRecordSchema } from '../services/catalog/MaintenanceLock';
-import { IdempotencyRecordSchema } from '../services/catalog/IdempotencyService';
+import {
+	IdempotencyPruneCursorSchema,
+	IdempotencyRecordSchema,
+} from '../services/catalog/IdempotencyService';
 import { OrphanMarkerSchema } from '../services/runtime/ReconciliationService';
 import { SandboxDiagnosticLeaseSchema } from '../services/runtime/SandboxDiagnosticLease';
 import { OAuthClientRecordSchema } from '../services/oauth/OAuthClientStore';
@@ -38,7 +42,7 @@ import {
 } from '../schema';
 import { paths } from '../paths';
 import { utcTimestamp } from '../stringFormats';
-import type { ProjectId, NotebookId } from '../ids';
+import { ProjectId, NotebookId } from '../ids';
 
 const additional: [RegExp, z.ZodType][] = [
 	[
@@ -46,6 +50,7 @@ const additional: [RegExp, z.ZodType][] = [
 		z.object({ integration_id: z.string().nullable(), claimed_at: utcTimestamp() }),
 	],
 	[/^_system\/(notebook-gc|notebook-purge|project-purge|job-prune)-cursor\.json$/, CursorSchema],
+	[/^_system\/idempotency-prune-cursor\.json$/, IdempotencyPruneCursorSchema],
 	[/\/prune-(runs|occurrences)\.json$/, CursorSchema],
 	[/^_system\/snapshot-expiry-cursor\.json$/, SnapshotExpiryCursorSchema],
 	[MAINTENANCE_LOCK_KEY_PATTERN, LockRecordSchema],
@@ -141,7 +146,7 @@ export async function auditMetadataReferences(bucket: Bucket): Promise<void> {
 			if (!object) throw new MetadataTransferError('Metadata changed during reference audit');
 			await validateMetadataRecord(object);
 			if (object.size > 0 && !item.key.startsWith('_system/job-deletions/')) {
-				const doc = await object.json<Record<string, unknown>>();
+				const doc = asRecord(await object.json()) ?? {};
 				const blocked =
 					(item.key.startsWith('_system/notebook-moves/') && doc.phase !== 'complete') ||
 					(/\/(?:object-uploads|uploads)\/[^/]+\.json$/.test(item.key) &&
@@ -243,7 +248,9 @@ export async function auditMetadataReferences(bucket: Bucket): Promise<void> {
 			if (match) {
 				const source = SourceSchema.parse(await object.json());
 				if (source.type !== 'local') continue;
-				const notebook = paths.project(match[1] as ProjectId).notebook(match[2] as NotebookId);
+				const notebook = paths
+					.project(ProjectId.parse(match[1]))
+					.notebook(NotebookId.parse(match[2]));
 				for (const entry of source.publication?.versions ?? [
 					{ version_id: source.current_version_id },
 				]) {

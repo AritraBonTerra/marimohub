@@ -1155,7 +1155,7 @@ export interface paths {
 		};
 		/**
 		 * Latest HTML snapshot of the notebook's outputs
-		 * @description Serves the newest version's HTML snapshot (captured best-effort at session teardown) raw — the static outputs shown to viewers under MARIMOHUB_VIEWER_MODE=static. `X-Marimohub-Version-Id` / `X-Marimohub-Captured-At` identify the snapshot. 404 with code `NO_HTML_SNAPSHOT` when no version has one.
+		 * @description Returns the latest available snapshot as HTML. The X-Marimohub-Version-Id and X-Marimohub-Captured-At headers identify its version and capture time. Returns `HTML_SNAPSHOTS_DISABLED` (403) when disabled and `NO_HTML_SNAPSHOT` (404) when no snapshot is available.
 		 */
 		get: operations['notebooks.html'];
 		put?: never;
@@ -1175,7 +1175,7 @@ export interface paths {
 		};
 		/**
 		 * One version's HTML snapshot of the notebook's outputs
-		 * @description Serves the HTML snapshot captured for this specific version, raw. 404 with code `NO_HTML_SNAPSHOT` when the version captured none.
+		 * @description Returns the requested version’s snapshot as HTML. Returns `HTML_SNAPSHOTS_DISABLED` (403) when disabled and `NO_HTML_SNAPSHOT` (404) when no snapshot is available.
 		 */
 		get: operations['notebooks.versions.html'];
 		put?: never;
@@ -1429,6 +1429,40 @@ export interface paths {
 		};
 		/** Search accessible projects and resources */
 		get: operations['search.query'];
+		put?: never;
+		post?: never;
+		delete?: never;
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
+	'/api/v1/projects/{pid}/conversations/{cid}/messages/{mid}/rating': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		get?: never;
+		/** Set or clear your rating on an assistant reply */
+		put: operations['conversations.rateMessage'];
+		post?: never;
+		delete?: never;
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
+	'/api/v1/projects/{pid}/conversations/{cid}/attachments/{fileId}': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		/** Read a private conversation attachment */
+		get: operations['conversations.attachment'];
 		put?: never;
 		post?: never;
 		delete?: never;
@@ -1793,6 +1827,44 @@ export interface paths {
 		patch?: never;
 		trace?: never;
 	};
+	'/api/v1/projects/{pid}/notebooks/{nid}/sessions/{sid}/publish-requests/{publish_request_id}': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		/** Read the proposed PR text, branch, and file changes */
+		get: operations['notebooks.publish-requests.get'];
+		put?: never;
+		post?: never;
+		/** Dismiss a publish request */
+		delete: operations['notebooks.publish-requests.dismiss'];
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
+	'/api/v1/projects/{pid}/notebooks/{nid}/sessions/{sid}/publish-requests/{publish_request_id}/confirm': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		get?: never;
+		put?: never;
+		/**
+		 * Publish the reviewed changes with your connected GitHub account
+		 * @description Confirmation reserves one publication attempt. A reviewer can retry or another authorized reviewer can take over after the attempt ends. Working notebooks save the reviewed changes before opening or returning their branch PR.
+		 */
+		post: operations['notebooks.publish-requests.confirm'];
+		delete?: never;
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
 	'/api/v1/projects/{pid}/notebooks/{nid}/sessions/{sid}/working-branch/saves': {
 		parameters: {
 			query?: never;
@@ -2150,7 +2222,7 @@ export interface paths {
 		put?: never;
 		/**
 		 * Cancel a run
-		 * @description Marks the run cancelled and destroys its sandbox when one exists. Runs are history and are never deleted individually.
+		 * @description Stops a run. Optional grace_seconds requests cooperative stopping for up to 300 seconds. Cancellation does not imply results were saved.
 		 */
 		post: operations['jobs.runs.cancel'];
 		delete?: never;
@@ -2173,6 +2245,26 @@ export interface paths {
 		get: operations['jobs.runs.html'];
 		put?: never;
 		post?: never;
+		delete?: never;
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
+	'/api/v1/projects/{pid}/notebooks/{nid}/jobs/{jid}/runs/{rid}/follow': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		get?: never;
+		put?: never;
+		/**
+		 * Open a live view of a running run
+		 * @description Returns an HTML page that renders a `live` run while it is `running`, for callers who can read the run output. The page embeds a short-lived credential: show it in a sandboxed frame, never as a document on this origin. Otherwise 409 with code `RUN_NOT_FOLLOWABLE`, also in the first seconds of a live run; retry while it is running.
+		 */
+		post: operations['jobs.runs.follow'];
 		delete?: never;
 		options?: never;
 		head?: never;
@@ -2311,6 +2403,23 @@ export interface paths {
 		head?: never;
 		/** Update an integration (manager only); a config change appends a version */
 		patch: operations['integrations.project.update'];
+		trace?: never;
+	};
+	'/api/v1/projects/{pid}/integrations/{iid}/inherited-settings': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		/** Read active inherited agent settings (project manager only) */
+		get: operations['integrations.project.inherited-settings'];
+		put?: never;
+		post?: never;
+		delete?: never;
+		options?: never;
+		head?: never;
+		patch?: never;
 		trace?: never;
 	};
 	'/api/v1/projects/{pid}/integrations/{iid}/versions': {
@@ -3129,9 +3238,11 @@ export interface components {
 					| 'BAD_REQUEST'
 					| 'PRECONDITION_FAILED'
 					| 'NOT_FOUND'
+					| 'HTML_SNAPSHOTS_DISABLED'
 					| 'CONFLICT'
 					| 'APP_ASSIGNMENT_EXPIRED'
 					| 'PREVIEW_NOT_READY'
+					| 'RUN_NOT_FOLLOWABLE'
 					| 'PROPOSAL_RETRY_REQUIRED'
 					| 'IMPORT_RESTART_REQUIRED'
 					| 'EDIT_SESSION_OWNED'
@@ -3318,6 +3429,7 @@ export interface components {
 			};
 			chat: {
 				available: boolean;
+				feedback?: boolean;
 			};
 			data_browser: {
 				available: boolean;
@@ -4363,6 +4475,7 @@ export interface components {
 				marimo_version?: string;
 			};
 			base_image?: string;
+			app_base_image?: string;
 			compute_profile?: string;
 			app_compute_profile?: string;
 			security_labels?: components['schemas']['SecurityLabels'];
@@ -4861,6 +4974,8 @@ export interface components {
 			mode: 'edit' | 'app';
 			/** @description Version used to provision the session. Working-branch saves preserve this launch provenance. */
 			source_version_id?: string;
+			/** Format: uuid */
+			pending_publish_request_id?: string;
 			/** @description Latest source version acknowledged by a working-branch save. Omitted for app-only access and preview sessions. */
 			working_branch_version_id?: string;
 			/** @description Current head version of the notebook source. Sent only in heartbeat responses for running or starting app sessions. Omitted for app users, credentials without project.read, preview runtimes, and edit sessions. Start, get, and list responses never include it. */
@@ -5051,6 +5166,8 @@ export interface components {
 				};
 			} | null;
 			can_take_over: boolean;
+			/** @description The claimed editor with an unfinished stop the caller is authorized to recover. */
+			recoverable_session_id?: string;
 			transfer?: {
 				/** @enum {string} */
 				status: 'requested' | 'draining' | 'ready';
@@ -5141,7 +5258,7 @@ export interface components {
 			/** @description Allow authorized consumers to trigger this job. Scoped credentials also need job.trigger and source access. Defaults to false. */
 			consumer_execution?: boolean;
 			/**
-			 * @description Defaults to private (triggerer and editors). Shared exposes run identity, status, triggerer, timestamps, tags and completed parameters to other authorized app users and viewers. Active inputs and diagnostics remain private. Disabling sharing restricts future reads; viewed data cannot be recalled.
+			 * @description Defaults to private (triggerer and editors). Shared exposes run identity, status, triggerer, timestamps, tags, metadata and completed parameters to other authorized app users and viewers. Active inputs and diagnostics remain private. Disabling sharing restricts future reads; viewed data cannot be recalled.
 			 * @enum {string}
 			 */
 			consumer_history?: 'private' | 'shared';
@@ -5199,7 +5316,7 @@ export interface components {
 			/** @description Allow authorized consumers to trigger this job. Scoped credentials also need job.trigger and source access. Defaults to false. */
 			consumer_execution?: boolean;
 			/**
-			 * @description Defaults to private (triggerer and editors). Shared exposes run identity, status, triggerer, timestamps, tags and completed parameters to other authorized app users and viewers. Active inputs and diagnostics remain private. Disabling sharing restricts future reads; viewed data cannot be recalled.
+			 * @description Defaults to private (triggerer and editors). Shared exposes run identity, status, triggerer, timestamps, tags, metadata and completed parameters to other authorized app users and viewers. Active inputs and diagnostics remain private. Disabling sharing restricts future reads; viewed data cannot be recalled.
 			 * @enum {string}
 			 */
 			consumer_history?: 'private' | 'shared';
@@ -5225,7 +5342,7 @@ export interface components {
 			/** @description Allow authorized consumers to trigger this job. Scoped credentials also need job.trigger and source access. Defaults to false. */
 			consumer_execution?: boolean;
 			/**
-			 * @description Defaults to private (triggerer and editors). Shared exposes run identity, status, triggerer, timestamps, tags and completed parameters to other authorized app users and viewers. Active inputs and diagnostics remain private. Disabling sharing restricts future reads; viewed data cannot be recalled.
+			 * @description Defaults to private (triggerer and editors). Shared exposes run identity, status, triggerer, timestamps, tags, metadata and completed parameters to other authorized app users and viewers. Active inputs and diagnostics remain private. Disabling sharing restricts future reads; viewed data cannot be recalled.
 			 * @enum {string}
 			 */
 			consumer_history?: 'private' | 'shared';
@@ -5262,6 +5379,18 @@ export interface components {
 			} | null;
 		};
 		JobRun: {
+			metadata?: {
+				[key: string]: string | number | boolean;
+			};
+			stop_request?: {
+				/** Format: date-time */
+				requested_at: string;
+				/** Format: date-time */
+				deadline_at: string;
+				requested_by: string;
+				/** Format: date-time */
+				acknowledged_at?: string;
+			};
 			tags?: {
 				[key: string]: string;
 			};
@@ -5321,7 +5450,7 @@ export interface components {
 			 * @description Present after provisioning establishes the watchdog deadline.
 			 */
 			deadline_at?: string;
-			/** @description Process exit code when the export command reported one. */
+			/** @description Process exit code when the run command reported one. */
 			exit_code?: number;
 			/** @description Sanitized failure detail, present on failed, timed-out, or skipped runs. */
 			error?: {
@@ -5334,8 +5463,13 @@ export interface components {
 				logs_bytes?: number;
 			};
 			cancelled_by?: string;
+			/** @description True when the run executes under a marimo server in its sandbox. `jobs.runs.follow` returns a live view of such a run while it is running. */
+			live?: boolean;
 		};
 		JobRunTriggerBody: {
+			metadata?: {
+				[key: string]: string | number | boolean;
+			};
 			/**
 			 * @description Immutable submission tags. Exact-match history filters use these values; tags never grant access.
 			 * @example {
@@ -5351,6 +5485,15 @@ export interface components {
 		JobRunPage: {
 			items: components['schemas']['JobRun'][];
 			next_cursor: string | null;
+		};
+		JobRunFollowView: {
+			/** @description The live view document. */
+			html: string;
+			/**
+			 * Format: date-time
+			 * @description When the embedded credential expires. Request a new view before then.
+			 */
+			expires_at: string;
 		};
 		ProjectRunPage: {
 			items: components['schemas']['JobRun'][];
@@ -5379,6 +5522,10 @@ export interface components {
 					widget?: 'text' | 'password' | 'textarea' | 'select' | 'toggle' | 'number' | 'kv-pairs';
 					placeholder?: string;
 					file_accept?: string[];
+					/** @enum {string} */
+					code_language?: 'json' | 'toml';
+					/** @enum {string} */
+					code_schema?: 'opencode' | 'claude-settings';
 					group?: string;
 					order?: number;
 					advanced?: boolean;
@@ -5490,6 +5637,7 @@ export interface components {
 		};
 		IntegrationBrowseCapability: {
 			surfaces: {
+				personal_sign_in?: boolean;
 				tables?: {
 					available: boolean;
 					preview: boolean;
@@ -11987,8 +12135,13 @@ export interface operations {
 						python_version?: string;
 						marimo_version?: string;
 					};
-					/** @example ghcr.io/orgname/marimo-gpu:latest */
+					/** @example image-a:v1 */
 					base_image?: string;
+					/**
+					 * @description App session image. Inherits the resolved notebook base image when omitted on creation or cleared.
+					 * @example image-b:v1
+					 */
+					app_base_image?: string;
 					/** @example large */
 					compute_profile?: string;
 					/** @example large */
@@ -12206,8 +12359,13 @@ export interface operations {
 					entry_notebook: string;
 					/** @example Revenue Analysis */
 					title: string;
-					/** @example ghcr.io/orgname/marimo-gpu:latest */
+					/** @example image-a:v1 */
 					base_image?: string;
+					/**
+					 * @description App session image. Inherits the resolved notebook base image when omitted on creation or cleared.
+					 * @example image-b:v1
+					 */
+					app_base_image?: string;
 					/** @example large */
 					compute_profile?: string;
 				};
@@ -12452,6 +12610,11 @@ export interface operations {
 						marimo_version?: string;
 					};
 					base_image?: string;
+					/**
+					 * @description App session image. Inherits the resolved notebook base image when omitted on creation or cleared.
+					 * @example image-b:v1
+					 */
+					app_base_image?: string;
 					/** @example large */
 					compute_profile?: string;
 					/** @example large */
@@ -13272,6 +13435,11 @@ export interface operations {
 					/** @example Add regional breakdown */
 					message?: string;
 					base_image?: string | null;
+					/**
+					 * @description App session image. Inherits the resolved notebook base image when omitted on creation or cleared.
+					 * @example image-b:v1
+					 */
+					app_base_image?: string | null;
 					compute_profile?: string | null;
 					/** @example large */
 					app_compute_profile?: string | null;
@@ -16124,6 +16292,149 @@ export interface operations {
 			};
 		};
 	};
+	'conversations.rateMessage': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path: {
+				pid: string;
+				cid: string;
+				mid: string;
+			};
+			cookie?: never;
+		};
+		requestBody: {
+			content: {
+				'application/json': {
+					/** @enum {string|null} */
+					rating: 'up' | 'down' | null;
+				};
+			};
+		};
+		responses: {
+			/** @description Saved rating */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: true;
+						data: {
+							/** @enum {string|null} */
+							rating: 'up' | 'down' | null;
+						};
+					};
+				};
+			};
+			/** @description Bad request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Authentication required */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Access forbidden */
+			403: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Not found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Validation error */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+		};
+	};
+	'conversations.attachment': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path: {
+				pid: string;
+				cid: string;
+				fileId: string;
+			};
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description Attachment bytes */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/octet-stream': string;
+				};
+			};
+			/** @description Authentication required */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Access forbidden */
+			403: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Not found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+		};
+	};
 	'conversations.list': {
 		parameters: {
 			query?: never;
@@ -16244,6 +16555,24 @@ export interface operations {
 									/** @enum {string} */
 									role: 'user' | 'assistant';
 									metadata: {
+										/** @enum {string} */
+										rating?: 'up' | 'down';
+										attachments?: {
+											name: string;
+											/** @enum {string} */
+											mediaType:
+												| 'image/png'
+												| 'image/jpeg'
+												| 'image/webp'
+												| 'text/csv'
+												| 'application/json'
+												| 'application/vnd.apache.parquet'
+												| 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+												| 'application/vnd.ms-excel';
+											/** Format: uuid */
+											id: string;
+											size: number;
+										}[];
 										/** Format: date-time */
 										created_at: string;
 									};
@@ -16438,6 +16767,24 @@ export interface operations {
 									/** @enum {string} */
 									role: 'user' | 'assistant';
 									metadata: {
+										/** @enum {string} */
+										rating?: 'up' | 'down';
+										attachments?: {
+											name: string;
+											/** @enum {string} */
+											mediaType:
+												| 'image/png'
+												| 'image/jpeg'
+												| 'image/webp'
+												| 'text/csv'
+												| 'application/json'
+												| 'application/vnd.apache.parquet'
+												| 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+												| 'application/vnd.ms-excel';
+											/** Format: uuid */
+											id: string;
+											size: number;
+										}[];
 										/** Format: date-time */
 										created_at: string;
 									};
@@ -16705,6 +17052,24 @@ export interface operations {
 									/** @enum {string} */
 									role: 'user' | 'assistant';
 									metadata: {
+										/** @enum {string} */
+										rating?: 'up' | 'down';
+										attachments?: {
+											name: string;
+											/** @enum {string} */
+											mediaType:
+												| 'image/png'
+												| 'image/jpeg'
+												| 'image/webp'
+												| 'text/csv'
+												| 'application/json'
+												| 'application/vnd.apache.parquet'
+												| 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+												| 'application/vnd.ms-excel';
+											/** Format: uuid */
+											id: string;
+											size: number;
+										}[];
 										/** Format: date-time */
 										created_at: string;
 									};
@@ -16876,6 +17241,20 @@ export interface operations {
 		requestBody: {
 			content: {
 				'application/json': {
+					attachments?: {
+						name: string;
+						/** @enum {string} */
+						mediaType:
+							| 'image/png'
+							| 'image/jpeg'
+							| 'image/webp'
+							| 'text/csv'
+							| 'application/json'
+							| 'application/vnd.apache.parquet'
+							| 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+							| 'application/vnd.ms-excel';
+						data: string;
+					}[];
 					content: string;
 				};
 			};
@@ -16905,6 +17284,24 @@ export interface operations {
 									/** @enum {string} */
 									role: 'user' | 'assistant';
 									metadata: {
+										/** @enum {string} */
+										rating?: 'up' | 'down';
+										attachments?: {
+											name: string;
+											/** @enum {string} */
+											mediaType:
+												| 'image/png'
+												| 'image/jpeg'
+												| 'image/webp'
+												| 'text/csv'
+												| 'application/json'
+												| 'application/vnd.apache.parquet'
+												| 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+												| 'application/vnd.ms-excel';
+											/** Format: uuid */
+											id: string;
+											size: number;
+										}[];
 										/** Format: date-time */
 										created_at: string;
 									};
@@ -17105,6 +17502,24 @@ export interface operations {
 									/** @enum {string} */
 									role: 'user' | 'assistant';
 									metadata: {
+										/** @enum {string} */
+										rating?: 'up' | 'down';
+										attachments?: {
+											name: string;
+											/** @enum {string} */
+											mediaType:
+												| 'image/png'
+												| 'image/jpeg'
+												| 'image/webp'
+												| 'text/csv'
+												| 'application/json'
+												| 'application/vnd.apache.parquet'
+												| 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+												| 'application/vnd.ms-excel';
+											/** Format: uuid */
+											id: string;
+											size: number;
+										}[];
 										/** Format: date-time */
 										created_at: string;
 									};
@@ -17334,6 +17749,20 @@ export interface operations {
 			content: {
 				'application/json':
 					| {
+							attachments?: {
+								name: string;
+								/** @enum {string} */
+								mediaType:
+									| 'image/png'
+									| 'image/jpeg'
+									| 'image/webp'
+									| 'text/csv'
+									| 'application/json'
+									| 'application/vnd.apache.parquet'
+									| 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+									| 'application/vnd.ms-excel';
+								data: string;
+							}[];
 							content: string;
 							/** @enum {boolean} */
 							resume?: false;
@@ -17514,6 +17943,24 @@ export interface operations {
 									/** @enum {string} */
 									role: 'user' | 'assistant';
 									metadata: {
+										/** @enum {string} */
+										rating?: 'up' | 'down';
+										attachments?: {
+											name: string;
+											/** @enum {string} */
+											mediaType:
+												| 'image/png'
+												| 'image/jpeg'
+												| 'image/webp'
+												| 'text/csv'
+												| 'application/json'
+												| 'application/vnd.apache.parquet'
+												| 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+												| 'application/vnd.ms-excel';
+											/** Format: uuid */
+											id: string;
+											size: number;
+										}[];
 										/** Format: date-time */
 										created_at: string;
 									};
@@ -19146,6 +19593,368 @@ export interface operations {
 						/** @enum {boolean} */
 						success: true;
 						data: components['schemas']['OpenNotebookChangeRequestResult'];
+					};
+				};
+			};
+			/** @description Bad request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Authentication required */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Access forbidden */
+			403: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Not found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Request body too large */
+			413: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Validation error */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Internal server error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Service unavailable */
+			503: {
+				headers: {
+					/** @description Seconds to wait before retrying. */
+					'Retry-After': string;
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+		};
+	};
+	'notebooks.publish-requests.get': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path: {
+				pid: string;
+				nid: string;
+				sid: string;
+				publish_request_id: string;
+			};
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description Reviewed changes */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: true;
+						data:
+							| {
+									/** @enum {string} */
+									state: 'published';
+									/** Format: uri */
+									pull_request_url: string;
+							  }
+							| {
+									/** @enum {string} */
+									state: 'pending' | 'confirmed';
+									title: string;
+									body: string;
+									repo: string;
+									base_branch: string;
+									head_branch: string;
+									baseline_commit: string;
+									working_branch: boolean;
+									files: {
+										path: string;
+										/** @enum {string} */
+										operation: 'add' | 'modify' | 'delete';
+										before: string | null;
+										after: string | null;
+										sha256?: string;
+									}[];
+							  };
+					};
+				};
+			};
+			/** @description Bad request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Authentication required */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Access forbidden */
+			403: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Not found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Request body too large */
+			413: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Validation error */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Internal server error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Service unavailable */
+			503: {
+				headers: {
+					/** @description Seconds to wait before retrying. */
+					'Retry-After': string;
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+		};
+	};
+	'notebooks.publish-requests.dismiss': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path: {
+				pid: string;
+				nid: string;
+				sid: string;
+				publish_request_id: string;
+			};
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description Dismissed */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: true;
+						data: Record<string, never>;
+					};
+				};
+			};
+			/** @description Authentication required */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Access forbidden */
+			403: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Not found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Conflict */
+			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Request body too large */
+			413: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Validation error */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Internal server error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Service unavailable */
+			503: {
+				headers: {
+					/** @description Seconds to wait before retrying. */
+					'Retry-After': string;
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+		};
+	};
+	'notebooks.publish-requests.confirm': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path: {
+				pid: string;
+				nid: string;
+				sid: string;
+				publish_request_id: string;
+			};
+			cookie?: never;
+		};
+		requestBody: {
+			content: {
+				'application/json': {
+					title: string;
+					body: string;
+				};
+			};
+		};
+		responses: {
+			/** @description Published pull request */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: true;
+						data: {
+							/** Format: uri */
+							pull_request_url: string;
+						};
 					};
 				};
 			};
@@ -21985,9 +22794,15 @@ export interface operations {
 			};
 			cookie?: never;
 		};
-		requestBody?: never;
+		requestBody?: {
+			content: {
+				'application/json': {
+					grace_seconds?: number;
+				};
+			};
+		};
 		responses: {
-			/** @description Run cancelled (or already terminal) */
+			/** @description Stop requested, cancelled, or already terminal */
 			200: {
 				headers: {
 					[name: string]: unknown;
@@ -22110,6 +22925,109 @@ export interface operations {
 			};
 			/** @description Not found */
 			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Request body too large */
+			413: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Validation error */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Internal server error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Service unavailable */
+			503: {
+				headers: {
+					/** @description Seconds to wait before retrying. */
+					'Retry-After': string;
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+		};
+	};
+	'jobs.runs.follow': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path: {
+				pid: string;
+				nid: string;
+				jid: string;
+				rid: string;
+			};
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description Live view */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: true;
+						data: components['schemas']['JobRunFollowView'];
+					};
+				};
+			};
+			/** @description Authentication required */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Access forbidden */
+			403: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Not found */
+			404: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Conflict */
+			409: {
 				headers: {
 					[name: string]: unknown;
 				};
@@ -23208,6 +24126,115 @@ export interface operations {
 			};
 			/** @description Precondition failed (If-Match did not match the current version) */
 			412: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Request body too large */
+			413: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Validation error */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Internal server error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Service unavailable */
+			503: {
+				headers: {
+					/** @description Seconds to wait before retrying. */
+					'Retry-After': string;
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+		};
+	};
+	'integrations.project.inherited-settings': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path: {
+				pid: string;
+				iid: string;
+			};
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description Inherited settings */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: true;
+						data:
+							| {
+									/** @enum {string} */
+									kind: 'agent_context';
+									instructions?: string;
+									skills?: {
+										name: string;
+										content: string;
+									}[];
+							  }
+							| {
+									/** @enum {string} */
+									kind: 'mcp_server';
+									allowed_tools?: {
+										name: string;
+									}[];
+									send_user_identity?: boolean;
+							  };
+					};
+				};
+			};
+			/** @description Authentication required */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Access forbidden */
+			403: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Not found */
+			404: {
 				headers: {
 					[name: string]: unknown;
 				};
@@ -28331,6 +29358,8 @@ export interface operations {
 						success: true;
 						data: {
 							enabled: boolean;
+							/** @enum {string} */
+							user_token_delivery: 'off' | 'endpoint';
 							account: {
 								login: string;
 								account_id: string;

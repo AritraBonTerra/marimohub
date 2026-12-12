@@ -389,6 +389,16 @@ describe('Cloudflare Worker isolate reuse', () => {
 });
 
 describe('Cloudflare Worker configuration', () => {
+	it('honors the HTML snapshot opt-out', () => {
+		const deps = buildDeps(new Request('https://hub.example.com'), {
+			AUTH_MODE: 'dev',
+			NOTEBOOKS_BUCKET: {},
+			SANDBOX: {},
+			MARIMOHUB_HTML_SNAPSHOTS: 'False',
+		} as unknown as Env);
+		expect(deps.services.notebooks.htmlSnapshots).toBe(false);
+	});
+
 	it('supports disabling automatic thumbnails while keeping uploads available', () => {
 		const deps = buildDeps(new Request('https://hub.example.com'), {
 			AUTH_MODE: 'dev',
@@ -439,7 +449,7 @@ describe('Cloudflare Worker configuration', () => {
 				...baseEnv,
 				MARIMOHUB_THEME_NAME: 'Research Hub',
 				MARIMOHUB_THEME_PRIMARY_COLOR: '#2563eb',
-			} as Env,
+			},
 			makeContext(),
 		);
 		expect(response.status).toBe(200);
@@ -496,7 +506,7 @@ describe('Cloudflare Worker configuration', () => {
 			...baseEnv,
 			MARIMOHUB_THEME_NOTEBOOK_CSS: '/brand.css',
 			MARIMOHUB_APP_BASE_URL: ' https://hub.example.com/team/ ',
-		} as Env);
+		});
 		expect(deps.theme?.notebook_css).toBe('/brand.css');
 		expect(deps.sandbox.appBaseUrl).toBe('https://hub.example.com/team/');
 	});
@@ -507,7 +517,7 @@ describe('Cloudflare Worker configuration', () => {
 	])('rejects invalid theme configuration at the Worker request boundary: %j', async (theme) => {
 		const response = await worker.fetch(
 			new Request('https://hub.example.com/api/v1/theme'),
-			{ ...baseEnv, ...theme } as Env,
+			{ ...baseEnv, ...theme },
 			makeContext(),
 		);
 		expect(response.status).toBe(500);
@@ -532,7 +542,7 @@ describe('Cloudflare Worker configuration', () => {
 		const deps = buildDeps(new Request('https://hub.example.com'), {
 			...baseEnv,
 			MARIMOHUB_SANDBOX_AUTH: raw,
-		} as unknown as Env);
+		});
 		expect(deps.sandbox.auth).toBe(expected);
 	});
 
@@ -541,7 +551,7 @@ describe('Cloudflare Worker configuration', () => {
 		async (raw) => {
 			const response = await worker.fetch(
 				new Request('https://hub.example.com/api/v1/capabilities'),
-				{ ...baseEnv, MARIMOHUB_SANDBOX_AUTH: raw } as unknown as Env,
+				{ ...baseEnv, MARIMOHUB_SANDBOX_AUTH: raw },
 				makeContext(),
 			);
 			expect(response.status).toBe(500);
@@ -559,19 +569,18 @@ describe('Cloudflare Worker configuration', () => {
 		const deps = buildDeps(new Request('https://hub.example.com'), {
 			...baseEnv,
 			MARIMOHUB_SUPER_ADMINS: 'admin@example.com, user-1 ,',
-		} as unknown as Env);
+		});
 		expect(deps.policy.superAdmins).toEqual(['admin@example.com', 'user-1']);
 	});
 
 	it('leaves superAdmins undefined when MARIMOHUB_SUPER_ADMINS is unset', () => {
-		const deps = buildDeps(new Request('https://hub.example.com'), baseEnv as unknown as Env);
+		const deps = buildDeps(new Request('https://hub.example.com'), baseEnv);
 		expect(deps.policy.superAdmins).toBeUndefined();
 	});
 
 	it('defaults and canonicalizes editor sandbox sharing', () => {
 		expect(
-			buildDeps(new Request('https://hub.example.com'), baseEnv as unknown as Env).policy
-				.editorSandboxSharing,
+			buildDeps(new Request('https://hub.example.com'), baseEnv).policy.editorSandboxSharing,
 		).toBe('shared');
 		expect(
 			buildDeps(new Request('https://hub.example.com'), {
@@ -749,7 +758,7 @@ describe('Cloudflare Worker sandbox-host isolation guard', () => {
 				buildDeps(new Request('https://hub.example.com/'), {
 					...baseEnv,
 					SANDBOX_HOSTNAME: hostname,
-				} as unknown as Env),
+				}),
 			).not.toThrow();
 		},
 	);
@@ -759,7 +768,7 @@ describe('Cloudflare Worker sandbox-host isolation guard', () => {
 			buildDeps(new Request('https://hub.example.com/'), {
 				...baseEnv,
 				SANDBOX_HOSTNAME: 'Hub.Example.Com',
-			} as unknown as Env),
+			}),
 		).toThrow(/shares an origin/);
 	});
 
@@ -768,7 +777,7 @@ describe('Cloudflare Worker sandbox-host isolation guard', () => {
 			buildDeps(new Request('https://hub.example.com/'), {
 				...baseEnv,
 				SANDBOX_HOSTNAME: ' hub.example.com ',
-			} as unknown as Env),
+			}),
 		).toThrow(/shares an origin/);
 	});
 });
