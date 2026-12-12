@@ -2,7 +2,7 @@ import type { ApiDeps } from './context';
 // `logEvent` lives in core (next to the OTEL logs bridge it mirrors into) so
 // core services and adapters can emit the same wide events; re-exported here
 // for the API's existing call sites.
-import { deferOrAwait, logEvent } from '@marimo-hub/core';
+import { deferOrAwait, logEvent, StoredObjectError } from '@marimo-hub/core';
 import { withInlineFallback } from './backgroundWork';
 
 export { logEvent };
@@ -36,11 +36,31 @@ export function errorMetadata(err: unknown): Record<string, string | number> {
  * while staying free-form-text-safe (a fetch error's message can quote the
  * requested URL, which may carry a routing token in its path).
  */
-export function errorMetadataChain(err: unknown, depth = 3): Record<string, unknown> {
+export function errorMetadataChain(
+	err: unknown,
+	depth = 3,
+	diagnostics: 'minimal' | 'public' = 'minimal',
+): Record<string, unknown> {
 	const out: Record<string, unknown> = errorMetadata(err);
+	if (diagnostics === 'public' && err instanceof Error) {
+		// V8 prefixes the frames with the entire message, which can span multiple lines.
+		const header = err.message ? `${err.name}: ${err.message}` : err.name;
+		if (err.stack?.startsWith(`${header}\n`)) {
+			out.stack = err.stack
+				.slice(header.length + 1)
+				.split('\n')
+				.filter((line) => /^\s+at /.test(line))
+				.join('\n');
+		}
+		if (err instanceof StoredObjectError) {
+			out.object = err.object;
+			out.reason = err.reason;
+			out.issues = err.issues?.map(({ path, code }) => ({ path, code }));
+		}
+	}
 	const cause = err instanceof Error ? (err as Error & { cause?: unknown }).cause : undefined;
 	if (cause !== undefined && cause !== null && depth > 0) {
-		out.cause = errorMetadataChain(cause, depth - 1);
+		out.cause = errorMetadataChain(cause, depth - 1, diagnostics);
 	}
 	return out;
 }

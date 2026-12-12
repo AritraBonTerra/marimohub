@@ -31,7 +31,12 @@ describe('Admin routes', () => {
 
 	it('rejects unauthenticated requests with 401', async () => {
 		const app = createApi(makeTestDeps(bucket));
-		for (const path of ['/api/v1/admin/users', '/api/v1/admin/config', '/api/v1/admin/runtime']) {
+		for (const path of [
+			'/api/v1/admin/users',
+			'/api/v1/admin/config',
+			'/api/v1/admin/runtime',
+			'/api/v1/admin/runtime/public-pools',
+		]) {
 			await expectError(await app.request(path), 401, 'UNAUTHORIZED');
 		}
 		await expectError(
@@ -62,6 +67,7 @@ describe('Admin routes', () => {
 		await expectError(await request('GET', '/admin/users'), 403, 'FORBIDDEN');
 		await expectError(await request('GET', '/admin/config'), 403, 'FORBIDDEN');
 		await expectError(await request('GET', '/admin/runtime'), 403, 'FORBIDDEN');
+		await expectError(await request('GET', '/admin/runtime/public-pools'), 403, 'FORBIDDEN');
 		await expectError(
 			await request('PUT', `/admin/users/${uid('target')}/suspension`),
 			403,
@@ -88,6 +94,7 @@ describe('Admin routes', () => {
 			'/api/v1/admin/users',
 			'/api/v1/admin/config',
 			'/api/v1/admin/runtime',
+			'/api/v1/admin/runtime/public-pools',
 			`/api/v1/admin/users/${uid('target')}/suspension`,
 			'/api/v1/admin/debug/sandbox-startup',
 			'/api/v1/admin/runtime/projects/proj-aaaaaaaaaaaaaaaa/sessions/sess-aaaaaaaaaaaaaaaa/reclaim',

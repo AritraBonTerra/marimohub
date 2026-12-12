@@ -63,6 +63,7 @@ export class AppPoolService {
 		private readonly metrics: Metrics = noopMetrics,
 		private readonly now: () => number = Date.now,
 		namespace: AppPoolNamespace = 'authenticated',
+		private readonly requestId?: string,
 	) {
 		this.namespace = namespace;
 		this.store = new AppPoolStore(bucket, metrics, namespace);
@@ -102,7 +103,7 @@ export class AppPoolService {
 			pool: AppPool;
 			decision: T | { kind: 'busy' };
 		},
-	): Promise<T & { session?: Session; newGeneration?: string }> {
+	): Promise<T & { firstMember: boolean; session?: Session; newGeneration?: string }> {
 		const { known, ...observations } = await this.observePool(input.projectId, input.notebookId);
 		const reconciled = structuredClone(known?.value ?? emptyAppPool());
 		this.reconcileMembers(reconciled, observations);
@@ -130,7 +131,7 @@ export class AppPoolService {
 			operation_token: crypto.randomUUID(),
 			operation_expires_at: now + input.startupMs,
 		};
-		const { decision, newGeneration } = await this.store.mutateBatched(
+		const { decision, newGeneration, firstMember } = await this.store.mutateBatched(
 			input.projectId,
 			input.notebookId,
 			async (pool) => {
@@ -144,6 +145,9 @@ export class AppPoolService {
 					pool: routed.pool,
 					value: {
 						decision: routed.decision,
+						firstMember:
+							routed.decision.kind === 'reserve' &&
+							pool.members.every((member) => member.state === 'retiring'),
 						newGeneration:
 							assignment &&
 							!pool.assignments.some(
@@ -198,13 +202,14 @@ export class AppPoolService {
 		logEvent({
 			level: 'info',
 			event: 'app_pool_admission',
+			request_id: this.requestId,
 			project_id: input.projectId,
 			notebook_id: input.notebookId,
 			operation,
 			decision: decision.kind,
 		});
 		if (decision.kind === 'busy') throw new ResourceExhaustedError('App is busy. Retry shortly.');
-		return { ...decision, newGeneration, session: await sessionRead };
+		return { ...decision, firstMember, newGeneration, session: await sessionRead };
 	}
 
 	private async assertCommittedVersion(
@@ -271,6 +276,7 @@ export class AppPoolService {
 		logEvent({
 			level: 'info',
 			event: 'app_pool_provisioned',
+			request_id: this.requestId,
 			project_id: projectId,
 			notebook_id: notebookId,
 			session_id: sessionId,

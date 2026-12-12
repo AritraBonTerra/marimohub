@@ -7,6 +7,7 @@ import {
 	SessionId,
 	UnavailableError,
 	RuntimeInspectionSchema,
+	AppPoolStore,
 	DEFAULT_APP_POOL_POLICY,
 	createSandboxId,
 	DEFAULT_SANDBOX_STARTUP_TIMEOUT_MS,
@@ -455,6 +456,57 @@ const RuntimeDashboardSchema = RuntimeInspectionSchema.extend({
 	}),
 }).openapi('RuntimeDashboard');
 
+const publicPoolNamespaces = ['public', 'public-integrations'] as const;
+const inspectPublicPools = createRoute({
+	method: 'get',
+	path: '/admin/runtime/public-pools',
+	operationId: 'admin.runtime.publicPools',
+	tags: ['Admin'],
+	summary: 'Inspect public app pools',
+	description:
+		'Read-only snapshot of recorded public pool members, assignments and visit leases. Scans one page of up to 250 records across both namespaces. Empty deletion markers count toward the limit and are omitted. Pass next_cursor as cursor to continue. The incomplete flag indicates truncation or an unreadable record. Requires a super-admin browser session.',
+	security: SESSION_ONLY_SECURITY,
+	request: {
+		query: z.object({
+			cursor: z
+				.string()
+				.describe('Continuation cursor from the previous page (1–1024 characters).')
+				.optional(),
+		}),
+	},
+	responses: {
+		200: jsonContent(
+			z.object({
+				success: z.literal(true),
+				data: z.object({
+					incomplete: z.boolean(),
+					next_cursor: z.string().nullable(),
+					pools: z.array(
+						z.object({
+							namespace: z.enum(publicPoolNamespaces),
+							project_id: z.string(),
+							notebook_id: z.string(),
+							deleted: z.boolean(),
+							members: z.array(
+								z.object({
+									session_id: z.string(),
+									state: z.enum(['starting', 'ready', 'draining', 'retiring']),
+									integrated: z.boolean(),
+								}),
+							),
+							assignments: z.number().int().nonnegative(),
+							visits: z.number().int().nonnegative(),
+						}),
+					),
+				}),
+			}),
+			'Public pool snapshot',
+		),
+		...commonErrors(),
+		...errorResponses(400),
+	},
+});
+
 const inspectRuntime = createRoute({
 	method: 'get',
 	path: '/admin/runtime',
@@ -591,6 +643,44 @@ app.openapi(reclaimRuntimeSession, async (c) => {
 	}
 	if (!outcome.reclaimed) throw reclaimBlockedError(outcome.reason);
 	return c.json({ success: true, data: { reclaimed: true, saved: outcome.saved } }, 200);
+});
+
+app.openapi(inspectPublicPools, async (c) => {
+	const deps = c.get('deps');
+	assertSessionAuthenticated(c, 'inspect public app pools');
+	await assertSuperAdmin(c.get('user'), deps);
+	c.header('Cache-Control', 'no-store');
+	const { cursor } = c.req.valid('query');
+	if (cursor !== undefined && (cursor.length === 0 || cursor.length > 1024))
+		throw new BadRequestError('Invalid cursor');
+	const { scans, incomplete, next_cursor } = await AppPoolStore.inspectPublic(deps.bucket, cursor);
+	const pools = scans.flatMap(({ namespace, entries }) =>
+		entries.flatMap(({ project_id, notebook_id, pool }) => {
+			if (
+				!pool ||
+				(pool.deleted_at !== undefined &&
+					pool.members.length === 0 &&
+					pool.assignments.length === 0)
+			)
+				return [];
+			return [
+				{
+					project_id,
+					notebook_id,
+					namespace,
+					deleted: pool.deleted_at !== undefined,
+					members: pool.members.map(({ session_id, state, integrated }) => ({
+						session_id,
+						state,
+						integrated: namespace === 'public-integrations' || !!integrated,
+					})),
+					assignments: pool.assignments.length,
+					visits: pool.assignments.reduce((sum, assignment) => sum + assignment.visits.length, 0),
+				},
+			];
+		}),
+	);
+	return c.json({ success: true as const, data: { incomplete, next_cursor, pools } }, 200);
 });
 
 app.openapi(inspectRuntime, async (c) => {

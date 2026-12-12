@@ -665,6 +665,48 @@ paths:
       responses:
         '204':
           description: Stored.
+  /projects/{pid}/notebooks/{nid}/deep-link-candidates.json:
+    summary: Notebook-local registration candidates, checked against the
+      authoritative slug mappings.
+    parameters:
+      - name: pid
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: nid
+        in: path
+        required: true
+        schema:
+          type: string
+    x-mutability: cas
+    x-owner: DeepLinkService
+    get:
+      operationId: read_projects_notebooks_deep_link_candidates_json
+      summary: Read DeepLinkCandidates
+      tags:
+        - deep-links
+      responses:
+        '200':
+          description: The stored object.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeepLinkCandidates'
+    put:
+      operationId: write_projects_notebooks_deep_link_candidates_json
+      summary: Write DeepLinkCandidates
+      tags:
+        - deep-links
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeepLinkCandidates'
+      responses:
+        '204':
+          description: Stored.
   /projects/{pid}/notebooks/{nid}/public-publication.json:
     summary: The notebook's approved public publication and the one it replaced.
       Every public link of the notebook serves it.
@@ -5391,6 +5433,41 @@ components:
             - released
             - registration_id
           additionalProperties: false
+    DeepLinkCandidates:
+      type: object
+      properties:
+        schema_version:
+          type: number
+          const: 1
+        inactive:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 63
+            pattern: ^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?![\s\S])
+        entries:
+          type: array
+          items:
+            type: object
+            properties:
+              slug:
+                type: string
+                minLength: 1
+                maxLength: 63
+                pattern: ^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?![\s\S])
+              registration_id:
+                type: string
+                format: ulid
+                pattern: ^[0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{26}$
+            required:
+              - slug
+              - registration_id
+            additionalProperties: false
+      required:
+        - schema_version
+        - entries
+      additionalProperties: false
     PublicPublicationHead:
       type: object
       properties:
@@ -9011,6 +9088,10 @@ components:
           type: boolean
         public_access_state:
           type: string
+        public_publication_id:
+          type: string
+          format: ulid
+          pattern: ^[0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{26}$
         source_version_id:
           type: string
         working_branch_version_id:

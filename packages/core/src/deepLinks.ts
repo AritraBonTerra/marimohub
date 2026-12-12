@@ -57,6 +57,11 @@ export const DeepLinkSchema = z.strictObject({
 	created_at: utcTimestamp(),
 });
 
+export const DeepLinkCandidatesSchema = z.strictObject({
+	schema_version: z.literal(1),
+	inactive: z.array(DeepLinkSlugSchema).optional(),
+	entries: z.array(DeepLinkSchema.pick({ slug: true, registration_id: true })),
+});
 export const DeepLinkRecordSchema = z.union([
 	DeepLinkSchema,
 	z.strictObject({

@@ -33,6 +33,7 @@ const TRANSFERRED: Record<string, string> = {
 	'jobs/{job_id}/run-index/{reverse_ulid}.json': 'JobRunService.copyForMove',
 	'proposals/{proposal_id}/proposal.json': 'NotebookProposalService.copyForMove',
 	'proposals/{proposal_id}/publication.json': 'NotebookProposalService.copyForMove',
+	'deep-link-candidates.json': 'DeepLinkService.moveNotebook',
 	'deep-links/{slug}.json': 'DeepLinkService.moveNotebook',
 };
 

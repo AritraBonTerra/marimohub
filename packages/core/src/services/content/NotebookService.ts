@@ -121,6 +121,7 @@ import { readFsSnapshot } from './filesystemSnapshots';
 import { createListFilter } from './listFilters';
 import type { ListFilters } from './listFilters';
 import { NotebookWorkspaceService } from './NotebookWorkspaceService';
+import { PublicPublicationService } from './PublicPublicationService';
 import { DeepLinkService } from './DeepLinkService';
 import { SessionService } from '../runtime/SessionService';
 import { appPoolStores, AppPoolStore } from '../runtime/AppPoolStore';
@@ -283,7 +284,7 @@ export class NotebookService {
 		await copyMovePrefix(this.bucket, `${from.base}/`, `${to.base}/`, {
 			include: (key) =>
 				!metaFiles.includes(key) &&
-				!/^(workspace\/|workspace-generations\/|agent-history\/|jobs\/|job-index\/|proposals\/|thumbnail.json$|thumbnails\/|thumbnail-attempts\/|deep-links\/|uploads\/|workspace_mutation_claim.json$|integration_sync_token.json$|fs_snapshot.json$|public-publication\.json$|public-publications\/)/.test(
+				!/^(workspace\/|workspace-generations\/|agent-history\/|jobs\/|job-index\/|proposals\/|thumbnail.json$|thumbnails\/|thumbnail-attempts\/|deep-links\/|deep-link-candidates\.json$|uploads\/|workspace_mutation_claim.json$|integration_sync_token.json$|fs_snapshot.json$|public-publication\.json$|public-publications\/)/.test(
 					key,
 				),
 		});
@@ -355,6 +356,7 @@ export class NotebookService {
 		workspaceLimits?: WorkspaceLimits,
 		private readonly backgroundWork?: BackgroundWork,
 		readonly htmlSnapshots = true,
+		private readonly publicPublications = new PublicPublicationService(bucket, Date.now, sessions),
 	) {
 		this.metaCache = new MetadataCache(
 			bucket,
@@ -2028,6 +2030,15 @@ export class NotebookService {
 		this.metrics.increment('notebook_gc.visited', batch.length);
 		await mapWithConcurrency(batch, BUCKET_SCAN_CONCURRENCY, async ({ projectId, notebookId }) => {
 			await this.pruneVersions(projectId, notebookId, MAX_VERSIONS);
+			await this.publicPublications
+				.pruneSuperseded(projectId, notebookId)
+				.catch((error: unknown) => {
+					logOperationalError(
+						'public_publication.cleanup_failed',
+						{ operation: 'prune', project_id: projectId, notebook_id: notebookId },
+						error,
+					);
+				});
 			await this.workspace.sweepUploads(projectId, notebookId).catch((error: unknown) => {
 				logOperationalError(
 					'workspace_uploads.cleanup_failed',

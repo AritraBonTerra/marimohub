@@ -1,7 +1,14 @@
+import { SessionService } from '../runtime/SessionService';
+import { isTerminal } from '../runtime/sessionState';
 import { decodeTime, isValid, ulid } from 'ulidx';
-import type { z } from 'zod';
 import type { Bucket } from '../../ports/bucket';
-import { UnavailableError, ConflictError, NotFoundError, ValidationError } from '../../errors';
+import {
+	DomainError,
+	UnavailableError,
+	ConflictError,
+	NotFoundError,
+	ValidationError,
+} from '../../errors';
 import { isPublicDeepLink } from '../../deepLinks';
 import type { DeepLinkService } from './DeepLinkService';
 import type { IntegrationEntry } from '../../ports/integrations';
@@ -31,18 +38,17 @@ import {
 	VersionSchema,
 	readStored,
 } from '../../schema';
-import { mapWithConcurrency } from '../../concurrency';
+import { mapWithConcurrency, settleAllOrThrow } from '../../concurrency';
 import { sha256Hex } from '../../internal/sha256';
 import { decodeUtf8PreservingBom } from '../../text';
 import { withCasRetry } from '../catalog/cas';
 import { deleteByPrefix, listAllObjects, listAllPrefixes } from '../catalog/storage';
 import { assertNotMoving } from './notebookMoveRecord';
 
-/** Superseded publications older than this may be deleted; no start reads one for that long. */
+/** Minimum age from publication ID creation, not from the time the head was replaced. */
 export const PUBLIC_PUBLICATION_RETENTION_MS = 60 * 60_000;
 
 const HASH_CONCURRENCY = 4;
-/** Publishing reads, writes and verifies this many files at once. */
 const COPY_CONCURRENCY = 16;
 /** Total module text the preview holds for its import scan; modules past it are not followed. */
 const MAX_IMPORT_SCAN_BYTES = 8 * 1024 * 1024;
@@ -67,6 +73,30 @@ export interface PublishPublicationInput {
 interface CommittedFile {
 	path: string;
 	key: string;
+	size?: number;
+}
+
+async function copyReviewedFiles(
+	sources: CommittedFile[],
+	copy: (file: CommittedFile) => Promise<PublicPublicationFile>,
+) {
+	const { maxFileBytes } = PUBLIC_PUBLICATION_LIMITS;
+	const files: PublicPublicationFile[] = [];
+	let batch: CommittedFile[] = [];
+	let reserved = 0;
+	for (const source of sources) {
+		// The committed entry has no listed size. Reserve a full slot before fetching it.
+		const size = source.size ?? maxFileBytes;
+		if (batch.length === COPY_CONCURRENCY || reserved + size > 2 * maxFileBytes) {
+			files.push(...(await settleAllOrThrow(batch.map(copy))));
+			batch = [];
+			reserved = 0;
+		}
+		batch.push(source);
+		reserved += size;
+	}
+	files.push(...(await settleAllOrThrow(batch.map(copy))));
+	return files;
 }
 
 export async function readPublicPublicationHead(
@@ -115,6 +145,25 @@ class PublicationChangedError extends ConflictError {
 	readonly name = 'PublicationChangedError';
 }
 
+function missingIfCorrupt(error: unknown) {
+	if (error instanceof StoredObjectError) return null;
+	throw error;
+}
+
+export class DamagedPublicationError extends DomainError {
+	readonly code = 'PUBLICATION_DAMAGED';
+	readonly status = 409;
+	readonly name = 'DamagedPublicationError';
+	constructor(cause?: StoredObjectError) {
+		super('The stored public publication is damaged and requires operator repair.', { cause });
+	}
+}
+
+function conflictIfCorrupt(error: unknown): never {
+	if (error instanceof StoredObjectError) throw new DamagedPublicationError(error);
+	throw error;
+}
+
 const drifted = (what: string) =>
 	new ConflictError(`${what} changed since it was reviewed. Review the publication again.`);
 
@@ -126,18 +175,14 @@ export class PublicPublicationService {
 	constructor(
 		private readonly bucket: Bucket,
 		private readonly now: () => number = Date.now,
+		private readonly sessions = new SessionService(bucket),
 	) {}
 
 	async current(
 		projectId: ProjectId,
 		notebookId: NotebookId,
 	): Promise<PublicPublicationManifest | null> {
-		const head = await readPublicPublicationHead(this.bucket, projectId, notebookId);
-		if (!head) return null;
-		const manifest = await this.manifest(projectId, notebookId, head.publication_id);
-		return head.legacy_approval
-			? { ...manifest, approved_integrations: head.legacy_approval.approved_integrations }
-			: manifest;
+		return this.active(projectId, notebookId, 'review');
 	}
 
 	/**
@@ -147,23 +192,29 @@ export class PublicPublicationService {
 	async active(
 		projectId: ProjectId,
 		notebookId: NotebookId,
+		view: 'launch' | 'review' = 'launch',
 	): Promise<PublicPublicationManifest | null> {
-		const nb = paths.project(projectId).notebook(notebookId);
-		const read = async <T>(schema: z.ZodType<T>, key: string): Promise<T | null> => {
-			const object = await this.bucket.get(key);
-			if (!object) return null;
-			return readStored(schema, object, key).catch((error: unknown) => {
-				if (error instanceof StoredObjectError) return null;
-				throw error;
-			});
-		};
-		const head = await read(PublicPublicationHeadSchema, nb.publicPublication);
-		if (!head) return null;
-		const manifest = await read(
-			PublicPublicationManifestSchema,
-			nb.publicPublicationRecord(head.publication_id).manifest,
+		const head = await readPublicPublicationHead(this.bucket, projectId, notebookId).catch(
+			missingIfCorrupt,
 		);
-		if (manifest?.publication_id !== head.publication_id || manifest.notebook_id !== notebookId)
+		if (!head) return null;
+		const manifest = await this.manifest(projectId, notebookId, head.publication_id);
+		return manifest && view === 'review' && head.legacy_approval
+			? { ...manifest, approved_integrations: head.legacy_approval.approved_integrations }
+			: manifest;
+	}
+
+	private async manifest(projectId: ProjectId, notebookId: NotebookId, publicationId: string) {
+		const key = paths
+			.project(projectId)
+			.notebook(notebookId)
+			.publicPublicationRecord(publicationId).manifest;
+		const object = await this.bucket.get(key);
+		if (!object) return null;
+		const manifest = await readStored(PublicPublicationManifestSchema, object, key).catch(
+			missingIfCorrupt,
+		);
+		if (manifest?.publication_id !== publicationId || manifest.notebook_id !== notebookId)
 			return null;
 		// Only this service writes manifests, but a launch must not trust one it could not have written.
 		const listed = manifest.files.map((file) => file.path);
@@ -176,20 +227,16 @@ export class PublicPublicationService {
 
 	async bindProject(projectId: ProjectId, links: DeepLinkService, policy: PublicationIntegrations) {
 		const prefix = `projects/${projectId}/notebooks/`;
-		await mapWithConcurrency(
-			await listAllPrefixes(this.bucket, prefix),
-			COPY_CONCURRENCY,
-			async (key) => {
-				const id = key.slice(prefix.length).replace(/\/$/, '');
-				if (!NotebookId.is(id)) return;
-				try {
-					await this.bindIntegrations(projectId, id, links, policy);
-				} catch (error) {
-					// A concurrent publication already carries an explicit list.
-					if (!(error instanceof PublicationChangedError)) throw error;
-				}
-			},
-		);
+		await mapWithConcurrency(await listAllPrefixes(this.bucket, prefix), 16, async (key) => {
+			const id = key.slice(prefix.length).replace(/\/$/, '');
+			if (!NotebookId.is(id)) return;
+			try {
+				await this.bindIntegrations(projectId, id, links, policy);
+			} catch (error) {
+				// A concurrent publication already carries an explicit list.
+				if (!(error instanceof PublicationChangedError)) throw error;
+			}
+		});
 	}
 
 	async migrateIntegrationApproval(
@@ -227,7 +274,10 @@ export class PublicPublicationService {
 				throw new PublicationChangedError('The publication changed during conversion.');
 			if (!head.legacy_approval) {
 				const links = (
-					await deepLinks.list({ kind: 'app', project_id: projectId, notebook_id: notebookId })
+					await deepLinks.list(
+						{ kind: 'app', project_id: projectId, notebook_id: notebookId },
+						'reconcile',
+					)
 				).filter(isPublicDeepLink);
 				const included = links.filter((link) => link.access.allow_project_integrations);
 				head.legacy_approval = {
@@ -271,26 +321,12 @@ export class PublicPublicationService {
 		});
 	}
 
-	private async manifest(
-		projectId: ProjectId,
-		notebookId: NotebookId,
-		publicationId: string,
-	): Promise<PublicPublicationManifest> {
-		const key = paths
-			.project(projectId)
-			.notebook(notebookId)
-			.publicPublicationRecord(publicationId).manifest;
-		const object = await this.bucket.get(key);
-		if (!object) throw new Error(`Public publication manifest ${key} is missing`);
-		return readStored(PublicPublicationManifestSchema, object, key);
-	}
-
 	async preview(projectId: ProjectId, notebookId: NotebookId): Promise<PublicPublicationPreview> {
 		const committed = await this.committed(projectId, notebookId);
 		const [entry, pyproject, publication] = await Promise.all([
 			this.read(committed.entry),
 			committed.pyproject ? this.read(committed.pyproject) : null,
-			this.current(projectId, notebookId),
+			this.active(projectId, notebookId, 'review'),
 		]);
 		// Keep only hashes, plus module text within a budget spent in path order so every preview
 		// agrees. A module past the budget can still be preselected; its own imports are not followed.
@@ -381,23 +417,15 @@ export class PublicPublicationService {
 			throw new ValidationError(
 				`A public publication holds at most ${PUBLIC_PUBLICATION_LIMITS.maxTotalBytes} bytes`,
 			);
-		// Hash everything before comparing, so a changed file is a 409 even on a repeated request.
-		// Workspace limits already bound what these reads can hold at once.
-		const read = await mapWithConcurrency(sources, COPY_CONCURRENCY, async (source) => {
-			const { bytes, file } = await this.read(source);
+		const readReviewed = async (source: CommittedFile) => {
+			const result = await this.read(source, source.size);
 			const want = expected.get(source.path);
-			if (want !== undefined && want !== file.sha256) throw drifted(source.path);
-			return { bytes, file };
-		});
-		const totalBytes = read.reduce((sum, { bytes }) => sum + bytes.byteLength, 0);
-		if (totalBytes > PUBLIC_PUBLICATION_LIMITS.maxTotalBytes)
-			throw new ValidationError(
-				`A public publication holds at most ${PUBLIC_PUBLICATION_LIMITS.maxTotalBytes} bytes`,
-			);
-		const files = read.map(({ file }) => file);
+			if (want !== undefined && want !== result.file.sha256) throw drifted(source.path);
+			return result;
+		};
 		// An equivalent active publication makes this a retry of its teardown, not a new publish.
 		const approved = input.approved_integrations;
-		const equivalent = (manifest: PublicPublicationManifest) =>
+		const equivalent = (manifest: PublicPublicationManifest, files: PublicPublicationFile[]) =>
 			manifest.approved_integrations?.length === approved.length &&
 			approvalsCurrent(approved, manifest.approved_integrations) &&
 			manifest.version_id === committed.versionId &&
@@ -416,11 +444,31 @@ export class PublicPublicationService {
 			if ((await this.committed(projectId, notebookId, false)).versionId !== input.version_id)
 				throw drifted('The notebook');
 		};
-		const initial = await readPublicPublicationHead(this.bucket, projectId, notebookId);
+		const initial = await readPublicPublicationHead(this.bucket, projectId, notebookId).catch(
+			conflictIfCorrupt,
+		);
 		const active = initial && (await this.manifest(projectId, notebookId, initial.publication_id));
-		if (active && equivalent(active)) {
-			await assertVersion();
-			return { publication: active, changed: false };
+		if (initial && !active) throw new DamagedPublicationError();
+		if (
+			active &&
+			active.version_id === committed.versionId &&
+			active.files.length === sources.length &&
+			active.files.every(
+				(file) =>
+					file.path === committed.entry.path ||
+					file.path === 'pyproject.toml' ||
+					expected.get(file.path) === file.sha256,
+			)
+		) {
+			// A teardown retry must still detect workspace drift, even when staging is unavailable.
+			const reviewed = await copyReviewedFiles(
+				sources,
+				async (source) => (await readReviewed(source)).file,
+			);
+			if (equivalent(active, reviewed)) {
+				await assertVersion();
+				return { publication: active, changed: false };
+			}
 		}
 
 		const nb = paths.project(projectId).notebook(notebookId);
@@ -431,20 +479,20 @@ export class PublicPublicationService {
 		const record = nb.publicPublicationRecord(publicationId);
 		let committing = false;
 		try {
-			// Every copy settles before a failure surfaces, so cleanup never races a pending write.
-			const copies = await mapWithConcurrency(read, COPY_CONCURRENCY, async ({ bytes, file }) => {
-				try {
-					await this.bucket.put(record.file(file.path), bytes, { onlyIfNotExists: true });
-					const staged = await this.bucket.get(record.file(file.path));
-					if (!staged || (await sha256Hex(await staged.bytes())) !== file.sha256)
-						throw new Error(`Staged public publication file ${file.path} did not verify`);
-					return null;
-				} catch (error) {
-					return { error };
-				}
+			let totalBytes = 0;
+			const files = await copyReviewedFiles(sources, async (source) => {
+				const { file, bytes } = await readReviewed(source);
+				totalBytes += bytes.byteLength;
+				if (totalBytes > PUBLIC_PUBLICATION_LIMITS.maxTotalBytes)
+					throw new ValidationError(
+						`A public publication holds at most ${PUBLIC_PUBLICATION_LIMITS.maxTotalBytes} bytes`,
+					);
+				await this.bucket.put(record.file(file.path), bytes, { onlyIfNotExists: true });
+				const staged = await this.bucket.get(record.file(file.path));
+				if (!staged || (await sha256Hex(await staged.bytes())) !== file.sha256)
+					throw new Error(`Staged public publication file ${file.path} did not verify`);
+				return file;
 			});
-			const failed = copies.find((copy) => copy !== null);
-			if (failed) throw failed.error;
 			const publication: PublicPublicationManifest = {
 				schema_version: 1,
 				publication_id: publicationId,
@@ -463,7 +511,9 @@ export class PublicPublicationService {
 			const concurrent = await withCasRetry(this.bucket, async (cas) => {
 				const object = await this.bucket.get(nb.publicPublication);
 				const head = object
-					? await readStored(PublicPublicationHeadSchema, object, nb.publicPublication)
+					? await readStored(PublicPublicationHeadSchema, object, nb.publicPublication).catch(
+							conflictIfCorrupt,
+						)
 					: null;
 				// An earlier attempt's write may have landed even though it reported a conflict, and a
 				// later publish may already have replaced it; either way it must not be written again.
@@ -476,7 +526,8 @@ export class PublicPublicationService {
 				await assertVersion();
 				if (head) {
 					const current = await this.manifest(projectId, notebookId, head.publication_id);
-					if (equivalent(current)) return current;
+					if (!current) throw new DamagedPublicationError();
+					if (equivalent(current, files)) return current;
 				}
 				if ((head?.publication_id ?? null) !== input.expected_publication_id)
 					throw drifted('The publication');
@@ -486,6 +537,9 @@ export class PublicPublicationService {
 					previous_publication_id: head?.publication_id ?? null,
 					updated_at: publication.published_at,
 				};
+				// Maintenance may reclaim an abandoned staging prefix after this deadline.
+				if (this.now() - decodeTime(publicationId) >= PUBLIC_PUBLICATION_RETENTION_MS)
+					throw drifted('The publication');
 				committing = true;
 				await cas.put(
 					nb.publicPublication,
@@ -509,26 +563,42 @@ export class PublicPublicationService {
 	/** Deletes publications other than the active and previous one once they age out. */
 	async pruneSuperseded(projectId: ProjectId, notebookId: NotebookId): Promise<number> {
 		const nb = paths.project(projectId).notebook(notebookId);
+		const cutoff = this.now() - PUBLIC_PUBLICATION_RETENTION_MS;
 		const head = await readPublicPublicationHead(this.bucket, projectId, notebookId);
 		const keep = new Set([head?.publication_id, head?.previous_publication_id]);
-		const cutoff = this.now() - PUBLIC_PUBLICATION_RETENTION_MS;
+		let checkedSessions = false;
 		let pruned = 0;
 		for (const prefix of await listAllPrefixes(this.bucket, nb.publicPublicationsPrefix)) {
 			const id = prefix.slice(nb.publicPublicationsPrefix.length).replace(/\/$/, '');
 			if (!isValid(id) || keep.has(id) || decodeTime(id) > cutoff) continue;
+			if (!checkedSessions) {
+				for (const session of await this.sessions.listByProject(projectId, notebookId)) {
+					if (
+						session.audience !== 'public' ||
+						(isTerminal(session.status) && (!session.sandbox_id || session.sandbox_reclaimed_at))
+					)
+						continue;
+					// Older sessions carry only a digest of the publication and grants.
+					if (!session.public_publication_id) return 0;
+					keep.add(session.public_publication_id);
+				}
+				checkedSessions = true;
+			}
+			if (keep.has(id)) continue;
 			await deleteByPrefix(this.bucket, prefix);
 			pruned++;
 		}
 		return pruned;
 	}
 
-	private async read(file: CommittedFile) {
+	private async read(file: CommittedFile, reservedBytes?: number) {
 		const object = await this.bucket.get(file.key);
 		if (!object) throw drifted(file.path);
 		if (object.size > PUBLIC_PUBLICATION_LIMITS.maxFileBytes)
 			throw new ValidationError(
 				`${JSON.stringify(file.path)} is larger than ${PUBLIC_PUBLICATION_LIMITS.maxFileBytes} bytes`,
 			);
+		if (reservedBytes !== undefined && object.size > reservedBytes) throw drifted(file.path);
 		const bytes = await object.bytes();
 		return {
 			path: file.path,
@@ -593,7 +663,9 @@ export class PublicPublicationService {
 			commit: stored.commit ?? null,
 			savedAt: stored.saved_at,
 			entry,
-			pyproject: pyprojectObject ? { path: 'pyproject.toml', key: pyprojectKey } : null,
+			pyproject: pyprojectObject
+				? { path: 'pyproject.toml', key: pyprojectKey, size: pyprojectObject.size }
+				: null,
 			extras,
 		};
 	}

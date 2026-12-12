@@ -135,7 +135,7 @@ const publish = createRoute({
 	tags: ['App links'],
 	summary: 'Publish the reviewed notebook version and files for public app links',
 	description:
-		'Copies the reviewed version and files into a new immutable publication for the notebook’s public links. A 409 means the publication, version, files or approved integrations changed since the review; the active publication is unchanged. Publishing stops every public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the publication is active but some sandboxes are still stopping. Repeating the same request retries the teardown without publishing again.',
+		'Copies the reviewed version and files into a new immutable publication for the notebook’s public links. A 409 leaves the active publication unchanged. Review changed inputs again. A damaged stored publication requires operator repair. Publishing stops every public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the publication is active but some sandboxes are still stopping. Repeating the same request retries the teardown without publishing again.',
 	security: SESSION_ONLY_SECURITY,
 	request: { params: NotebookIdParam, body: jsonBody(PublishBodySchema) },
 	responses: {
@@ -340,7 +340,10 @@ app.openapi(list, async (c) => {
 	return c.json(
 		{
 			success: true as const,
-			data: await deps.services.deepLinks.list({ kind: 'app', project_id: pid, notebook_id: nid }),
+			data: await deps.services.deepLinks.list(
+				{ kind: 'app', project_id: pid, notebook_id: nid },
+				'reconcile',
+			),
 		},
 		200,
 	);
@@ -410,7 +413,7 @@ app.openapi(
 					.catch(() => {});
 			}
 			// An unchanged request still retires earlier leftovers, so repeating it retries teardown.
-			if (!(await retirePublicApps(deps, pid, nid))) {
+			if (!(await retirePublicApps(deps, pid, { nid, requestId: c.get('requestId') }))) {
 				throw new TeardownIncompleteError(
 					'The change is saved. Some running sessions are still stopping.',
 				);
@@ -445,7 +448,7 @@ app.openapi(
 				})
 				.catch(() => {});
 		}
-		if (!(await retirePublicApps(deps, pid, nid))) {
+		if (!(await retirePublicApps(deps, pid, { nid, requestId: c.get('requestId') }))) {
 			throw new TeardownIncompleteError(
 				'Public access is off. Some running sessions are still stopping.',
 			);
@@ -482,7 +485,7 @@ app.openapi(activePublication, async (c) => {
 	const { pid, nid } = c.req.valid('param');
 	await authorizePublish(c, pid, nid, 'read a public publication');
 	await readPublicAccess(deps, pid, nid);
-	const publication = await deps.services.publicPublications.current(pid, nid);
+	const publication = await deps.services.publicPublications.active(pid, nid, 'review');
 	return c.json(
 		{
 			success: true as const,
@@ -525,10 +528,11 @@ app.openapi(publish, async (c) => {
 			event: 'public_publication_prune_failed',
 			project_id: pid,
 			notebook_id: nid,
+			request_id: c.get('requestId'),
 			error: describeError(err),
 		}),
 	);
-	const retired = await retirePublicApps(deps, pid, nid);
+	const retired = await retirePublicApps(deps, pid, { nid, requestId: c.get('requestId') });
 	await deps.services.deepLinks.syncPublicationHints(
 		{ kind: 'app', project_id: pid, notebook_id: nid },
 		deps.services.publicPublications,
@@ -556,7 +560,7 @@ app.openapi(
 			deps,
 		);
 		await loadAuthorizedNotebookMeta(deps, project, nid, user, 'deep-link.manage');
-		const existing = (await deps.services.deepLinks.list(target)).find(
+		const existing = (await deps.services.deepLinks.list(target, 'reconcile')).find(
 			(link) => link.slug === slug,
 		);
 		if (!existing) throw new NotFoundError('App link not found');
@@ -589,7 +593,10 @@ app.openapi(
 				})
 				.catch(() => {});
 		}
-		if (link.access.mode === 'public' && !(await retirePublicApps(deps, pid, nid))) {
+		if (
+			link.access.mode === 'public' &&
+			!(await retirePublicApps(deps, pid, { nid, requestId: c.get('requestId') }))
+		) {
 			throw new TeardownIncompleteError(
 				'The app link is renamed. Some running sessions are still stopping.',
 			);
@@ -614,7 +621,7 @@ app.openapi({ ...release, path: `${notebookPath}/:slug{[\\s\\S]+}`, hide: true }
 		{ kind: 'app', project_id: pid, notebook_id: nid },
 		c.req.valid('query').registration_id,
 	);
-	if (retire && !(await retirePublicApps(deps, pid, nid))) {
+	if (retire && !(await retirePublicApps(deps, pid, { nid, requestId: c.get('requestId') }))) {
 		throw new TeardownIncompleteError(
 			'The app link is removed. Some running sessions are still stopping.',
 		);

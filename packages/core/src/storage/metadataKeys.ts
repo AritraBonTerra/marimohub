@@ -26,7 +26,7 @@ const systemRecords = [
 ];
 
 const notebookRecords = [
-	/^(meta|preview-runtime|source|fs_snapshot|integration_sync_token|workspace_mutation_claim|thumbnail|public-publication)\.json$/,
+	/^(meta|preview-runtime|source|fs_snapshot|integration_sync_token|workspace_mutation_claim|thumbnail|deep-link-candidates|public-publication)\.json$/,
 	/^public-publications\/[^/]+\/manifest\.json$/,
 	/^(thumbnail-attempts|deep-links|job-index)\/[^/]+\.json$/,
 	/^versions\/[^/]+\/(version|workspace-manifest)\.json$/,

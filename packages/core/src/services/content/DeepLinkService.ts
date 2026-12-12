@@ -2,7 +2,12 @@ import { ulid } from 'ulidx';
 import type { Bucket } from '../../ports/bucket';
 import type { Metrics } from '../../ports/metrics';
 import { noopMetrics } from '../../ports/metrics';
-import { DeepLinkRecordSchema, DeepLinkSlugSchema, isPublicDeepLink } from '../../deepLinks';
+import {
+	DeepLinkCandidatesSchema,
+	DeepLinkRecordSchema,
+	DeepLinkSlugSchema,
+	isPublicDeepLink,
+} from '../../deepLinks';
 import type { DeepLink, DeepLinkAccess, DeepLinkTarget } from '../../deepLinks';
 import { ConflictError, NotFoundError, ValidationError } from '../../errors';
 import { NotebookId } from '../../ids';
@@ -15,6 +20,8 @@ import { sha256Hex } from '../../internal/sha256';
 import { putIfAbsent, withCasRetry } from '../catalog/cas';
 import { listAllKeys, listAllPrefixes } from '../catalog/storage';
 import { PublicPublicationService, readPublicPublicationHead } from './PublicPublicationService';
+
+type Candidate = Pick<DeepLink, 'slug' | 'registration_id'>;
 
 function sameTarget(a: DeepLinkTarget, b: DeepLinkTarget): boolean {
 	return a.kind === b.kind && a.project_id === b.project_id && a.notebook_id === b.notebook_id;
@@ -32,10 +39,8 @@ export class DeepLinkService {
 		nid: NotebookId,
 		bucket = this.bucket,
 	): Promise<void> {
-		const prefix = paths.project(source).notebook(nid).deepLinksPrefix;
-		for (const key of await listAllKeys(bucket, prefix)) {
-			const slug = key.slice(prefix.length).replace(/\.json$/, '');
-			await putIfAbsent(bucket, paths.project(destination).notebook(nid).deepLinkIndex(slug), '');
+		const target = { kind: 'app', project_id: source, notebook_id: nid } as const;
+		for (const { slug } of await this.list(target, 'move')) {
 			await withCasRetry(bucket, async (cas) => {
 				const current = await this.read(slug);
 				if (
@@ -45,6 +50,10 @@ export class DeepLinkService {
 					current.record.target.notebook_id !== nid
 				)
 					return;
+				await this.index(
+					{ ...current.record, target: { ...target, project_id: destination } },
+					bucket,
+				);
 				await cas.put(
 					paths.deepLink(slug),
 					JSON.stringify({
@@ -182,7 +191,7 @@ export class DeepLinkService {
 
 	// Older hubs only read the grant boolean. Keep the grant ID stable across publication retries.
 	async syncPublicationHints(target: DeepLinkTarget, publications: PublicPublicationService) {
-		const links = (await this.list(target)).filter(isPublicDeepLink);
+		const links = (await this.list(target, 'reconcile')).filter(isPublicDeepLink);
 		await mapWithConcurrency(links, BUCKET_SCAN_CONCURRENCY, async (link) => {
 			await withCasRetry(this.bucket, async (cas) => {
 				const current = await this.read(link.slug);
@@ -210,7 +219,7 @@ export class DeepLinkService {
 		notebookId: NotebookId,
 	): Promise<number> {
 		const target: DeepLinkTarget = { kind: 'app', project_id: projectId, notebook_id: notebookId };
-		const links = await this.list(target);
+		const links = await this.list(target, 'reconcile');
 		let downgraded = 0;
 		await mapWithConcurrency(links, BUCKET_SCAN_CONCURRENCY, async (link) => {
 			if (link.access.mode !== 'public') return;
@@ -257,21 +266,33 @@ export class DeepLinkService {
 		projectId: ProjectId,
 		notebookId: NotebookId,
 		expectedPublication?: string,
+		mode: 'indexed' | 'reconcile' = 'reconcile',
 	): Promise<string | null> {
 		return (
-			(await this.publicAccessSnapshot(projectId, notebookId, expectedPublication))?.state ?? null
+			(await this.publicAccessSnapshot(projectId, notebookId, expectedPublication, undefined, mode))
+				?.state ?? null
 		);
 	}
 	async publicAccessSnapshot(
 		projectId: ProjectId,
 		notebookId: NotebookId,
 		expectedPublication?: string,
+		requiredGrant?: string,
+		mode: 'indexed' | 'reconcile' = requiredGrant ? 'indexed' : 'reconcile',
 	) {
 		const [links, publication] = await Promise.all([
-			this.list({ kind: 'app', project_id: projectId, notebook_id: notebookId }),
+			this.list({ kind: 'app', project_id: projectId, notebook_id: notebookId }, mode),
 			readPublicPublicationHead(this.bucket, projectId, notebookId),
 		]);
-		const publicLinks = links.filter(isPublicDeepLink);
+		let publicLinks = links.filter(isPublicDeepLink);
+		// Older writers can reclaim a slug without changing its original marker.
+		if (requiredGrant && !publicLinks.some((link) => link.access.grant_id === requiredGrant))
+			publicLinks = (
+				await this.list(
+					{ kind: 'app', project_id: projectId, notebook_id: notebookId },
+					'reconcile',
+				)
+			).filter(isPublicDeepLink);
 		const grants = publicLinks.map((link) => link.access.grant_id).sort();
 		if (expectedPublication && publication?.publication_id !== expectedPublication)
 			throw new ConflictError('Public publication changed. Retry shortly.');
@@ -285,12 +306,6 @@ export class DeepLinkService {
 	async register(slug: string, target: DeepLinkTarget, actor: UserId): Promise<DeepLink> {
 		this.slug(slug);
 		if (!(await this.targetExists(target))) throw new NotFoundError('Notebook not found');
-		// Index first: a crash can leave a candidate, but never an undiscoverable live registration.
-		await putIfAbsent(
-			this.bucket,
-			paths.project(target.project_id).notebook(target.notebook_id).deepLinkIndex(slug),
-			'',
-		);
 		const next: DeepLink = {
 			schema_version: 1,
 			registration_id: ulid(),
@@ -305,12 +320,16 @@ export class DeepLinkService {
 			async (cas) => {
 				const current = await this.read(slug);
 				if (current && !('released' in current.record)) {
-					if (sameTarget(current.record.target, target)) return current.record;
+					if (sameTarget(current.record.target, target)) {
+						await this.index(current.record);
+						return current.record;
+					}
 					if (await this.targetExists(current.record.target)) {
 						this.metrics.increment('deep_links.registration_conflicts');
 						throw new ConflictError('This app slug is already registered');
 					}
 				}
+				await this.index(next);
 				await cas.put(
 					paths.deepLink(slug),
 					JSON.stringify(next),
@@ -351,11 +370,6 @@ export class DeepLinkService {
 			throw new ConflictError('App link has changed; refresh and try again');
 		}
 		if (from === to) return old;
-		await putIfAbsent(
-			this.bucket,
-			paths.project(target.project_id).notebook(target.notebook_id).deepLinkIndex(to),
-			'',
-		);
 		const next: DeepLink = {
 			...old,
 			registration_id: ulid(),
@@ -374,6 +388,7 @@ export class DeepLinkService {
 					this.metrics.increment('deep_links.registration_conflicts');
 					throw new ConflictError('This app slug is already registered');
 				}
+				await this.index(next);
 				await cas.put(
 					paths.deepLink(to),
 					JSON.stringify(next),
@@ -410,6 +425,7 @@ export class DeepLinkService {
 			);
 			return true;
 		});
+		if (released) await this.unindex(target, from, registrationId);
 		if (!released || !(await this.targetExists(target))) {
 			await this.release(to, target, next.registration_id);
 			if (!released) throw new ConflictError('App link has changed; refresh and try again');
@@ -442,7 +458,7 @@ export class DeepLinkService {
 	}
 
 	async release(slug: string, target: DeepLinkTarget, registrationId: string): Promise<boolean> {
-		return withCasRetry(this.bucket, async (cas) => {
+		const retire = await withCasRetry(this.bucket, async (cas) => {
 			const current = await this.read(slug);
 			if (!current || 'released' in current.record) return true;
 			if (
@@ -458,24 +474,119 @@ export class DeepLinkService {
 			);
 			return isPublicDeepLink(current.record);
 		});
+		await this.unindex(target, slug, registrationId);
+		return retire;
 	}
 
-	async list(target: DeepLinkTarget): Promise<DeepLink[]> {
-		const prefix = paths.project(target.project_id).notebook(target.notebook_id).deepLinksPrefix;
-		const keys = await listAllKeys(this.bucket, prefix);
-		const candidates = await mapWithConcurrency(keys, BUCKET_SCAN_CONCURRENCY, async (key) => {
-			const slug = key.slice(prefix.length).replace(/\.json$/, '');
-			const current = await this.read(slug);
-			return current && !('released' in current.record) && sameTarget(current.record.target, target)
-				? current.record
-				: null;
+	private async index({ target, slug, registration_id }: DeepLink, bucket = this.bucket) {
+		// Both indexes precede the global claim so a crash cannot hide a registration on rollback.
+		const nb = paths.project(target.project_id).notebook(target.notebook_id);
+		await putIfAbsent(bucket, nb.deepLinkIndex(slug), '');
+		await this.updateCandidates(
+			target,
+			(entries) => {
+				if (
+					entries.some((entry) => entry.registration_id === registration_id && entry.slug === slug)
+				)
+					return entries;
+				return [...entries, { slug, registration_id }];
+			},
+			bucket,
+		);
+	}
+
+	private async unindex(target: DeepLinkTarget, slug: string, id: string) {
+		// A delayed release must never remove a replacement registration.
+		// The global release already took effect. A stale candidate must not block retirement.
+		await this.updateCandidates(target, (entries) => {
+			const next = entries.filter((entry) => entry.slug !== slug || entry.registration_id !== id);
+			return next.length === entries.length ? entries : next;
+		}).catch(() => this.metrics.increment('deep_links.index_cleanup_errors'));
+	}
+
+	private async updateCandidates(
+		target: DeepLinkTarget,
+		update: (entries: Candidate[]) => Candidate[],
+		bucket = this.bucket,
+	) {
+		const key = paths.project(target.project_id).notebook(target.notebook_id).deepLinkCandidates;
+		return withCasRetry(bucket, async (cas) => {
+			const object = await bucket.get(key);
+			const index = object
+				? await readStored(DeepLinkCandidatesSchema, object, key)
+				: { entries: [], inactive: [] };
+			const entries = update(index.entries);
+			if (entries === index.entries) return;
+			const live = new Set(entries.map((entry) => entry.slug));
+			const inactive = [
+				...new Set([...(index.inactive ?? []), ...index.entries.map((entry) => entry.slug)]),
+			].filter((slug) => !live.has(slug));
+			await cas.put(
+				key,
+				JSON.stringify({ schema_version: 1, entries, inactive }),
+				object ? { onlyIfEtagMatches: object.etag } : { onlyIfNotExists: true },
+			);
 		});
-		return candidates.filter((link): link is DeepLink => link !== null);
+	}
+
+	async list(
+		target: DeepLinkTarget,
+		mode: 'indexed' | 'reconcile' | 'move' = 'indexed',
+	): Promise<DeepLink[]> {
+		const nb = paths.project(target.project_id).notebook(target.notebook_id);
+		const key = nb.deepLinkCandidates;
+		return withCasRetry(this.bucket, async (cas) => {
+			const object = await this.bucket.get(key);
+			const index = object ? await readStored(DeepLinkCandidatesSchema, object, key) : null;
+			const inactive = new Set(index?.inactive);
+			const entries = index?.entries ?? [];
+			const known = new Set(entries.map((entry) => entry.slug));
+			const slugs = new Set(known);
+			for (const marker of await listAllKeys(this.bucket, nb.deepLinksPrefix)) {
+				const slug = marker.slice(nb.deepLinksPrefix.length).replace(/\.json$/, '');
+				if (mode !== 'indexed' || !inactive.has(slug)) slugs.add(slug);
+			}
+			const additions: Candidate[] = [];
+			const links = await mapWithConcurrency(
+				[...slugs].sort(),
+				BUCKET_SCAN_CONCURRENCY,
+				async (slug) => {
+					const current = await this.read(slug);
+					// A marker can precede its first global claim. Retry absent records on the next list.
+					if (!current) return null;
+					if ('released' in current.record || !sameTarget(current.record.target, target)) {
+						if (!known.has(slug)) inactive.add(slug);
+						return null;
+					}
+					if (!known.has(slug)) {
+						additions.push({ slug, registration_id: current.record.registration_id });
+						inactive.delete(slug);
+					}
+					return current.record;
+				},
+			);
+			if (
+				mode !== 'move' &&
+				(additions.length > 0 || inactive.size !== (index?.inactive?.length ?? 0)) &&
+				(object || (await this.targetExists(target)))
+			) {
+				await cas.put(
+					key,
+					JSON.stringify({
+						schema_version: 1,
+						entries: [...entries, ...additions],
+						inactive: [...inactive],
+					}),
+					object ? { onlyIfEtagMatches: object.etag } : { onlyIfNotExists: true },
+				);
+			}
+			return links.filter((link) => link !== null);
+		});
 	}
 
 	async releaseNotebook(projectId: ProjectId, notebookId: NotebookId): Promise<void> {
 		const target: DeepLinkTarget = { kind: 'app', project_id: projectId, notebook_id: notebookId };
-		const links = await this.list(target);
+		const links = await this.list(target, 'reconcile');
 		await mapWithConcurrency(links, BUCKET_SCAN_CONCURRENCY, (link) =>
 			this.release(link.slug, target, link.registration_id),
 		);

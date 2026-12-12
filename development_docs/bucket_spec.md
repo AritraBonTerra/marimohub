@@ -1179,7 +1179,13 @@ Existing notebooks need no migration.
 - `_system/deep-links/{slug}.json`: the authoritative mapping, or a released marker.
 - `projects/{pid}/notebooks/{nid}/deep-links/{slug}.json`: an empty index marker
   for notebook-local lists. The service writes it before the global registration.
-  Lists check ownership against the global record, so stale markers are harmless.
+  These markers remain available to older readers.
+- `projects/{pid}/notebooks/{nid}/deep-link-candidates.json`: a CAS index reconciled
+  with notebook markers on each list. Inactive slugs skip historical reads.
+  Management scans and missing public grants recheck those markers because an
+  older writer can reuse a slug without changing its marker. Claims add their slug and registration ID before
+  writing the global mapping. Release removes only that generation. Lists verify
+  ownership against the global record, so interrupted claims cannot grant access.
 
 Registration uses create-if-absent or ETag compare-and-swap (CAS). Release uses
 CAS to replace the mapping with a marker. The bucket has no conditional delete.
@@ -1221,8 +1227,9 @@ the same list.
 Publishing copies the reviewed files under a new publication ID, verifies each copy, and
 only then moves the head by CAS. A publication is never changed after the head names it;
 republishing writes a new one. A failed copy deletes its own files and leaves the head
-unchanged. After each publish, publications other than the active and previous ones are
-deleted once their ID is an hour old. The head's publication ID is part of the notebook's
+unchanged. Publishing and notebook maintenance prune publications at least an hour
+old by ID, keeping the active and previous publications and any still held by a public
+session. A live session without a publication ID defers pruning for that notebook. The head's publication ID is part of the notebook's
 public access state, so publishing retires every public sandbox of the notebook. Notebook
 moves do not copy publications, so the destination's managers must publish again.
 

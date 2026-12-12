@@ -1,3 +1,4 @@
+import { sha256Hex } from '../../internal/sha256';
 import { LocalSourceSchema } from '../../schema';
 import { SessionRetirer } from './SessionRetirer';
 import { SessionService } from './SessionService';
@@ -163,6 +164,33 @@ describe('SandboxProvisioner', () => {
 		bucket: bucketConfig,
 	};
 
+	it.each(['extra', 'missing', 'tampered', 'valid'])(
+		'checks staged publication bytes before startup (%s)',
+		async (kind) => {
+			const { instance, calls } = makeFakeSandbox();
+			const bucketHandle = new MemoryBucket();
+			const bytes = new TextEncoder().encode('x=1\r\n');
+			if (kind !== 'missing')
+				await bucketHandle.put('stage/notebook.py', kind === 'tampered' ? 'x=2\r\n' : bytes);
+			if (kind === 'extra') await bucketHandle.put('stage/other.py', 'extra');
+			const prepared = new SandboxProvisioner(fakeComputeFrom(instance)).prepare({
+				...startupOptions,
+				launchMode: 'app',
+				bucketHandle,
+				workspaceLoadMode: 'copy-only',
+				workspacePrefix: 'stage/',
+				publicationFiles: [
+					{ path: 'notebook.py', size_bytes: bytes.length, sha256: await sha256Hex(bytes) },
+				],
+			});
+			if (kind === 'valid') {
+				await prepared;
+				expect(calls.writeFiles.flat()).toContainEqual(
+					expect.objectContaining({ path: expect.stringMatching(/notebook\.py$/), content: bytes }),
+				);
+			} else await expect(prepared).rejects.toThrow(/PublicPublicationIntegrityError/);
+		},
+	);
 	function stubStartupExec(instance: SandboxInstance, result: ExecResult | Promise<ExecResult>) {
 		const exec = instance.exec.bind(instance);
 		instance.exec = async (command, options) =>

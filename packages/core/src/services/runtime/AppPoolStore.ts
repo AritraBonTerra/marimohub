@@ -8,10 +8,10 @@ import { BUCKET_SCAN_CONCURRENCY } from '../../constants';
 import { mapWithConcurrency } from '../../concurrency';
 import { readForInspection } from './inspection';
 import { listAllObjects } from '../catalog/storage';
-import type { Bucket } from '../../ports/bucket';
+import type { Bucket, BucketObject } from '../../ports/bucket';
 import { noopMetrics } from '../../ports/metrics';
 import type { Metrics } from '../../ports/metrics';
-import { ConflictError, NotFoundError, UnavailableError } from '../../errors';
+import { BadRequestError, ConflictError, NotFoundError, UnavailableError } from '../../errors';
 import { paths } from '../../paths';
 import { readStored } from '../../schema';
 import { withCasRetry } from '../catalog/cas';
@@ -159,10 +159,43 @@ export class AppPoolStore {
 			: null;
 	}
 
+	static async inspectPublic(bucket: Bucket, cursor?: string) {
+		const page = await bucket
+			.list({ prefix: paths.publicAppPoolsPrefix, limit: 250, cursor })
+			.catch((error: unknown) => {
+				// Some stores report rejected continuation tokens as plain errors.
+				if (!cursor || !(error instanceof Error)) throw error;
+				const rejectedToken =
+					/cursor|continuation.?token|page.?token/i.test(error.message) &&
+					/invalid|incorrect|malformed|expired|bad|reject/i.test(error.message);
+				if (rejectedToken || /list failed .*: 400\b/i.test(error.message))
+					throw new BadRequestError('Invalid cursor');
+				throw error;
+			});
+		const scans = await Promise.all(
+			(['public', 'public-integrations'] as const).map(async (namespace) => {
+				const store = new AppPoolStore(bucket, undefined, namespace);
+				const objects = page.objects.filter(
+					({ key }) => key.endsWith('.integrations.json') === (namespace === 'public-integrations'),
+				);
+				const scan = await store.inspectObjects(paths.publicAppPoolsPrefix, objects);
+				return { ...scan, namespace };
+			}),
+		);
+		return {
+			next_cursor: page.cursor ?? null,
+			incomplete: page.truncated || scans.some((scan) => scan.incomplete),
+			scans,
+		};
+	}
+
 	async inspectAll() {
 		const prefix =
 			this.namespace === 'authenticated' ? paths.appPoolsPrefix : paths.publicAppPoolsPrefix;
-		const objects = await listAllObjects(this.bucket, prefix);
+		return this.inspectObjects(prefix, await listAllObjects(this.bucket, prefix));
+	}
+
+	private async inspectObjects(prefix: string, objects: BucketObject[]) {
 		let incomplete = false;
 		const entries = await mapWithConcurrency(objects, BUCKET_SCAN_CONCURRENCY, async (object) => {
 			const [projectId, notebook] = object.key.slice(prefix.length).split('/');

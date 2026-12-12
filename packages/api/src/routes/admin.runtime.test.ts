@@ -29,6 +29,125 @@ async function runtimeApi(superAdmin = true) {
 }
 
 describe('GET /admin/runtime', () => {
+	it('inspects both public namespaces without exposing visit data or mutating pool records', async () => {
+		const { request, deps } = await runtimeApi();
+		const { bucket } = deps;
+		const pid = createProjectId(),
+			nid = createNotebookId(),
+			sid = createSessionId();
+		for (const namespace of ['public', 'public-integrations', 'authenticated'] as const) {
+			await new AppPoolStore(bucket, undefined, namespace).mutate(pid, nid, (pool) => ({
+				pool: {
+					...pool,
+					members: [
+						{
+							session_id: sid,
+							sandbox_id: createSandboxId(),
+							user_id: ACTOR,
+							state: 'ready',
+							created_at: Date.now(),
+							operation_token: 'secret-operation',
+							operation_expires_at: Date.now() + 60000,
+						},
+					],
+					assignments: [
+						{
+							user_id: ACTOR,
+							session_id: sid,
+							client_hash: 'secret-client',
+							generation: 'secret-generation',
+							visits: [{ visit_id: 'secret-visit', expires_at: Date.now() + 60000 }],
+						},
+					],
+				},
+				value: undefined,
+			}));
+		}
+		const put = vi.spyOn(bucket, 'put'),
+			del = vi.spyOn(bucket, 'delete');
+		const list = vi.spyOn(bucket, 'list');
+		const res = await request('GET', '/admin/runtime/public-pools');
+		expect(
+			list.mock.calls.filter(([options]) => options?.prefix === paths.publicAppPoolsPrefix),
+		).toEqual([[{ prefix: paths.publicAppPoolsPrefix, limit: 250 }]]);
+		expect(res.headers.get('cache-control')).toBe('no-store');
+		const data = await expectOk(res, 'admin.runtime.publicPools');
+		expect(data).toEqual({
+			incomplete: false,
+			next_cursor: null,
+			pools: ['public', 'public-integrations'].map((namespace) => ({
+				namespace,
+				project_id: pid,
+				notebook_id: nid,
+				deleted: false,
+				assignments: 1,
+				visits: 1,
+				members: [
+					{ session_id: sid, state: 'ready', integrated: namespace === 'public-integrations' },
+				],
+			})),
+		});
+		expect(put.mock.calls.filter(([key]) => key.startsWith(paths.publicAppPoolsPrefix))).toEqual(
+			[],
+		);
+		expect(del).not.toHaveBeenCalled();
+	});
+
+	it('rejects invalid public pool cursors without hiding storage outages', async () => {
+		const {
+			request,
+			deps: { bucket },
+		} = await runtimeApi();
+		const path = '/admin/runtime/public-pools';
+		const list = bucket.list.bind(bucket);
+		vi.spyOn(bucket, 'list').mockImplementation(async (options) => {
+			if (options?.prefix !== paths.publicAppPoolsPrefix) return list(options);
+			if (options.cursor === 'stale') throw new Error('list failed for "pools": 400 Bad Request');
+			if (options.cursor === 's3') throw new Error('The continuation token provided is incorrect');
+			if (options.cursor === 'garbage') throw new Error('Invalid continuation token');
+			throw new Error('Storage unavailable');
+		});
+		for (const cursor of ['garbage', 's3', 'stale', '', 'x'.repeat(1025)]) {
+			const error = await expectError(
+				await request('GET', `${path}?cursor=${cursor}`),
+				400,
+				'BAD_REQUEST',
+			);
+			expect(error.message).toBe('Invalid cursor');
+		}
+		for (const query of ['', '?cursor=valid']) {
+			await expectError(await request('GET', `${path}${query}`), 500, 'INTERNAL_ERROR');
+		}
+	});
+
+	it('pages past an entire page of public pool deletion markers', async () => {
+		const {
+			request,
+			deps: { bucket },
+		} = await runtimeApi();
+		const pid = createProjectId();
+		const ids = Array.from({ length: 251 }, () => createNotebookId()).sort();
+		const store = new AppPoolStore(bucket, undefined, 'public');
+		for (const nid of ids) {
+			await store.mutate(pid, nid, (pool) => ({
+				pool:
+					nid === ids.at(-1)
+						? { ...pool, last_presence_write_at: Date.now() }
+						: { ...pool, deleted_at: Date.now() },
+				value: undefined,
+			}));
+		}
+		const path = '/admin/runtime/public-pools';
+		const first = await expectOk(await request('GET', path), 'admin.runtime.publicPools');
+		expect(first).toEqual({ pools: [], incomplete: true, next_cursor: expect.any(String) });
+		const next = await request('GET', `${path}?cursor=${encodeURIComponent(first.next_cursor!)}`);
+		expect(await expectOk(next, 'admin.runtime.publicPools')).toMatchObject({
+			pools: [{ notebook_id: ids.at(-1) }],
+			incomplete: false,
+			next_cursor: null,
+		});
+	});
+
 	it('projects safe runtime fields, reports policy, and shares cached reads', async () => {
 		const bucket = await createInitializedBucket();
 		const pid = createProjectId();

@@ -17,6 +17,7 @@ import { routePath } from 'hono/route';
 import {
 	UPLOAD_PART_BYTES,
 	DomainError,
+	DamagedPublicationError,
 	IntegrationId,
 	MAX_REQUEST_BYTES,
 	MAX_WORKSPACE_FILE_BYTES,
@@ -31,7 +32,7 @@ import {
 	UnavailableError,
 } from '@marimo-hub/core';
 import type { ApiDeps, HonoEnv, ResolvedApiDeps } from './context';
-import { describeError, errorMetadata, logEvent } from './log';
+import { describeError, errorMetadata, errorMetadataChain, logEvent } from './log';
 import adminApp from './routes/admin';
 import migrationsApp from './routes/migrations';
 import policyAnalyzerApp from './routes/policyAnalyzer';
@@ -249,6 +250,25 @@ export function createApi(rawDeps: ApiDeps) {
 	// is one branch. 5xx (server-side failures + unknown errors) is logged with the
 	// full cause chain; the client only ever sees the sanitized envelope.
 	app.onError((err, c) => {
+		const logRequestError = (status: number) => {
+			const isPublic = c.req.path.startsWith(PUBLIC_API_PREFIX);
+			const path = isPublic ? routePath(c, -1) || PUBLIC_API_PREFIX : c.req.path;
+			logEvent({
+				level: 'error',
+				event: 'request_error',
+				request_id: c.get('requestId') ?? null,
+				method: c.req.method,
+				path,
+				user: c.get('user')?.id ?? null,
+				status,
+				...(isPublic ? c.get('publicTarget') : requestResourceContext(path)),
+				error: isPublic
+					? errorMetadataChain(err, 3, 'public')
+					: err instanceof HTTPException
+						? errorMetadata(err)
+						: describeError(err),
+			});
+		};
 		// HTTPException (hono's own throws: malformed JSON in a request body, the
 		// AI proxy's bearer-auth middleware) carries its own Response. Rewrap the
 		// body — the envelope invariant says every error is
@@ -272,48 +292,18 @@ export function createApi(rawDeps: ApiDeps) {
 			const code =
 				errorCodesByStatus[res.status] ?? (res.status >= 500 ? 'INTERNAL_ERROR' : 'BAD_REQUEST');
 			if (res.status >= 500) {
-				logEvent({
-					level: 'error',
-					event: 'request_error',
-					request_id: c.get('requestId') ?? null,
-					method: c.req.method,
-					path: c.req.path,
-					user: c.get('user')?.id ?? null,
-					status: res.status,
-					...requestResourceContext(c.req.path),
-					error: errorMetadata(err),
-				});
+				logRequestError(res.status);
 				return fail(c, code, internalErrorMessage(c.get('requestId')), err.status);
 			}
 			return fail(c, code, err.message || res.statusText || 'Request failed', err.status);
 		}
 		if (err instanceof DomainError) {
-			if (err.status >= 500) {
-				logEvent({
-					level: 'error',
-					event: 'request_error',
-					request_id: c.get('requestId') ?? null,
-					method: c.req.method,
-					path: c.req.path,
-					user: c.get('user')?.id ?? null,
-					status: err.status,
-					...requestResourceContext(c.req.path),
-					error: describeError(err),
-				});
+			if (err.status >= 500 || err instanceof DamagedPublicationError) {
+				logRequestError(err.status);
 			}
 			return fail(c, err.code, err.message, err.status);
 		}
-		logEvent({
-			level: 'error',
-			event: 'request_error',
-			request_id: c.get('requestId') ?? null,
-			method: c.req.method,
-			path: c.req.path,
-			user: c.get('user')?.id ?? null,
-			status: 500,
-			...requestResourceContext(c.req.path),
-			error: describeError(err),
-		});
+		logRequestError(500);
 		return fail(c, 'INTERNAL_ERROR', internalErrorMessage(c.get('requestId')), 500);
 	});
 
@@ -322,6 +312,8 @@ export function createApi(rawDeps: ApiDeps) {
 	app.use(`${API_PREFIX}/*`, requestId());
 	app.use('/api/sync/*', requestId());
 	app.use('/api/cli/*', requestId());
+	// Never copy anonymous header values into operational logs.
+	app.use(`${PUBLIC_API_PREFIX}/*`, requestId({ limitLength: 0 }));
 
 	const observeRejection: MiddlewareHandler<HonoEnv> = async (c, next) => {
 		await next();

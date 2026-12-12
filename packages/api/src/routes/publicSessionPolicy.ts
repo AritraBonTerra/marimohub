@@ -62,6 +62,7 @@ export function publicSessionPolicy(
 		},
 		grants: { role: 'app-user', appReadOnly: true, attach: true, stop: false, surface: false },
 		sandbox: {
+			publicationFiles: publication.files,
 			deploymentSecrets: false,
 			maxLifetimeMs,
 			sessionIdleTimeoutMs: config.idleTimeoutMs,
@@ -100,8 +101,18 @@ export function publicSessionPolicy(
 		release(sessionId: SessionId) {
 			return admissions.release(sessionId);
 		},
-		async bind() {
-			const admissionState = await deps.services.deepLinks.publicAccessState(pid, nid);
+		async bind(firstMember = false) {
+			// The visit checks only its own grant. Before the first member starts, recover
+			// other slugs reclaimed by older writers so the next sweep sees the same state.
+			// A launch racing that recovery fails its recheck once. The start returns 503 (START_FAILED on
+			// reuse, SERVICE_UNAVAILABLE from provisioning), which the public page retries; a visitor
+			// already polling that starting member sees it end and is offered Retry.
+			const admissionState = await deps.services.deepLinks.publicAccessState(
+				pid,
+				nid,
+				undefined,
+				firstMember ? 'reconcile' : 'indexed',
+			);
 			const publicAccessState = sessionAccessState(admissionState, integrated);
 			const recheckAccess = async (...labels: unknown[]) => {
 				assertUnlabeled(...labels);
@@ -132,6 +143,7 @@ export function publicSessionPolicy(
 				// Staged files outlive version pruning, so public sessions do not pin a version.
 				record: {
 					audience: 'public' as const,
+					public_publication_id: publication.publication_id,
 					public_access_state: publicAccessState ?? undefined,
 					source_version_id: undefined,
 					idle_timeout_ms: config.idleTimeoutMs,

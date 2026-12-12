@@ -1,3 +1,4 @@
+import { ulid } from 'ulidx';
 import { z } from 'zod';
 import { publicationArtifactKey } from './localPublication';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
@@ -3559,6 +3560,45 @@ describe('NotebookService', () => {
 	});
 
 	describe('sweepDeletedNotebooks', () => {
+		it.each(['older', 'previous', 'legacy'] as const)(
+			'retains live %s public sessions during publication cleanup',
+			async (kind) => {
+				const { id } = await notebooks.createNotebook(
+					projectId,
+					{ title: 'App', description: '', code: 'x=1' },
+					ACTOR,
+				);
+				const nb = paths.project(projectId).notebook(id);
+				const ids = Array.from({ length: 4 }, (_, i) => ulid(Date.now() - 7200000 + i));
+				const keys = ids.map((id) => nb.publicPublicationRecord(id).file('app.py'));
+				for (const key of keys) await bucket.put(key, 'x=1');
+				await bucket.put(
+					nb.publicPublication,
+					JSON.stringify({
+						schema_version: 1,
+						publication_id: ids[3],
+						previous_publication_id: ids[2],
+						updated_at: new Date().toISOString(),
+					}),
+				);
+				await sessions.createSession({
+					project_id: projectId,
+					notebook_id: id,
+					user_id: ACTOR,
+					audience: 'public',
+					mode: 'app',
+					public_publication_id: kind === 'legacy' ? undefined : ids[kind === 'older' ? 1 : 2],
+				});
+				await notebooks.sweepDeletedNotebooks();
+				expect(await Promise.all(keys.map(async (key) => !!(await bucket.head(key))))).toEqual([
+					kind === 'legacy',
+					kind !== 'previous',
+					true,
+					true,
+				]);
+			},
+		);
+
 		async function gcFixture(count = 2) {
 			const ids: NotebookId[] = [];
 			for (let i = 0; i < count; i++) {

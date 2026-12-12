@@ -739,19 +739,22 @@ function bindPublicApp(deps: ApiDeps, pid: ProjectId, nid: NotebookId) {
 export async function retirePublicApps(
 	deps: ApiDeps,
 	pid: ProjectId,
-	nid?: NotebookId,
-	integrationId?: string,
+	{
+		nid,
+		integrationId,
+		requestId,
+	}: { nid?: NotebookId; integrationId?: string; requestId?: string },
 ): Promise<boolean> {
 	const notebookIds = nid
 		? [nid]
 		: await livePublicNotebooks(deps, pid).catch((err: unknown) => {
-				logPublicRetireFailure(pid, null, err);
+				logPublicRetireFailure(pid, null, err, requestId);
 				return null;
 			});
 	if (!notebookIds) return false;
 	const stopped = await mapWithConcurrency(notebookIds, BUCKET_SCAN_CONCURRENCY, (notebookId) =>
 		retireNotebookPublicApps(deps, pid, notebookId, integrationId).catch((err: unknown) => {
-			logPublicRetireFailure(pid, notebookId, err);
+			logPublicRetireFailure(pid, notebookId, err, requestId);
 			return false;
 		}),
 	);
@@ -797,10 +800,16 @@ async function listUnstoppedPublicApps(deps: ApiDeps, pid: ProjectId, nid?: Note
 	);
 }
 
-function logPublicRetireFailure(pid: ProjectId, nid: NotebookId | null, err: unknown): void {
+function logPublicRetireFailure(
+	pid: ProjectId,
+	nid: NotebookId | null,
+	err: unknown,
+	requestId?: string,
+): void {
 	logEvent({
 		level: 'error',
 		event: 'public_app_retire_failed',
+		request_id: requestId,
 		project_id: pid,
 		notebook_id: nid,
 		error: describeError(err),

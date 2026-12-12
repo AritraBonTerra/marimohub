@@ -330,18 +330,63 @@ describe('DeepLinkService', () => {
 		expect(await services.deepLinks.list(first)).toEqual([]);
 	});
 
+	it('fences delayed index cleanup and keeps rollback markers across a legacy rename', async () => {
+		const nb = paths.project(first.project_id).notebook(first.notebook_id);
+		const old = await register();
+		await bucket.delete(nb.deepLinkCandidates);
+		const renamed = await services.deepLinks.rename(
+			old.slug,
+			'reports/sales',
+			first,
+			old.registration_id,
+			{ actor: ACTOR, allowPublic: true },
+		);
+		expect(await bucket.head(nb.deepLinkIndex(renamed.slug))).not.toBeNull();
+		expect(await (await bucket.get(paths.deepLink(old.slug)))!.json()).toMatchObject({
+			released: true,
+			registration_id: old.registration_id,
+		});
+		const replacement = await register();
+		await services.deepLinks.release(old.slug, first, old.registration_id);
+		expect(await services.deepLinks.list(first)).toEqual([renamed, replacement]);
+		await services.deepLinks.release(renamed.slug, first, renamed.registration_id);
+		expect(await bucket.head(nb.deepLinkIndex(renamed.slug))).not.toBeNull();
+		const get = vi.spyOn(bucket, 'get');
+		expect(await services.deepLinks.list(first)).toEqual([replacement]);
+		expect(get).not.toHaveBeenCalledWith(paths.deepLink(renamed.slug));
+		expect(await services.deepLinks.resolve(old.slug)).toEqual(replacement);
+	});
+	it('repairs a legacy registration on retry and never migrates the move source', async () => {
+		const link = await register();
+		const nb = paths.project(first.project_id).notebook(first.notebook_id);
+		await bucket.delete(nb.deepLinkCandidates);
+		expect(await register()).toEqual(link);
+		expect(await bucket.head(nb.deepLinkCandidates)).not.toBeNull();
+		await bucket.delete(nb.deepLinkCandidates);
+		await services.deepLinks.moveNotebook(first.project_id, second.project_id, first.notebook_id);
+		expect(await bucket.head(nb.deepLinkCandidates)).toBeNull();
+	});
+
 	it('checks every index page and excludes released or reassigned candidates', async () => {
 		const released = await register(first, 'a');
 		await services.deepLinks.release('a', first, released.registration_id);
 		await register(second, 'a');
 		const active = await register(first, 'b');
 		await register(first, 'c');
+		const nb = paths.project(first.project_id).notebook(first.notebook_id);
+		await bucket.delete(nb.deepLinkCandidates);
 		const list = bucket.list.bind(bucket);
 		const spy = vi
 			.spyOn(bucket, 'list')
 			.mockImplementation((options) => list({ ...options, limit: 1 }));
 		expect((await services.deepLinks.list(first)).map((link) => link.slug)).toEqual(['b', 'c']);
 		expect(spy.mock.calls.some(([options]) => options?.cursor !== undefined)).toBe(true);
+		spy.mockClear();
+		const get = vi.spyOn(bucket, 'get');
+		expect(await services.deepLinks.resolve('b')).toEqual(active);
+		expect((await services.deepLinks.list(first)).map((link) => link.slug)).toEqual(['b', 'c']);
+		expect(spy).toHaveBeenCalledWith(expect.objectContaining({ prefix: nb.deepLinksPrefix }));
+		expect(get).not.toHaveBeenCalledWith(paths.deepLink('a'));
 		await services.deepLinks.releaseNotebook(first.project_id, first.notebook_id);
 		await expect(services.deepLinks.resolve(active.slug)).rejects.toBeInstanceOf(NotFoundError);
 		await expect(services.deepLinks.resolve('c')).rejects.toBeInstanceOf(NotFoundError);

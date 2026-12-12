@@ -1643,7 +1643,7 @@ async function mutateNotebookSecurityLabels(
 	if (labels !== undefined) {
 		await deps.services.deepLinks.downgradeNotebookPublicLinks(pid, nid);
 		// The labels are saved and the maintenance sweep keeps retiring their public sandboxes.
-		if (!(await retirePublicApps(deps, pid, nid))) {
+		if (!(await retirePublicApps(deps, pid, { nid, requestId: c.get('requestId') }))) {
 			throw new TeardownIncompleteError(
 				'The labels are saved. Some running public sessions are still stopping.',
 			);

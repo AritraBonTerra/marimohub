@@ -515,6 +515,26 @@ export interface paths {
 		patch?: never;
 		trace?: never;
 	};
+	'/api/v1/admin/runtime/public-pools': {
+		parameters: {
+			query?: never;
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		/**
+		 * Inspect public app pools
+		 * @description Read-only snapshot of recorded public pool members, assignments and visit leases. Scans one page of up to 250 records across both namespaces. Empty deletion markers count toward the limit and are omitted. Pass next_cursor as cursor to continue. The incomplete flag indicates truncation or an unreadable record. Requires a super-admin browser session.
+		 */
+		get: operations['admin.runtime.publicPools'];
+		put?: never;
+		post?: never;
+		delete?: never;
+		options?: never;
+		head?: never;
+		patch?: never;
+		trace?: never;
+	};
 	'/api/v1/admin/runtime': {
 		parameters: {
 			query?: never;
@@ -1411,7 +1431,7 @@ export interface paths {
 		put?: never;
 		/**
 		 * Publish the reviewed notebook version and files for public app links
-		 * @description Copies the reviewed version and files into a new immutable publication for the notebook’s public links. A 409 means the publication, version, files or approved integrations changed since the review; the active publication is unchanged. Publishing stops every public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the publication is active but some sandboxes are still stopping. Repeating the same request retries the teardown without publishing again.
+		 * @description Copies the reviewed version and files into a new immutable publication for the notebook’s public links. A 409 leaves the active publication unchanged. Review changed inputs again. A damaged stored publication requires operator repair. Publishing stops every public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the publication is active but some sandboxes are still stopping. Repeating the same request retries the teardown without publishing again.
 		 */
 		post: operations['deep-links.publish'];
 		delete?: never;
@@ -3240,6 +3260,7 @@ export interface components {
 					| 'NOT_FOUND'
 					| 'HTML_SNAPSHOTS_DISABLED'
 					| 'CONFLICT'
+					| 'PUBLICATION_DAMAGED'
 					| 'APP_ASSIGNMENT_EXPIRED'
 					| 'PREVIEW_NOT_READY'
 					| 'RUN_NOT_FOLLOWABLE'
@@ -9661,6 +9682,116 @@ export interface operations {
 			};
 			/** @description Conflict */
 			409: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Request body too large */
+			413: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Validation error */
+			422: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Internal server error */
+			500: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Service unavailable */
+			503: {
+				headers: {
+					/** @description Seconds to wait before retrying. */
+					'Retry-After': string;
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+		};
+	};
+	'admin.runtime.publicPools': {
+		parameters: {
+			query?: {
+				/** @description Continuation cursor from the previous page (1–1024 characters). */
+				cursor?: string;
+			};
+			header?: never;
+			path?: never;
+			cookie?: never;
+		};
+		requestBody?: never;
+		responses: {
+			/** @description Public pool snapshot */
+			200: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': {
+						/** @enum {boolean} */
+						success: true;
+						data: {
+							incomplete: boolean;
+							next_cursor: string | null;
+							pools: {
+								/** @enum {string} */
+								namespace: 'public' | 'public-integrations';
+								project_id: string;
+								notebook_id: string;
+								deleted: boolean;
+								members: {
+									session_id: string;
+									/** @enum {string} */
+									state: 'starting' | 'ready' | 'draining' | 'retiring';
+									integrated: boolean;
+								}[];
+								assignments: number;
+								visits: number;
+							}[];
+						};
+					};
+				};
+			};
+			/** @description Bad request */
+			400: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Authentication required */
+			401: {
+				headers: {
+					[name: string]: unknown;
+				};
+				content: {
+					'application/json': components['schemas']['ErrorResponse'];
+				};
+			};
+			/** @description Access forbidden */
+			403: {
 				headers: {
 					[name: string]: unknown;
 				};

@@ -64,6 +64,7 @@ components:
                 - NOT_FOUND
                 - HTML_SNAPSHOTS_DISABLED
                 - CONFLICT
+                - PUBLICATION_DAMAGED
                 - APP_ASSIGNMENT_EXPIRED
                 - PREVIEW_NOT_READY
                 - RUN_NOT_FOLLOWABLE
@@ -10669,6 +10670,155 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/v1/admin/runtime/public-pools:
+    get:
+      operationId: admin.runtime.publicPools
+      tags:
+        - Admin
+      summary: Inspect public app pools
+      description: Read-only snapshot of recorded public pool members, assignments and
+        visit leases. Scans one page of up to 250 records across both
+        namespaces. Empty deletion markers count toward the limit and are
+        omitted. Pass next_cursor as cursor to continue. The incomplete flag
+        indicates truncation or an unreadable record. Requires a super-admin
+        browser session.
+      security: *a6
+      parameters:
+        - schema:
+            type: string
+            description: Continuation cursor from the previous page (1–1024 characters).
+          required: false
+          description: Continuation cursor from the previous page (1–1024 characters).
+          name: cursor
+          in: query
+      responses:
+        '200':
+          description: Public pool snapshot
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    enum:
+                      - true
+                  data:
+                    type: object
+                    properties:
+                      incomplete:
+                        type: boolean
+                      next_cursor:
+                        type:
+                          - string
+                          - 'null'
+                      pools:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            namespace:
+                              type: string
+                              enum:
+                                - public
+                                - public-integrations
+                            project_id:
+                              type: string
+                            notebook_id:
+                              type: string
+                            deleted:
+                              type: boolean
+                            members:
+                              type: array
+                              items:
+                                type: object
+                                properties:
+                                  session_id:
+                                    type: string
+                                  state:
+                                    type: string
+                                    enum:
+                                      - starting
+                                      - ready
+                                      - draining
+                                      - retiring
+                                  integrated:
+                                    type: boolean
+                                required:
+                                  - session_id
+                                  - state
+                                  - integrated
+                            assignments:
+                              type: integer
+                              minimum: 0
+                            visits:
+                              type: integer
+                              minimum: 0
+                          required:
+                            - namespace
+                            - project_id
+                            - notebook_id
+                            - deleted
+                            - members
+                            - assignments
+                            - visits
+                    required:
+                      - incomplete
+                      - next_cursor
+                      - pools
+                required:
+                  - success
+                  - data
+        '400':
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Access forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          description: Request body too large
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Service unavailable
+          headers:
+            Retry-After:
+              schema:
+                type: string
+                description: Seconds to wait before retrying.
+                example: '5'
+              required: true
+              description: Seconds to wait before retrying.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/v1/admin/runtime:
     get:
       operationId: admin.runtime.inspect
@@ -17470,10 +17620,10 @@ paths:
         - App links
       summary: Publish the reviewed notebook version and files for public app links
       description: Copies the reviewed version and files into a new immutable
-        publication for the notebook’s public links. A 409 means the
-        publication, version, files or approved integrations changed since the
-        review; the active publication is unchanged. Publishing stops every
-        public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the
+        publication for the notebook’s public links. A 409 leaves the active
+        publication unchanged. Review changed inputs again. A damaged stored
+        publication requires operator repair. Publishing stops every public
+        sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the
         publication is active but some sandboxes are still stopping. Repeating
         the same request retries the teardown without publishing again.
       security: *a6

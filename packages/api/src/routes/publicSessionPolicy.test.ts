@@ -74,6 +74,7 @@ it.each([false, true])('isolates every public launch (integrated: %s)', async (i
 		},
 		grants: { role: 'app-user', appReadOnly: true, attach: true, stop: false, surface: false },
 		sandbox: {
+			publicationFiles: publication.files,
 			deploymentSecrets: false,
 			maxLifetimeMs: config.maxLifetimeMs + 120000,
 			sessionIdleTimeoutMs: config.idleTimeoutMs,
@@ -114,6 +115,7 @@ it.each([false, true])('isolates every public launch (integrated: %s)', async (i
 	);
 	expect(binding.record).toStrictEqual({
 		audience: 'public',
+		public_publication_id: publication.publication_id,
 		public_access_state: integrated ? `integrated:${state}` : state,
 		idle_timeout_ms: config.idleTimeoutMs,
 		source_version_id: undefined,

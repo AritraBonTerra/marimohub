@@ -65,6 +65,7 @@ export { HostRetryStore } from './runtime/HostRetryStore';
 export type { HostRetryClaim, HostRetryReply } from './runtime/HostRetryStore';
 export { DeepLinkService } from './content/DeepLinkService';
 export {
+	DamagedPublicationError,
 	PUBLIC_PUBLICATION_RETENTION_MS,
 	isPublicAppIntegration,
 	reviewProjectIntegrations,
@@ -791,7 +792,10 @@ export function createServices(
 		prune: previewRecord,
 	});
 
-	const publicPublications = wrap('PublicPublicationService', new PublicPublicationService(bucket));
+	const publicPublications = wrap(
+		'PublicPublicationService',
+		new PublicPublicationService(bucket, Date.now, sessions),
+	);
 	const policy = options?.publicIntegrationMigration;
 	const migrations = wrap(
 		'MigrationService',

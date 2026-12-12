@@ -1,3 +1,4 @@
+import { captureLogEvents } from '../testing/logs';
 import { afterEach, assert, describe, expect, it, vi } from 'vitest';
 import {
 	ALL_APP_POOL_NAMESPACES,
@@ -15,6 +16,7 @@ import {
 	PublicAdmissionStore,
 	PublicPublicationManifestSchema,
 	PublicPublicationHeadSchema,
+	StoredObjectError,
 	NotebookMetaSchema,
 	SessionId,
 	createSessionId,
@@ -66,6 +68,86 @@ async function openVisit(client: ReturnType<typeof createTestApi>, slug: string)
 afterEach(() => vi.restoreAllMocks());
 
 describe('Public app links', () => {
+	it.each(['fresh', 'visit', 'grantless'])(
+		'launches a legacy rename after indexing (%s read first)',
+		async (firstRead) => {
+			const { bucket, services, project, notebook } = await setupProjectAndNotebook();
+			const client = createTestApi({ bucket, deps: { publicApps: makePublicConfig() } });
+			await publishLink(client, project.id, notebook.id, { slug: 'original' });
+			const old = await services.deepLinks.resolvePublic('original');
+			const nb = paths.project(project.id).notebook(notebook.id);
+			expect(await bucket.head(nb.deepLinkCandidates)).not.toBeNull();
+			const next = {
+				...old,
+				slug: 'renamed',
+				registration_id: '01J00000000000000000000001',
+				access: { ...old.access, grant_id: '01J00000000000000000000002' },
+			};
+			await bucket.put(nb.deepLinkIndex(next.slug), '');
+			if (firstRead !== 'fresh') {
+				const held = await services.deepLinks.register(next.slug, old.target, ACTOR);
+				await services.deepLinks.release(next.slug, old.target, held.registration_id);
+			}
+			await bucket.put(
+				paths.deepLink(old.slug),
+				JSON.stringify({ schema_version: 1, released: true, registration_id: old.registration_id }),
+			);
+			await bucket.put(paths.deepLink(next.slug), JSON.stringify(next));
+			if (firstRead === 'visit') await openVisit(client, next.slug);
+			if (firstRead === 'grantless')
+				expect(
+					(await services.deepLinks.publicAccessSnapshot(project.id, notebook.id))?.links,
+				).toEqual([next]);
+			expect(await services.deepLinks.list(old.target)).toEqual([next]);
+			expect(
+				(await services.deepLinks.publicAccessSnapshot(project.id, notebook.id))?.links,
+			).toEqual([next]);
+			if (firstRead !== 'visit') await openVisit(client, next.slug);
+		},
+	);
+
+	it('keeps a cold start through the next sweep when rollback reclaimed another slug', async () => {
+		const { bucket, services, project, notebook } = await setupProjectAndNotebook();
+		const client = createTestApi({ bucket, deps: { publicApps: makePublicConfig() } });
+		await publishLink(client, project.id, notebook.id, { slug: 'original' });
+		const original = await services.deepLinks.resolvePublic('original');
+		const held = await services.deepLinks.register('second', original.target, ACTOR);
+		await services.deepLinks.release(held.slug, held.target, held.registration_id);
+		// The older writer reuses the marker without updating the inactive candidate.
+		await bucket.put(
+			paths.deepLink(held.slug),
+			JSON.stringify({
+				...original,
+				slug: held.slug,
+				registration_id: '01J00000000000000000000001',
+				access: { ...original.access, grant_id: '01J00000000000000000000002' },
+			}),
+		);
+
+		await openVisit(client, original.slug);
+		const sessions = await services.sessions.listActivePublicApps();
+		expect(sessions).toHaveLength(1);
+		await sweepAppPools(client.deps);
+		expect(await services.sessions.listActivePublicApps()).toMatchObject([
+			{ session_id: sessions[0].session_id },
+		]);
+	});
+
+	it('logs resolved public IDs without the slug, query or token on failure', async () => {
+		const { bucket, project, notebook } = await setupProjectAndNotebook();
+		const client = createTestApi({ bucket, deps: { publicApps: makePublicConfig() } });
+		const slug = 'sensitive-slug';
+		await publishLink(client, project.id, notebook.id, { slug });
+		vi.spyOn(client.deps.services.projects, 'getProject').mockRejectedValueOnce(new Error(slug));
+		const logs = captureLogEvents('request_error');
+		const response = await client.app.request(`/api/public/v1/apps/${slug}?private=query-value`, {
+			headers: { [PUBLIC_VISIT_TOKEN_HEADER]: 'secret-token' },
+		});
+		expect(response.status).toBe(503);
+		expect(logs.events()).toMatchObject([{ project_id: project.id, notebook_id: notebook.id }]);
+		expect(JSON.stringify(logs.events())).not.toMatch(/sensitive-slug|query-value|secret-token/);
+	});
+
 	it.each([false, true])(
 		'withholds WIF from public visits (credentials endpoint: %s)',
 		async (credentialsEndpoint) => {
@@ -163,13 +245,36 @@ describe('Public app links', () => {
 				}),
 			);
 			const { deepLinks, projects, notebooks } = deps.services ?? services;
-			const fail = new Error('secret storage detail');
+			const fail = Object.assign(
+				new Error('secret storage detail\n    at visitor-token', {
+					cause: new StoredObjectError('stored.json', 'schema_mismatch', {
+						issues: [{ path: 'files.0', code: 'invalid_type' }],
+					}),
+				}),
+				{ operation: 'get' },
+			);
 			if (failing === 'deep link') vi.spyOn(deepLinks, 'resolvePublic').mockRejectedValue(fail);
 			if (failing === 'project') vi.spyOn(projects, 'getProject').mockRejectedValue(fail);
 			if (failing === 'notebook') vi.spyOn(notebooks, 'getNotebookMeta').mockRejectedValue(fail);
 
-			const res = await app.request('/api/public/v1/apps/sales');
+			using logs = vi.spyOn(console, 'log').mockImplementation(() => {});
+			const res = await app.request('/api/public/v1/apps/sales', {
+				headers: {
+					'X-Request-Id': 'visitor-token',
+					'X-Forwarded-For': '192.0.2.42',
+					[PUBLIC_VISIT_TOKEN_HEADER]: 'visitor-token',
+				},
+			});
 			expect(res.status).toBe(503);
+			const id = res.headers.get('X-Request-Id');
+			expect(id).toBeTruthy();
+			const lines = JSON.stringify(logs.mock.calls);
+			expect(lines).toContain(id);
+			expect(lines).toContain('publicApps.test.ts');
+			expect(lines).toContain('stored.json');
+			expect(lines).toContain('files.0');
+			expect(lines).toContain('error_operation');
+			expect(lines).not.toMatch(/secret storage detail|visitor-token|192\.0\.2\.42/);
 			expect(await res.text()).not.toContain('secret storage detail');
 		},
 	);
@@ -1979,7 +2084,7 @@ describe('Publication integration approval', () => {
 			{ config: { script: 'echo rotated' } },
 			ACTOR,
 		);
-		await retirePublicApps(t.client.deps, t.pid, undefined, t.original.id);
+		await retirePublicApps(t.client.deps, t.pid, { integrationId: t.original.id });
 		expect(await t.live()).toHaveLength(1);
 		expect((await t.heartbeat(t.plain.visit_token)).status).toBe(200);
 	});
@@ -2113,6 +2218,32 @@ describe('Public publications', () => {
 		const base = `/projects/${project.id}/notebooks/${notebook.id}/deep-links`;
 		return { bucket, services, project, notebook, nb, client, base };
 	}
+
+	it('correlates a damaged publication with the failed publish request', async () => {
+		const { bucket, client, base, nb } = await setup();
+		const preview = await expectOk(
+			await client.request('GET', `${base}/publish-preview`),
+			'deep-links.publishPreview',
+		);
+		await bucket.put(nb.publicPublication, '{}');
+		const logs = captureLogEvents('request_error');
+		const response = await client.request('POST', `${base}/publication`, {
+			version_id: preview.version_id,
+			approved_integrations: [],
+			expected_publication_id: null,
+			files: [],
+		});
+		expect((await expectError(response, 409, 'PUBLICATION_DAMAGED')).message).toContain(
+			'operator repair',
+		);
+		expect(logs.events()).toMatchObject([
+			{
+				request_id: response.headers.get('X-Request-Id'),
+				error: { name: 'DamagedPublicationError' },
+			},
+		]);
+		expect(await (await bucket.get(nb.publicPublication))?.text()).toBe('{}');
+	});
 
 	it('publishes the reviewed preselection and serves it in later previews', async () => {
 		const { client, base } = await setup();
@@ -2407,6 +2538,34 @@ describe('Public launches', () => {
 		};
 	}
 
+	it('launches an original publication without integration approvals', async () => {
+		const t = await setup();
+		const head = await readHead(t);
+		const key = t.nb.publicPublicationRecord(head.publication_id).manifest;
+		const { approved_integrations: _approved, ...original } = PublicPublicationManifestSchema.parse(
+			JSON.parse(await (await t.bucket.get(key))!.text()),
+		);
+		await t.bucket.put(key, JSON.stringify(original));
+		expect((await t.visit()).files.get('data/approved.csv')).toBe('approved\n');
+	});
+
+	it('rejects a same-size staged replacement before launching the public app', async () => {
+		const t = await setup();
+		const head = await readHead(t);
+		await t.bucket.put(
+			t.nb.publicPublicationRecord(head.publication_id).file('data/approved.csv'),
+			'tampered\n',
+		);
+		const { events } = captureLogEvents('session_provision');
+		const response = await t.client.app.request('/api/public/v1/visits', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ slug: 'dash' }),
+		});
+		expect(response.status).toBe(503);
+		expect(events()).toMatchObject([{ request_id: response.headers.get('X-Request-Id') }]);
+		expect(await t.live()).toEqual([]);
+	});
 	it('restores only the publication: approved files, no unselected, hidden, or Git files', async () => {
 		const t = await setup();
 		const { status, files } = await t.visit();
@@ -2586,6 +2745,12 @@ describe('Public launches', () => {
 			}
 
 			expect((await t.client.app.request('/api/public/v1/apps/dash')).status).toBe(404);
+			expect(
+				await expectOk(
+					await t.client.request('GET', `${t.base}/deep-links/publication`),
+					'deep-links.publication',
+				),
+			).toBeNull();
 			await expectError(
 				await t.client.app.request('/api/public/v1/visits', {
 					method: 'POST',

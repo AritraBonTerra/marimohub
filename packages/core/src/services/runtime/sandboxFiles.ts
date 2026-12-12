@@ -1,3 +1,5 @@
+import type { PublicPublicationFile } from '../../publicPublication';
+import { sha256Hex } from '../../internal/sha256';
 import {
 	WORKSPACE_LIMITS,
 	validateWorkspaceLimits,
@@ -209,7 +211,11 @@ export async function loadWorkspaceOverlay(
 	);
 }
 
+class PublicPublicationIntegrityError extends Error {
+	readonly name = 'PublicPublicationIntegrityError';
+}
 export interface WorkspaceRestoreOptions {
+	publicationFiles?: readonly PublicPublicationFile[];
 	/** Receives ordinary file batches after readiness, with retries owned by restoreWorkspace. */
 	writeFiles?: SandboxInstance['writeFiles'];
 	limits?: WorkspaceLimits;
@@ -242,7 +248,23 @@ export async function restoreWorkspace(
 	// fetched object.
 	const limits = validateWorkspaceLimits(options.limits ?? WORKSPACE_LIMITS);
 	const writeFiles = options.writeFiles ?? sandbox.writeFiles.bind(sandbox);
-	const objects = await listAllObjects(bucket, sourcePrefix);
+	const listed = await listAllObjects(bucket, sourcePrefix);
+	const approved =
+		options.publicationFiles &&
+		new Map(options.publicationFiles.map((file) => [sourcePrefix + file.path, file]));
+	let objects: { key: string; size: number }[] = listed;
+	if (approved) {
+		const sizes = new Map(listed.map(({ key, size }) => [key, size]));
+		if (listed.length !== approved.size || sizes.size !== approved.size)
+			throw new PublicPublicationIntegrityError('Public publication file list mismatch');
+		objects = Array.from(approved, ([key, file]) => {
+			if (sizes.get(key) !== file.size_bytes)
+				throw new PublicPublicationIntegrityError(
+					'Public publication file missing or size mismatch',
+				);
+			return { key, size: file.size_bytes };
+		});
+	}
 	const existingPaths = new Set([
 		...objects.map((object) => object.key.slice(sourcePrefix.length)),
 		...(options.overlay ?? []).map((file) => file.path),
@@ -374,7 +396,10 @@ export async function restoreWorkspace(
 						}
 						return;
 					}
-					return { path: f.dest, content: await body.bytes() };
+					const content = await body.bytes();
+					if (approved && (await sha256Hex(content)) !== approved.get(f.key)?.sha256)
+						throw new PublicPublicationIntegrityError('Public publication SHA-256 mismatch');
+					return { path: f.dest, content };
 				}),
 			),
 		);
