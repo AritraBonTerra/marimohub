@@ -1,4 +1,4 @@
-import { readPublicAccess, matchesPoolAccess } from './publicAccess';
+import { readPublicAccess, matchesPoolAccess, publicationPolicy } from './publicAccess';
 import type { PromiseMemo } from '@marimo-hub/core/async';
 import { weakMemo } from '@marimo-hub/core/cache';
 import { sessionResponseSchemas } from '@marimo-hub/core/session-response';
@@ -717,6 +717,27 @@ async function retireSessions(deps: ApiDeps, records: Session[]): Promise<boolea
 	return stopped.every(Boolean);
 }
 
+async function livePublicNotebooks(deps: ApiDeps, pid: ProjectId) {
+	const sessions = await listUnstoppedPublicApps(deps, pid);
+	return [...new Set(sessions.map((s) => s.notebook_id))];
+}
+
+function bindPublicApp(deps: ApiDeps, pid: ProjectId, nid: NotebookId) {
+	return deps.services.publicPublications.bindIntegrations(
+		pid,
+		nid,
+		deps.services.deepLinks,
+		publicationPolicy(deps),
+	);
+}
+
+// Capture the old revision before a rotation replaces it or a deletion removes it.
+export async function bindLivePublicApps(deps: ApiDeps, pid: ProjectId) {
+	await mapWithConcurrency(await livePublicNotebooks(deps, pid), BUCKET_SCAN_CONCURRENCY, (nid) =>
+		bindPublicApp(deps, pid, nid),
+	);
+}
+
 /**
  * Retire the public sandboxes of a notebook (or whole project) that its current
  * public access does not cover, without disrupting authenticated member sessions.
@@ -730,13 +751,10 @@ export async function retirePublicApps(
 ): Promise<boolean> {
 	const notebookIds = nid
 		? [nid]
-		: await listUnstoppedPublicApps(deps, pid).then(
-				(sessions) => [...new Set(sessions.map((s) => s.notebook_id))],
-				(err: unknown) => {
-					logPublicRetireFailure(pid, null, err);
-					return null;
-				},
-			);
+		: await livePublicNotebooks(deps, pid).catch((err: unknown) => {
+				logPublicRetireFailure(pid, null, err);
+				return null;
+			});
 	if (!notebookIds) return false;
 	const stopped = await mapWithConcurrency(notebookIds, BUCKET_SCAN_CONCURRENCY, (notebookId) =>
 		retireNotebookPublicApps(deps, pid, notebookId, integrationId).catch((err: unknown) => {
@@ -754,8 +772,8 @@ async function retireNotebookPublicApps(
 	integrationId?: string,
 ): Promise<boolean> {
 	if (integrationId) {
-		const current = await deps.services.publicPublications.current(pid, nid);
-		if (!current?.approved_integrations?.some((entry) => entry.id === integrationId)) return true;
+		const binding = await bindPublicApp(deps, pid, nid);
+		if (!binding?.approved.some((entry) => entry.id === integrationId)) return true;
 	}
 	const readState = async () => readPublicAccess(deps, pid, nid);
 	const fences = await Promise.allSettled(

@@ -51,6 +51,7 @@ import {
 import { PublicIntegrationsUnavailableError } from '../publicAccess';
 import { authorizeProxyRequest } from '../sandboxProxy';
 import { makeFakeSnapshotCompute } from '../testing/snapshotCompute';
+import { retirePublicApps } from '../shared';
 import { sweepAppPools } from '../appPools';
 
 const PUBLIC_SECRET = 'test-public-app-links-signing-secret-32-bytes!';
@@ -1948,7 +1949,7 @@ describe('Publication integration approval', () => {
 		);
 	});
 
-	it.each(['migration', 'create'])(
+	it.each(['migration', 'create', 'rollback create', 'rollback enable', 'rollback reconcile'])(
 		'freezes idle legacy links before an addition via %s',
 		async (via) => {
 			const t = await setup();
@@ -1965,7 +1966,27 @@ describe('Publication integration approval', () => {
 				JSON.stringify({ ...publication, approved_integrations: undefined }),
 			);
 			expect(await t.live()).toEqual([]);
-			if (via === 'migration') {
+			if (via.startsWith('rollback')) {
+				vi.spyOn(t.client.deps.services.migrations, 'isComplete').mockReturnValue(true);
+			}
+			if (via === 'rollback enable' || via === 'rollback reconcile') {
+				const later = await t.add();
+				const disabled = await t.integrations.update(pid, later.id, { enabled: false }, ACTOR);
+				const path = `/projects/${pid}/integrations`;
+				const response =
+					via === 'rollback enable'
+						? await t.client.request('PATCH', `${path}/${later.id}`, { enabled: true })
+						: await t.client.request('POST', `${path}/reconcile/apply`, {
+								desired: {
+									mode: 'upsert',
+									kind: later.kind,
+									name: later.name,
+									config: { script: 'echo later' },
+								},
+								expected: { state: 'existing', id: later.id, revision: disabled.updated_at },
+							});
+				expect(response.status).toBe(200);
+			} else if (via === 'migration') {
 				const { migrations } = createServices(bucket, undefined, {
 					publicIntegrationMigration: { enabled: true, integrations: t.integrations },
 				});
@@ -2107,6 +2128,42 @@ describe('Publication integration approval', () => {
 			expect(await t.live()).toHaveLength(0);
 			expect((await t.start()).status).toBe(503);
 			expect((await t.publish()).status).toBe(409);
+		},
+	);
+
+	it('binds a legacy head first encountered during retirement and rejects stale pins', async () => {
+		const t = await legacyRecords();
+		await t.integrations.update(
+			t.pid,
+			t.original.id,
+			{ config: { script: 'echo rotated' } },
+			ACTOR,
+		);
+		await retirePublicApps(t.client.deps, t.pid, undefined, t.original.id);
+		expect(await t.live()).toHaveLength(1);
+		expect((await t.heartbeat(t.plain.visit_token)).status).toBe(200);
+	});
+
+	it.each(['rotate', 'delete', 'disable'])(
+		'retires a rollback session immediately on %s',
+		async (change) => {
+			const t = await legacyRecords();
+			vi.spyOn(t.client.deps.services.migrations, 'isComplete').mockReturnValue(true);
+			const path = `/projects/${t.pid}/integrations/${t.original.id}`;
+			const response =
+				change === 'delete'
+					? await t.client.request('DELETE', path)
+					: await t.client.request(
+							'PATCH',
+							path,
+							change === 'disable' ? { enabled: false } : { config: { script: 'echo rotated' } },
+						);
+			expect(response.status).toBe(200);
+			expect(
+				(await t.live()).map((session) => session.allow_project_integrations ?? false),
+			).toEqual([false]);
+			expect((await t.heartbeat(t.plain.visit_token)).status).toBe(200);
+			expect((await t.start()).status).toBe(503);
 		},
 	);
 
