@@ -1909,11 +1909,11 @@ async function startNotebookSessionOnce(
 		: undefined;
 	if (previewRecord && !previewAvailable(previewRecord))
 		throw new NotFoundError('Preview not found');
-	const binding = await policy?.bind();
+	const initialBinding = await policy?.bind();
 	input.onAuthorized?.();
 	// Sessions must end before their credentials, security context, or preview expires.
 	const authorizationExpiresAt =
-		binding?.authorizationExpiresAt ??
+		initialBinding?.authorizationExpiresAt ??
 		earliestDeadline(
 			entitlementAuthorizationDeadline(user),
 			earliestDeadline(
@@ -2292,7 +2292,7 @@ async function startNotebookSessionOnce(
 			)
 				throw new NotFoundError('Preview not found');
 		}
-		await binding?.reuse(appPool, reusableCandidate, admission?.newGeneration);
+		await initialBinding?.reuse(appPool, reusableCandidate, admission?.newGeneration);
 		const [reusableTightened, reusableGrants] = await Promise.all([
 			authorizeReuse(reusableCandidate),
 			grants(reusableCandidate),
@@ -2328,7 +2328,7 @@ async function startNotebookSessionOnce(
 			// Probing and surface startup can overlap a stop or an authorization update.
 			if (mode === 'edit') reusable = await revalidateEditorReuse(reusable);
 			// A republish during the probe must not hand out the superseded sandbox.
-			await binding?.recheckAccess();
+			await initialBinding?.recheckAccess();
 			const currentGrants = (await accept(reusable, true)) ?? reusableGrants;
 			const response = toSessionResponse(reusable, currentGrants, deps.theme?.session_links);
 			return {
@@ -2513,6 +2513,7 @@ async function startNotebookSessionOnce(
 	observer.tag('compute_profile', requestedComputeProfile.name);
 	observer.tag('notebook_id', origin?.notebook_id ?? nid);
 	try {
+		const binding = admission?.firstMember ? await policy?.bind(true) : initialBinding;
 		// Sessions and jobs share credential resolution. Viewer sandboxes exclude project credentials.
 		const sessionWorkload: WorkloadRef = { kind: 'session', id: sessionId };
 		const federatedCredentials = federatedCredentialsFor(deps, project, sessionWorkload, {

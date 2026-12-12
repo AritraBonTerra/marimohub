@@ -106,6 +106,33 @@ describe('Public app links', () => {
 		},
 	);
 
+	it('keeps a cold start through the next sweep when rollback reclaimed another slug', async () => {
+		const { bucket, services, project, notebook } = await setupProjectAndNotebook();
+		const client = createTestApi({ bucket, deps: { publicApps: makePublicConfig() } });
+		await publishLink(client, project.id, notebook.id, { slug: 'original' });
+		const original = await services.deepLinks.resolvePublic('original');
+		const held = await services.deepLinks.register('second', original.target, ACTOR);
+		await services.deepLinks.release(held.slug, held.target, held.registration_id);
+		// The older writer reuses the marker without updating the inactive candidate.
+		await bucket.put(
+			paths.deepLink(held.slug),
+			JSON.stringify({
+				...original,
+				slug: held.slug,
+				registration_id: '01J00000000000000000000001',
+				access: { ...original.access, grant_id: '01J00000000000000000000002' },
+			}),
+		);
+
+		await openVisit(client, original.slug);
+		const sessions = await services.sessions.listActivePublicApps();
+		expect(sessions).toHaveLength(1);
+		await sweepAppPools(client.deps);
+		expect(await services.sessions.listActivePublicApps()).toMatchObject([
+			{ session_id: sessions[0].session_id },
+		]);
+	});
+
 	it('logs resolved public IDs without the slug, query or token on failure', async () => {
 		const { bucket, project, notebook } = await setupProjectAndNotebook();
 		const client = createTestApi({ bucket, deps: { publicApps: makePublicConfig() } });

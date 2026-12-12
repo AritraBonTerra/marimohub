@@ -101,13 +101,14 @@ export function publicSessionPolicy(
 		release(sessionId: SessionId) {
 			return admissions.release(sessionId);
 		},
-		async bind() {
-			// The grant check already reconciled a reused slug before admission.
+		async bind(firstMember = false) {
+			// The visit checks only its own grant. Before the first member starts, recover
+			// other slugs reclaimed by older writers so the next sweep sees the same state.
 			const admissionState = await deps.services.deepLinks.publicAccessState(
 				pid,
 				nid,
 				undefined,
-				'indexed',
+				firstMember ? 'reconcile' : 'indexed',
 			);
 			const publicAccessState = sessionAccessState(admissionState, integrated);
 			const recheckAccess = async (...labels: unknown[]) => {
