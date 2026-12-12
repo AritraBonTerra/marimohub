@@ -47,7 +47,7 @@ import { WarmPoolRecordSchema } from '../services/runtime/WarmPoolStore';
 import { PublicAdmissionsSchema } from '../services/runtime/PublicAdmissionStore';
 import { AppPoolSchema } from '../services/runtime/AppPoolRouter';
 import { ThumbnailRecordSchema } from '../services/content/ThumbnailService';
-import { DeepLinkRecordSchema } from '../deepLinks';
+import { DeepLinkCandidatesSchema, DeepLinkRecordSchema } from '../deepLinks';
 import { PublicPublicationHeadSchema, PublicPublicationManifestSchema } from '../publicPublication';
 import type { z } from 'zod';
 import {
@@ -321,6 +321,16 @@ const objects: BucketObject[] = [
 		key: paths.deepLink('{slug}'),
 		schema: DeepLinkRecordSchema,
 		summary: 'Authoritative slug mapping or released marker.',
+		mutability: 'cas',
+		owner: 'DeepLinkService',
+		tag: 'deep-links',
+	},
+	{
+		name: 'DeepLinkCandidates',
+		key: notebook.deepLinkCandidates,
+		schema: DeepLinkCandidatesSchema,
+		summary:
+			'Notebook-local registration candidates, checked against the authoritative slug mappings.',
 		mutability: 'cas',
 		owner: 'DeepLinkService',
 		tag: 'deep-links',

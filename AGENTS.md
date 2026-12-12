@@ -197,7 +197,7 @@ These CAS-managed records also have one writer each:
 - `ThumbnailService` owns each notebook-local `thumbnail.json` CAS record, immutable
   `thumbnails/{id}.png` images, and create-once `thumbnail-attempts/{sandbox-id}.json` markers.
 - `DeepLinkService` owns each slug at `_system/deep-links/{slug}.json` and each
-  notebook-local `deep-links/{slug}.json` index marker. Global records use CAS
+  notebook-local `deep-links/{slug}.json` marker and `deep-link-candidates.json` CAS index. Global records use CAS
   release markers and must not be deleted.
 - `PublicPublicationService` owns each notebook's `public-publication.json` CAS head, including the once-only integration snapshot and grant scopes for legacy publications, and
   its immutable `public-publications/{publication-id}/` manifests and staged files. It

@@ -2,7 +2,12 @@ import { ulid } from 'ulidx';
 import type { Bucket } from '../../ports/bucket';
 import type { Metrics } from '../../ports/metrics';
 import { noopMetrics } from '../../ports/metrics';
-import { DeepLinkRecordSchema, DeepLinkSlugSchema, isPublicDeepLink } from '../../deepLinks';
+import {
+	DeepLinkCandidatesSchema,
+	DeepLinkRecordSchema,
+	DeepLinkSlugSchema,
+	isPublicDeepLink,
+} from '../../deepLinks';
 import type { DeepLink, DeepLinkAccess, DeepLinkTarget } from '../../deepLinks';
 import { ConflictError, NotFoundError, ValidationError } from '../../errors';
 import { NotebookId } from '../../ids';
@@ -15,6 +20,8 @@ import { sha256Hex } from '../../internal/sha256';
 import { putIfAbsent, withCasRetry } from '../catalog/cas';
 import { listAllKeys, listAllPrefixes } from '../catalog/storage';
 import { PublicPublicationService, readPublicPublicationHead } from './PublicPublicationService';
+
+type Candidate = Pick<DeepLink, 'slug' | 'registration_id'>;
 
 function sameTarget(a: DeepLinkTarget, b: DeepLinkTarget): boolean {
 	return a.kind === b.kind && a.project_id === b.project_id && a.notebook_id === b.notebook_id;
@@ -32,10 +39,8 @@ export class DeepLinkService {
 		nid: NotebookId,
 		bucket = this.bucket,
 	): Promise<void> {
-		const prefix = paths.project(source).notebook(nid).deepLinksPrefix;
-		for (const key of await listAllKeys(bucket, prefix)) {
-			const slug = key.slice(prefix.length).replace(/\.json$/, '');
-			await putIfAbsent(bucket, paths.project(destination).notebook(nid).deepLinkIndex(slug), '');
+		const target = { kind: 'app', project_id: source, notebook_id: nid } as const;
+		for (const { slug } of await this.list(target)) {
 			await withCasRetry(bucket, async (cas) => {
 				const current = await this.read(slug);
 				if (
@@ -45,6 +50,10 @@ export class DeepLinkService {
 					current.record.target.notebook_id !== nid
 				)
 					return;
+				await this.index(
+					{ ...current.record, target: { ...target, project_id: destination } },
+					bucket,
+				);
 				await cas.put(
 					paths.deepLink(slug),
 					JSON.stringify({
@@ -285,12 +294,6 @@ export class DeepLinkService {
 	async register(slug: string, target: DeepLinkTarget, actor: UserId): Promise<DeepLink> {
 		this.slug(slug);
 		if (!(await this.targetExists(target))) throw new NotFoundError('Notebook not found');
-		// Index first: a crash can leave a candidate, but never an undiscoverable live registration.
-		await putIfAbsent(
-			this.bucket,
-			paths.project(target.project_id).notebook(target.notebook_id).deepLinkIndex(slug),
-			'',
-		);
 		const next: DeepLink = {
 			schema_version: 1,
 			registration_id: ulid(),
@@ -311,6 +314,7 @@ export class DeepLinkService {
 						throw new ConflictError('This app slug is already registered');
 					}
 				}
+				await this.index(next);
 				await cas.put(
 					paths.deepLink(slug),
 					JSON.stringify(next),
@@ -351,11 +355,6 @@ export class DeepLinkService {
 			throw new ConflictError('App link has changed; refresh and try again');
 		}
 		if (from === to) return old;
-		await putIfAbsent(
-			this.bucket,
-			paths.project(target.project_id).notebook(target.notebook_id).deepLinkIndex(to),
-			'',
-		);
 		const next: DeepLink = {
 			...old,
 			registration_id: ulid(),
@@ -374,6 +373,7 @@ export class DeepLinkService {
 					this.metrics.increment('deep_links.registration_conflicts');
 					throw new ConflictError('This app slug is already registered');
 				}
+				await this.index(next);
 				await cas.put(
 					paths.deepLink(to),
 					JSON.stringify(next),
@@ -410,6 +410,7 @@ export class DeepLinkService {
 			);
 			return true;
 		});
+		if (released) await this.unindex(target, from, registrationId);
 		if (!released || !(await this.targetExists(target))) {
 			await this.release(to, target, next.registration_id);
 			if (!released) throw new ConflictError('App link has changed; refresh and try again');
@@ -442,7 +443,7 @@ export class DeepLinkService {
 	}
 
 	async release(slug: string, target: DeepLinkTarget, registrationId: string): Promise<boolean> {
-		return withCasRetry(this.bucket, async (cas) => {
+		const retire = await withCasRetry(this.bucket, async (cas) => {
 			const current = await this.read(slug);
 			if (!current || 'released' in current.record) return true;
 			if (
@@ -458,19 +459,87 @@ export class DeepLinkService {
 			);
 			return isPublicDeepLink(current.record);
 		});
+		await this.unindex(target, slug, registrationId);
+		return retire;
+	}
+
+	private async index({ target, slug, registration_id }: DeepLink, bucket = this.bucket) {
+		// Both indexes precede the global claim so a crash cannot hide a registration on rollback.
+		const nb = paths.project(target.project_id).notebook(target.notebook_id);
+		await putIfAbsent(bucket, nb.deepLinkIndex(slug), '');
+		await this.candidates(
+			target,
+			(entries) => {
+				if (
+					entries.some((entry) => entry.registration_id === registration_id && entry.slug === slug)
+				)
+					return entries;
+				return [...entries, { slug, registration_id }];
+			},
+			bucket,
+		);
+	}
+
+	private async unindex(target: DeepLinkTarget, slug: string, id: string) {
+		// A delayed release must never remove a replacement registration.
+		// The global release already took effect. A stale candidate must not block retirement.
+		await this.candidates(target, (entries) => {
+			const next = entries.filter((entry) => entry.slug !== slug || entry.registration_id !== id);
+			return next.length === entries.length ? entries : next;
+		}).catch(() => this.metrics.increment('deep_links.index_cleanup_errors'));
+	}
+
+	private async candidates(
+		target: DeepLinkTarget,
+		update?: (entries: Candidate[]) => Candidate[],
+		bucket = this.bucket,
+	) {
+		const nb = paths.project(target.project_id).notebook(target.notebook_id);
+		const key = nb.deepLinkCandidates;
+		return withCasRetry(bucket, async (cas) => {
+			const object = await bucket.get(key);
+			const entries = object
+				? (await readStored(DeepLinkCandidatesSchema, object, key)).entries
+				: await this.legacyCandidates(target);
+			const existing = entries ?? [];
+			const next = update ? update(existing) : existing;
+			// Delayed cleanup after hard deletion must not recreate a notebook with an empty index.
+			if (!object && next.length === 0 && (!entries || !(await this.targetExists(target))))
+				return next;
+			if (!object || next !== existing)
+				await cas.put(
+					key,
+					JSON.stringify({ schema_version: 1, entries: next }),
+					object ? { onlyIfEtagMatches: object.etag } : { onlyIfNotExists: true },
+				);
+			return next;
+		});
+	}
+
+	private async legacyCandidates(target: DeepLinkTarget) {
+		const prefix = paths.project(target.project_id).notebook(target.notebook_id).deepLinksPrefix;
+		const keys = await listAllKeys(this.bucket, prefix);
+		if (keys.length === 0) return null;
+		const links = await mapWithConcurrency(keys, BUCKET_SCAN_CONCURRENCY, async (key) => {
+			const slug = key.slice(prefix.length).replace(/\.json$/, '');
+			const current = await this.read(slug);
+			return current && !('released' in current.record) && sameTarget(current.record.target, target)
+				? [{ slug, registration_id: current.record.registration_id }]
+				: [];
+		});
+		return links.flat();
 	}
 
 	async list(target: DeepLinkTarget): Promise<DeepLink[]> {
-		const prefix = paths.project(target.project_id).notebook(target.notebook_id).deepLinksPrefix;
-		const keys = await listAllKeys(this.bucket, prefix);
-		const candidates = await mapWithConcurrency(keys, BUCKET_SCAN_CONCURRENCY, async (key) => {
-			const slug = key.slice(prefix.length).replace(/\.json$/, '');
+		const entries = await this.candidates(target);
+		const slugs = [...new Set(entries.map((entry) => entry.slug))].sort();
+		const links = await mapWithConcurrency(slugs, BUCKET_SCAN_CONCURRENCY, async (slug) => {
 			const current = await this.read(slug);
 			return current && !('released' in current.record) && sameTarget(current.record.target, target)
 				? current.record
 				: null;
 		});
-		return candidates.filter((link): link is DeepLink => link !== null);
+		return links.filter((link) => link !== null);
 	}
 
 	async releaseNotebook(projectId: ProjectId, notebookId: NotebookId): Promise<void> {

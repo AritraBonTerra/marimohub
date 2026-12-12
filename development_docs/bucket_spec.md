@@ -1179,7 +1179,11 @@ Existing notebooks need no migration.
 - `_system/deep-links/{slug}.json`: the authoritative mapping, or a released marker.
 - `projects/{pid}/notebooks/{nid}/deep-links/{slug}.json`: an empty index marker
   for notebook-local lists. The service writes it before the global registration.
-  Lists check ownership against the global record, so stale markers are harmless.
+  These markers remain available to older readers.
+- `projects/{pid}/notebooks/{nid}/deep-link-candidates.json`: a CAS index seeded
+  from legacy markers on first use. Claims add their slug and registration ID before
+  writing the global mapping. Release removes only that generation. Lists verify
+  ownership against the global record, so interrupted claims cannot grant access.
 
 Registration uses create-if-absent or ETag compare-and-swap (CAS). Release uses
 CAS to replace the mapping with a marker. The bucket has no conditional delete.

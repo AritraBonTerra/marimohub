@@ -47,6 +47,7 @@ export interface NotebookPaths extends LocalWorkspacePaths {
 	thumbnailImages: string;
 	thumbnailAttempt: (sandboxId: string) => string;
 	thumbnailImage: (id: string) => string;
+	deepLinkCandidates: string;
 	deepLinksPrefix: string;
 	deepLinkIndex: (slug: string) => string;
 	/** CAS head naming the notebook's one approved public publication. */
@@ -267,6 +268,7 @@ function notebookPaths(projectBase: string, nid: NotebookId): NotebookPaths {
 		deps: workspace.workspaceFile('pyproject.toml'),
 		version: (vid: VersionId) => versionPaths(base, vid),
 		jobsPrefix: `${base}/jobs/`,
+		deepLinkCandidates: `${base}/deep-link-candidates.json`,
 		deepLinksPrefix: `${base}/deep-links/`,
 		deepLinkIndex: (slug: string) => `${base}/deep-links/${slug}.json`,
 		publicPublication: `${base}/public-publication.json`,
