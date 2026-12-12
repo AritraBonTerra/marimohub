@@ -524,7 +524,7 @@ export interface paths {
 		};
 		/**
 		 * Inspect public app pools
-		 * @description Read-only snapshot of recorded public pool members, assignments and visit leases. Scans one page of up to 250 records across both namespaces. Empty deletion markers count toward the limit and are omitted. The incomplete flag indicates truncation or an unreadable record. Requires a super-admin browser session.
+		 * @description Read-only snapshot of recorded public pool members, assignments and visit leases. Scans one page of up to 250 records across both namespaces. Empty deletion markers count toward the limit and are omitted. Pass next_cursor as cursor to continue. The incomplete flag indicates truncation or an unreadable record. Requires a super-admin browser session.
 		 */
 		get: operations['admin.runtime.publicPools'];
 		put?: never;
@@ -9730,7 +9730,9 @@ export interface operations {
 	};
 	'admin.runtime.publicPools': {
 		parameters: {
-			query?: never;
+			query?: {
+				cursor?: string;
+			};
 			header?: never;
 			path?: never;
 			cookie?: never;
@@ -9748,6 +9750,7 @@ export interface operations {
 						success: true;
 						data: {
 							incomplete: boolean;
+							next_cursor: string | null;
 							pools: {
 								/** @enum {string} */
 								namespace: 'public' | 'public-integrations';

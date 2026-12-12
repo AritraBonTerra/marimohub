@@ -159,8 +159,8 @@ export class AppPoolStore {
 			: null;
 	}
 
-	static async inspectPublic(bucket: Bucket) {
-		const page = await bucket.list({ prefix: paths.publicAppPoolsPrefix, limit: 250 });
+	static async inspectPublic(bucket: Bucket, cursor?: string) {
+		const page = await bucket.list({ prefix: paths.publicAppPoolsPrefix, limit: 250, cursor });
 		const scans = await Promise.all(
 			(['public', 'public-integrations'] as const).map(async (namespace) => {
 				const store = new AppPoolStore(bucket, undefined, namespace);
@@ -171,7 +171,11 @@ export class AppPoolStore {
 				return { ...scan, namespace };
 			}),
 		);
-		return { incomplete: page.truncated || scans.some((scan) => scan.incomplete), scans };
+		return {
+			next_cursor: page.cursor ?? null,
+			incomplete: page.truncated || scans.some((scan) => scan.incomplete),
+			scans,
+		};
 	}
 
 	async inspectAll() {

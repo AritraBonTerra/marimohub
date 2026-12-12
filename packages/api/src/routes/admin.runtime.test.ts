@@ -74,6 +74,7 @@ describe('GET /admin/runtime', () => {
 		const data = await expectOk(res, 'admin.runtime.publicPools');
 		expect(data).toEqual({
 			incomplete: false,
+			next_cursor: null,
 			pools: ['public', 'public-integrations'].map((namespace) => ({
 				namespace,
 				project_id: pid,
@@ -92,25 +93,32 @@ describe('GET /admin/runtime', () => {
 		expect(del).not.toHaveBeenCalled();
 	});
 
-	it('marks a truncated public pool scan incomplete without fetching another page', async () => {
+	it('pages past an entire page of public pool deletion markers', async () => {
 		const {
 			request,
 			deps: { bucket },
 		} = await runtimeApi();
-		const list = bucket.list.bind(bucket);
-		const scan = vi.spyOn(bucket, 'list').mockImplementation(async (options) => {
-			if (options?.prefix !== paths.publicAppPoolsPrefix) return list(options);
-			return { objects: [], truncated: true, cursor: 'more', delimitedPrefixes: [] };
+		const pid = createProjectId();
+		const ids = Array.from({ length: 251 }, () => createNotebookId()).sort();
+		const store = new AppPoolStore(bucket, undefined, 'public');
+		for (const nid of ids) {
+			await store.mutate(pid, nid, (pool) => ({
+				pool:
+					nid === ids.at(-1)
+						? { ...pool, last_presence_write_at: Date.now() }
+						: { ...pool, deleted_at: Date.now() },
+				value: undefined,
+			}));
+		}
+		const path = '/admin/runtime/public-pools';
+		const first = await expectOk(await request('GET', path), 'admin.runtime.publicPools');
+		expect(first).toEqual({ pools: [], incomplete: true, next_cursor: expect.any(String) });
+		const next = await request('GET', `${path}?cursor=${encodeURIComponent(first.next_cursor!)}`);
+		expect(await expectOk(next, 'admin.runtime.publicPools')).toMatchObject({
+			pools: [{ notebook_id: ids.at(-1) }],
+			incomplete: false,
+			next_cursor: null,
 		});
-		expect(
-			await expectOk(
-				await request('GET', '/admin/runtime/public-pools'),
-				'admin.runtime.publicPools',
-			),
-		).toEqual({ pools: [], incomplete: true });
-		expect(
-			scan.mock.calls.filter(([options]) => options?.prefix === paths.publicAppPoolsPrefix),
-		).toHaveLength(1);
 	});
 
 	it('projects safe runtime fields, reports policy, and shares cached reads', async () => {

@@ -464,14 +464,16 @@ const inspectPublicPools = createRoute({
 	tags: ['Admin'],
 	summary: 'Inspect public app pools',
 	description:
-		'Read-only snapshot of recorded public pool members, assignments and visit leases. Scans one page of up to 250 records across both namespaces. Empty deletion markers count toward the limit and are omitted. The incomplete flag indicates truncation or an unreadable record. Requires a super-admin browser session.',
+		'Read-only snapshot of recorded public pool members, assignments and visit leases. Scans one page of up to 250 records across both namespaces. Empty deletion markers count toward the limit and are omitted. Pass next_cursor as cursor to continue. The incomplete flag indicates truncation or an unreadable record. Requires a super-admin browser session.',
 	security: SESSION_ONLY_SECURITY,
+	request: { query: z.object({ cursor: z.string().optional() }) },
 	responses: {
 		200: jsonContent(
 			z.object({
 				success: z.literal(true),
 				data: z.object({
 					incomplete: z.boolean(),
+					next_cursor: z.string().nullable(),
 					pools: z.array(
 						z.object({
 							namespace: z.enum(publicPoolNamespaces),
@@ -640,7 +642,10 @@ app.openapi(inspectPublicPools, async (c) => {
 	assertSessionAuthenticated(c, 'inspect public app pools');
 	await assertSuperAdmin(c.get('user'), deps);
 	c.header('Cache-Control', 'no-store');
-	const { scans, incomplete } = await AppPoolStore.inspectPublic(deps.bucket);
+	const { scans, incomplete, next_cursor } = await AppPoolStore.inspectPublic(
+		deps.bucket,
+		c.req.valid('query').cursor,
+	);
 	const pools = scans.flatMap(({ namespace, entries }) =>
 		entries.flatMap(({ project_id, notebook_id, pool }) => {
 			if (
@@ -667,7 +672,7 @@ app.openapi(inspectPublicPools, async (c) => {
 			];
 		}),
 	);
-	return c.json({ success: true as const, data: { incomplete, pools } }, 200);
+	return c.json({ success: true as const, data: { incomplete, next_cursor, pools } }, 200);
 });
 
 app.openapi(inspectRuntime, async (c) => {

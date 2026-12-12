@@ -10678,9 +10678,16 @@ paths:
       description: Read-only snapshot of recorded public pool members, assignments and
         visit leases. Scans one page of up to 250 records across both
         namespaces. Empty deletion markers count toward the limit and are
-        omitted. The incomplete flag indicates truncation or an unreadable
-        record. Requires a super-admin browser session.
+        omitted. Pass next_cursor as cursor to continue. The incomplete flag
+        indicates truncation or an unreadable record. Requires a super-admin
+        browser session.
       security: *a6
+      parameters:
+        - schema:
+            type: string
+          required: false
+          name: cursor
+          in: query
       responses:
         '200':
           description: Public pool snapshot
@@ -10698,6 +10705,10 @@ paths:
                     properties:
                       incomplete:
                         type: boolean
+                      next_cursor:
+                        type:
+                          - string
+                          - 'null'
                       pools:
                         type: array
                         items:
@@ -10750,6 +10761,7 @@ paths:
                             - visits
                     required:
                       - incomplete
+                      - next_cursor
                       - pools
                 required:
                   - success
