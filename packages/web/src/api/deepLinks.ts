@@ -177,7 +177,7 @@ export function usePublicationQuery(pid: string, nid: string, enabled: boolean) 
  * Hashes every eligible workspace file, so it is fetched only while a review is open, and only
  * reloaded on request so the list never changes under the owner.
  */
-export function usePublishPreviewQuery(pid: string, nid: string, enabled: boolean) {
+export function usePublishPreviewQuery(pid: string, nid: string) {
 	return useQuery({
 		queryKey: deepLinkKeys.publishPreview(pid, nid),
 		queryFn: ({ signal }) =>
@@ -187,7 +187,7 @@ export function usePublishPreviewQuery(pid: string, nid: string, enabled: boolea
 					signal,
 				}),
 			),
-		enabled,
+		refetchOnMount: 'always',
 		staleTime: 0,
 		gcTime: 0,
 		retry: false,
