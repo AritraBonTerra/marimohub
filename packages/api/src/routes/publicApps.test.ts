@@ -51,8 +51,6 @@ import {
 	publishLink,
 } from '../testing/publicApps';
 import { makeFakeSnapshotCompute } from '../testing/snapshotCompute';
-import { publicSessionPolicy } from './publicSessionPolicy';
-import { readPublicAccess } from '../publicAccess';
 import { retirePublicApps } from '../shared';
 import { sweepAppPools } from '../appPools';
 
@@ -108,7 +106,7 @@ describe('Public app links', () => {
 		},
 	);
 
-	async function rollbackFixture() {
+	it('keeps a cold start through the next sweep when rollback reclaimed another slug', async () => {
 		const { bucket, services, project, notebook } = await setupProjectAndNotebook();
 		const client = createTestApi({ bucket, deps: { publicApps: makePublicConfig() } });
 		await publishLink(client, project.id, notebook.id, { slug: 'original' });
@@ -125,11 +123,7 @@ describe('Public app links', () => {
 				access: { ...original.access, grant_id: '01J00000000000000000000002' },
 			}),
 		);
-		return { client, services, original, bucket, held };
-	}
 
-	it('keeps a cold start through the next sweep when rollback reclaimed another slug', async () => {
-		const { client, services, original } = await rollbackFixture();
 		await openVisit(client, original.slug);
 		const sessions = await services.sessions.listActivePublicApps();
 		expect(sessions).toHaveLength(1);
@@ -137,85 +131,6 @@ describe('Public app links', () => {
 		expect(await services.sessions.listActivePublicApps()).toMatchObject([
 			{ session_id: sessions[0].session_id },
 		]);
-	});
-
-	it.each(['reuse', 'reserve', 'changed'])(
-		'handles concurrent rollback repair during %s',
-		async (scenario) => {
-			const { client, services, original, bucket, held } = await rollbackFixture();
-			if (scenario === 'reserve') client.deps.publicApps!.poolPolicy.maxVisitsPerSession = 1;
-			const links = client.deps.services.deepLinks;
-			const snapshot = links.publicAccessSnapshot.bind(links);
-			let admitted = false;
-			let repairs = 0;
-			vi.spyOn(links, 'publicAccessSnapshot').mockImplementation(async (...args) => {
-				const result = await snapshot(...args);
-				if (!args[3] && args[4] === 'indexed' && !admitted) {
-					admitted = true;
-					// Finish the first launch while this visitor still holds the old index.
-					await openVisit(client, original.slug);
-				} else if (
-					admitted &&
-					args[4] === 'reconcile' &&
-					++repairs === 2 &&
-					scenario === 'changed'
-				) {
-					await bucket.put(
-						paths.deepLink(held.slug),
-						JSON.stringify({
-							schema_version: 1,
-							released: true,
-							registration_id: '01J00000000000000000000001',
-						}),
-					);
-				}
-				return result;
-			});
-			if (scenario === 'changed') {
-				const response = await client.app.request('/api/public/v1/visits', {
-					method: 'POST',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({ slug: original.slug }),
-				});
-				expect(response.status).toBe(503);
-				expect(await response.json()).toMatchObject({ error: { code: 'START_FAILED' } });
-			} else {
-				await openVisit(client, original.slug);
-				await sweepAppPools(client.deps);
-				expect(await services.sessions.listActivePublicApps()).toHaveLength(
-					scenario === 'reserve' ? 2 : 1,
-				);
-			}
-			expect(repairs).toBe(2);
-		},
-	);
-
-	it('rejects a grant revoked between reconciliation and the live recheck', async () => {
-		const { client, services, original, held } = await rollbackFixture();
-		const { project_id: pid, notebook_id: nid } = original.target;
-		const grantId = original.access.grant_id!;
-		const live = await readPublicAccess(client.deps, pid, nid, grantId);
-		assert(live);
-		const policy = publicSessionPolicy(client.deps, pid, nid, {
-			config: client.deps.publicApps!,
-			clientHash: 'visitor',
-			visitId: 'visit',
-			slug: original.slug,
-			registrationId: original.registration_id,
-			grantId,
-			publication: live.publication,
-		});
-		const binding = await policy.bind();
-		await policy.bind(true);
-		const links = client.deps.services.deepLinks;
-		const snapshot = links.publicAccessSnapshot.bind(links);
-		vi.spyOn(links, 'publicAccessSnapshot').mockImplementation(async (...args) => {
-			const result = await snapshot(...args);
-			if (args[4] === 'reconcile')
-				await services.deepLinks.release(held.slug, held.target, '01J00000000000000000000001');
-			return result;
-		});
-		await expect(binding.recheckAccess()).rejects.toMatchObject({ status: 409, code: 'CONFLICT' });
 	});
 
 	it('logs resolved public IDs without the slug, query or token on failure', async () => {

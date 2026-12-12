@@ -14,8 +14,6 @@ import type { PublicAppsConfig, ResolvedApiDeps } from '../context';
 import { matchesPublicState, readPublicAccess, sessionAccessState } from '../publicAccess';
 import type { LaunchPublication } from '../publicAccess';
 
-const ACCESS_CHANGED = 'Public access to this app changed. Retry shortly.';
-
 export interface PublicSessionAccess {
 	clientHash: string;
 	slug: string;
@@ -106,18 +104,18 @@ export function publicSessionPolicy(
 		async bind(firstMember = false) {
 			// The visit checks only its own grant. Before the first member starts, recover
 			// other slugs reclaimed by older writers so the next sweep sees the same state.
-			const snapshot = (mode: 'indexed' | 'reconcile') =>
-				deps.services.deepLinks.publicAccessSnapshot(pid, nid, undefined, undefined, mode);
-			let admission = await snapshot(firstMember ? 'reconcile' : 'indexed');
-			let canRepair = !firstMember;
-			const record = {
-				audience: 'public' as const,
-				public_publication_id: publication.publication_id,
-				public_access_state: sessionAccessState(admission?.state ?? null, integrated) ?? undefined,
-				source_version_id: undefined,
-				idle_timeout_ms: config.idleTimeoutMs,
-			};
-			const readLiveState = async () => {
+			// A launch racing that recovery fails its recheck once. The start returns 503 (START_FAILED on
+			// reuse, SERVICE_UNAVAILABLE from provisioning), which the public page retries; a visitor
+			// already polling that starting member sees it end and is offered Retry.
+			const admissionState = await deps.services.deepLinks.publicAccessState(
+				pid,
+				nid,
+				undefined,
+				firstMember ? 'reconcile' : 'indexed',
+			);
+			const publicAccessState = sessionAccessState(admissionState, integrated);
+			const recheckAccess = async (...labels: unknown[]) => {
+				assertUnlabeled(...labels);
 				const liveLink = await deps.services.deepLinks.resolvePublic(publicAccess.slug);
 				if (
 					!isPublicDeepLink(liveLink) ||
@@ -132,45 +130,30 @@ export function publicSessionPolicy(
 				// The state read at admission may already name a newer publication than this launch serves.
 				if (
 					!live ||
+					live.state !== admissionState ||
 					live.publication.approved_integrations.length !== approved.length ||
 					live.publication.publication_id !== publication.publication_id
 				) {
-					throw new ConflictError(ACCESS_CHANGED);
+					throw new ConflictError('Public access to this app changed. Retry shortly.');
 				}
-				return live.state;
-			};
-			const recheckAccess = async (...labels: unknown[]) => {
-				assertUnlabeled(...labels);
-				const state = await readLiveState();
-				const retry = canRepair;
-				canRepair = false;
-				if (state === admission?.state) return;
-				// Only recovered markers can account for the difference. Never absorb a grant change.
-				const previous = admission;
-				if (!retry || !previous?.inactive.size) throw new ConflictError(ACCESS_CHANGED);
-				const repaired = await snapshot('reconcile');
-				if (!repaired || repaired.state !== state) throw new ConflictError(ACCESS_CHANGED);
-				const retained = repaired.links.filter((link) => !previous.inactive.has(link.slug));
-				if (
-					retained.length !== previous.links.length ||
-					retained.some((link, i) => link.access.grant_id !== previous.links[i].access.grant_id) ||
-					(await readLiveState()) !== repaired.state
-				)
-					throw new ConflictError(ACCESS_CHANGED);
-				admission = repaired;
-				record.public_access_state = sessionAccessState(repaired.state, integrated) ?? undefined;
 			};
 
 			return {
 				authorizationExpiresAt: new Date(Date.now() + config.maxLifetimeMs).toISOString(),
 				// Staged files outlive version pruning, so public sessions do not pin a version.
-				record,
+				record: {
+					audience: 'public' as const,
+					public_publication_id: publication.publication_id,
+					public_access_state: publicAccessState ?? undefined,
+					source_version_id: undefined,
+					idle_timeout_ms: config.idleTimeoutMs,
+				},
 				recheckAccess,
 				async reuse(appPool: AppPoolService, reusableCandidate: Session, newGeneration?: string) {
 					await recheckAccess();
 					if (
-						reusableCandidate.public_access_state !== record.public_access_state ||
-						!matchesPublicState(reusableCandidate, admission?.state ?? null, approved)
+						reusableCandidate.public_access_state !== publicAccessState ||
+						!matchesPublicState(reusableCandidate, admissionState, approved)
 					) {
 						await appPool.invalidate(pid, nid, reusableCandidate.session_id);
 						throw new ConflictError('The app session ended. Retry shortly.');

@@ -2930,11 +2930,6 @@ async function startNotebookSessionOnce(
 				// it. Rechecking after publishing means either revocation sees this start or it sees
 				// the new access and unwinds.
 				await binding?.recheckAccess();
-				const state = binding?.record.public_access_state;
-				if (state && state !== session.public_access_state) {
-					createdSession = await sessions.rebindPublicStart(createdSession!, state);
-					session = createdSession.value;
-				}
 				prefetchWorkspace();
 			})
 			.step('admission', {

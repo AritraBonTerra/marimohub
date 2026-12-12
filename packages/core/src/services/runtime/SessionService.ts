@@ -810,25 +810,6 @@ export class SessionService {
 		);
 	}
 
-	async rebindPublicStart(session: KnownObject<Session>, state: string) {
-		return this.mutateWithEtag(
-			session.value.project_id,
-			session.value.session_id,
-			(current) => {
-				if (
-					current.audience !== 'public' ||
-					current.status !== 'starting' ||
-					current.stop ||
-					current.sandbox_reclaimed_at ||
-					current.public_access_state !== session.value.public_access_state
-				)
-					throw new ConflictError('The app session changed. Retry shortly.');
-				return { ...current, public_access_state: state };
-			},
-			session,
-		);
-	}
-
 	async recordAdmission(session: KnownObject<Session>): Promise<KnownObject<Session>> {
 		return this.mutateWithEtag(
 			session.value.project_id,
