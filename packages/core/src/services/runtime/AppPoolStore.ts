@@ -8,7 +8,7 @@ import { BUCKET_SCAN_CONCURRENCY } from '../../constants';
 import { mapWithConcurrency } from '../../concurrency';
 import { readForInspection } from './inspection';
 import { listAllObjects } from '../catalog/storage';
-import type { Bucket } from '../../ports/bucket';
+import type { Bucket, BucketObject } from '../../ports/bucket';
 import { noopMetrics } from '../../ports/metrics';
 import type { Metrics } from '../../ports/metrics';
 import { ConflictError, NotFoundError, UnavailableError } from '../../errors';
@@ -159,10 +159,28 @@ export class AppPoolStore {
 			: null;
 	}
 
+	static async inspectPublic(bucket: Bucket) {
+		const page = await bucket.list({ prefix: paths.publicAppPoolsPrefix, limit: 250 });
+		const scans = await Promise.all(
+			(['public', 'public-integrations'] as const).map(async (namespace) => {
+				const store = new AppPoolStore(bucket, undefined, namespace);
+				const objects = page.objects.filter(
+					({ key }) => key.endsWith('.integrations.json') === (namespace === 'public-integrations'),
+				);
+				const scan = await store.inspectObjects(paths.publicAppPoolsPrefix, objects);
+				return { ...scan, namespace };
+			}),
+		);
+		return { incomplete: page.truncated || scans.some((scan) => scan.incomplete), scans };
+	}
+
 	async inspectAll() {
 		const prefix =
 			this.namespace === 'authenticated' ? paths.appPoolsPrefix : paths.publicAppPoolsPrefix;
-		const objects = await listAllObjects(this.bucket, prefix);
+		return this.inspectObjects(prefix, await listAllObjects(this.bucket, prefix));
+	}
+
+	private async inspectObjects(prefix: string, objects: BucketObject[]) {
 		let incomplete = false;
 		const entries = await mapWithConcurrency(objects, BUCKET_SCAN_CONCURRENCY, async (object) => {
 			const [projectId, notebook] = object.key.slice(prefix.length).split('/');

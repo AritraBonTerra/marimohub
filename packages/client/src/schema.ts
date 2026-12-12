@@ -524,7 +524,7 @@ export interface paths {
 		};
 		/**
 		 * Inspect public app pools
-		 * @description Read-only snapshot of recorded public pool members, assignments and visit leases. Excludes empty deletion markers. Requires a super-admin browser session.
+		 * @description Read-only snapshot of recorded public pool members, assignments and visit leases. Scans one page of up to 250 records across both namespaces. Empty deletion markers count toward the limit and are omitted. The incomplete flag indicates truncation or an unreadable record. Requires a super-admin browser session.
 		 */
 		get: operations['admin.runtime.publicPools'];
 		put?: never;
@@ -1431,7 +1431,7 @@ export interface paths {
 		put?: never;
 		/**
 		 * Publish the reviewed notebook version and files for public app links
-		 * @description Copies the reviewed version and files into a new immutable publication for the notebook’s public links. A 409 means the publication, version, files or approved integrations changed since the review; the active publication is unchanged. Publishing stops every public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the publication is active but some sandboxes are still stopping. Repeating the same request retries the teardown without publishing again.
+		 * @description Copies the reviewed version and files into a new immutable publication for the notebook’s public links. A 409 leaves the active publication unchanged. Review changed inputs again. A damaged stored publication requires operator repair. Publishing stops every public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the publication is active but some sandboxes are still stopping. Repeating the same request retries the teardown without publishing again.
 		 */
 		post: operations['deep-links.publish'];
 		delete?: never;

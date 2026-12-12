@@ -65,7 +65,11 @@ describe('GET /admin/runtime', () => {
 		}
 		const put = vi.spyOn(bucket, 'put'),
 			del = vi.spyOn(bucket, 'delete');
+		const list = vi.spyOn(bucket, 'list');
 		const res = await request('GET', '/admin/runtime/public-pools');
+		expect(
+			list.mock.calls.filter(([options]) => options?.prefix === paths.publicAppPoolsPrefix),
+		).toEqual([[{ prefix: paths.publicAppPoolsPrefix, limit: 250 }]]);
 		expect(res.headers.get('cache-control')).toBe('no-store');
 		const data = await expectOk(res, 'admin.runtime.publicPools');
 		expect(data).toEqual({
@@ -86,6 +90,27 @@ describe('GET /admin/runtime', () => {
 			[],
 		);
 		expect(del).not.toHaveBeenCalled();
+	});
+
+	it('marks a truncated public pool scan incomplete without fetching another page', async () => {
+		const {
+			request,
+			deps: { bucket },
+		} = await runtimeApi();
+		const list = bucket.list.bind(bucket);
+		const scan = vi.spyOn(bucket, 'list').mockImplementation(async (options) => {
+			if (options?.prefix !== paths.publicAppPoolsPrefix) return list(options);
+			return { objects: [], truncated: true, cursor: 'more', delimitedPrefixes: [] };
+		});
+		expect(
+			await expectOk(
+				await request('GET', '/admin/runtime/public-pools'),
+				'admin.runtime.publicPools',
+			),
+		).toEqual({ pools: [], incomplete: true });
+		expect(
+			scan.mock.calls.filter(([options]) => options?.prefix === paths.publicAppPoolsPrefix),
+		).toHaveLength(1);
 	});
 
 	it('projects safe runtime fields, reports policy, and shares cached reads', async () => {

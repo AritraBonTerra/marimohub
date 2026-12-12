@@ -464,7 +464,7 @@ const inspectPublicPools = createRoute({
 	tags: ['Admin'],
 	summary: 'Inspect public app pools',
 	description:
-		'Read-only snapshot of recorded public pool members, assignments and visit leases. Excludes empty deletion markers. Requires a super-admin browser session.',
+		'Read-only snapshot of recorded public pool members, assignments and visit leases. Scans one page of up to 250 records across both namespaces. Empty deletion markers count toward the limit and are omitted. The incomplete flag indicates truncation or an unreadable record. Requires a super-admin browser session.',
 	security: SESSION_ONLY_SECURITY,
 	responses: {
 		200: jsonContent(
@@ -640,50 +640,34 @@ app.openapi(inspectPublicPools, async (c) => {
 	assertSessionAuthenticated(c, 'inspect public app pools');
 	await assertSuperAdmin(c.get('user'), deps);
 	c.header('Cache-Control', 'no-store');
-	const scans = await Promise.all(
-		publicPoolNamespaces.map(async (namespace) => {
-			const { entries, incomplete } = await new AppPoolStore(
-				deps.bucket,
-				undefined,
-				namespace,
-			).inspectAll();
-			const pools = entries.flatMap(({ project_id, notebook_id, pool }) => {
-				if (
-					!pool ||
-					(pool.deleted_at !== undefined &&
-						pool.members.length === 0 &&
-						pool.assignments.length === 0)
-				)
-					return [];
-				return [
-					{
-						project_id,
-						notebook_id,
-						namespace,
-						deleted: pool.deleted_at !== undefined,
-						members: pool.members.map(({ session_id, state, integrated }) => ({
-							session_id,
-							state,
-							integrated: namespace === 'public-integrations' || !!integrated,
-						})),
-						assignments: pool.assignments.length,
-						visits: pool.assignments.reduce((sum, assignment) => sum + assignment.visits.length, 0),
-					},
-				];
-			});
-			return { pools, incomplete };
+	const { scans, incomplete } = await AppPoolStore.inspectPublic(deps.bucket);
+	const pools = scans.flatMap(({ namespace, entries }) =>
+		entries.flatMap(({ project_id, notebook_id, pool }) => {
+			if (
+				!pool ||
+				(pool.deleted_at !== undefined &&
+					pool.members.length === 0 &&
+					pool.assignments.length === 0)
+			)
+				return [];
+			return [
+				{
+					project_id,
+					notebook_id,
+					namespace,
+					deleted: pool.deleted_at !== undefined,
+					members: pool.members.map(({ session_id, state, integrated }) => ({
+						session_id,
+						state,
+						integrated: namespace === 'public-integrations' || !!integrated,
+					})),
+					assignments: pool.assignments.length,
+					visits: pool.assignments.reduce((sum, assignment) => sum + assignment.visits.length, 0),
+				},
+			];
 		}),
 	);
-	return c.json(
-		{
-			success: true as const,
-			data: {
-				incomplete: scans.some((scan) => scan.incomplete),
-				pools: scans.flatMap((scan) => scan.pools),
-			},
-		},
-		200,
-	);
+	return c.json({ success: true as const, data: { incomplete, pools } }, 200);
 });
 
 app.openapi(inspectRuntime, async (c) => {
