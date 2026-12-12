@@ -581,7 +581,7 @@ async function mutateSecurityLabels(
 	if (labels !== undefined) {
 		await deps.services.deepLinks.downgradeProjectPublicLinks(pid);
 		// The labels are saved and the maintenance sweep keeps retiring their public sandboxes.
-		if (!(await retirePublicApps(deps, pid))) {
+		if (!(await retirePublicApps(deps, pid, { requestId: c.get('requestId') }))) {
 			throw new TeardownIncompleteError(
 				'The labels are saved. Some running public sessions are still stopping.',
 			);

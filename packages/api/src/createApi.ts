@@ -298,7 +298,7 @@ export function createApi(rawDeps: ApiDeps) {
 					user: c.get('user')?.id ?? null,
 					status: err.status,
 					...requestResourceContext(c.req.path),
-					error: describeError(err),
+					error: c.req.path.startsWith(PUBLIC_API_PREFIX) ? errorMetadata(err) : describeError(err),
 				});
 			}
 			return fail(c, err.code, err.message, err.status);
@@ -312,7 +312,7 @@ export function createApi(rawDeps: ApiDeps) {
 			user: c.get('user')?.id ?? null,
 			status: 500,
 			...requestResourceContext(c.req.path),
-			error: describeError(err),
+			error: c.req.path.startsWith(PUBLIC_API_PREFIX) ? errorMetadata(err) : describeError(err),
 		});
 		return fail(c, 'INTERNAL_ERROR', internalErrorMessage(c.get('requestId')), 500);
 	});
@@ -322,6 +322,8 @@ export function createApi(rawDeps: ApiDeps) {
 	app.use(`${API_PREFIX}/*`, requestId());
 	app.use('/api/sync/*', requestId());
 	app.use('/api/cli/*', requestId());
+	// Never copy anonymous header values into operational logs.
+	app.use(`${PUBLIC_API_PREFIX}/*`, requestId({ limitLength: 0 }));
 
 	const observeRejection: MiddlewareHandler<HonoEnv> = async (c, next) => {
 		await next();

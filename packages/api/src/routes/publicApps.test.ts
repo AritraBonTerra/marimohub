@@ -1,3 +1,4 @@
+import { captureLogEvents } from '../testing/logs';
 import { afterEach, assert, describe, expect, it, vi } from 'vitest';
 import {
 	ALL_APP_POOL_NAMESPACES,
@@ -168,8 +169,20 @@ describe('Public app links', () => {
 			if (failing === 'project') vi.spyOn(projects, 'getProject').mockRejectedValue(fail);
 			if (failing === 'notebook') vi.spyOn(notebooks, 'getNotebookMeta').mockRejectedValue(fail);
 
-			const res = await app.request('/api/public/v1/apps/sales');
+			using logs = vi.spyOn(console, 'log').mockImplementation(() => {});
+			const res = await app.request('/api/public/v1/apps/sales', {
+				headers: {
+					'X-Request-Id': 'visitor-token',
+					'X-Forwarded-For': '192.0.2.42',
+					[PUBLIC_VISIT_TOKEN_HEADER]: 'visitor-token',
+				},
+			});
 			expect(res.status).toBe(503);
+			const id = res.headers.get('X-Request-Id');
+			expect(id).toBeTruthy();
+			const lines = JSON.stringify(logs.mock.calls);
+			expect(lines).toContain(id);
+			expect(lines).not.toMatch(/secret storage detail|visitor-token|192\.0\.2\.42/);
 			expect(await res.text()).not.toContain('secret storage detail');
 		},
 	);
@@ -1979,7 +1992,7 @@ describe('Publication integration approval', () => {
 			{ config: { script: 'echo rotated' } },
 			ACTOR,
 		);
-		await retirePublicApps(t.client.deps, t.pid, undefined, t.original.id);
+		await retirePublicApps(t.client.deps, t.pid, { integrationId: t.original.id });
 		expect(await t.live()).toHaveLength(1);
 		expect((await t.heartbeat(t.plain.visit_token)).status).toBe(200);
 	});
@@ -2425,12 +2438,14 @@ describe('Public launches', () => {
 			t.nb.publicPublicationRecord(head.publication_id).file('data/approved.csv'),
 			'tampered\n',
 		);
+		const { events } = captureLogEvents('session_provision');
 		const response = await t.client.app.request('/api/public/v1/visits', {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({ slug: 'dash' }),
 		});
 		expect(response.status).toBe(503);
+		expect(events()).toMatchObject([{ request_id: response.headers.get('X-Request-Id') }]);
 		expect(await t.live()).toEqual([]);
 	});
 	it('restores only the publication: approved files, no unselected, hidden, or Git files', async () => {

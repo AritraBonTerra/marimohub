@@ -63,6 +63,7 @@ export class AppPoolService {
 		private readonly metrics: Metrics = noopMetrics,
 		private readonly now: () => number = Date.now,
 		namespace: AppPoolNamespace = 'authenticated',
+		private readonly requestId?: string,
 	) {
 		this.namespace = namespace;
 		this.store = new AppPoolStore(bucket, metrics, namespace);
@@ -198,6 +199,7 @@ export class AppPoolService {
 		logEvent({
 			level: 'info',
 			event: 'app_pool_admission',
+			request_id: this.requestId,
 			project_id: input.projectId,
 			notebook_id: input.notebookId,
 			operation,
@@ -271,6 +273,7 @@ export class AppPoolService {
 		logEvent({
 			level: 'info',
 			event: 'app_pool_provisioned',
+			request_id: this.requestId,
 			project_id: projectId,
 			notebook_id: notebookId,
 			session_id: sessionId,

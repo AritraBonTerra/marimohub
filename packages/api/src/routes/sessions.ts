@@ -1734,6 +1734,7 @@ export async function startNotebookSession(
 	let stopWaitMs = 0;
 	const observer = logObserver({
 		event: 'session_provision',
+		request_id: input.request.requestId,
 		client: sessionClientFor(input.user.credential.kind, input.request.via ?? 'rest'),
 		project_id: input.pid,
 		notebook_id: input.nid,
@@ -2202,6 +2203,7 @@ async function startNotebookSessionOnce(
 		deps.metrics,
 		undefined,
 		policy?.poolNamespace ?? 'authenticated',
+		request.requestId,
 	);
 	if (mode === 'app' && !sourceVersionId)
 		throw new ConflictError('The app has no committed version');

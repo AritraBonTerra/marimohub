@@ -17,7 +17,7 @@ import {
 import type { NotebookId, ProjectId } from '@marimo-hub/core';
 import type { Context } from 'hono';
 import type { HonoEnv } from '../context';
-import { describeError, logEvent } from '../log';
+import { errorMetadata, logEvent } from '../log';
 import {
 	assertProjectRole,
 	assertSessionAuthenticated,
@@ -410,7 +410,7 @@ app.openapi(
 					.catch(() => {});
 			}
 			// An unchanged request still retires earlier leftovers, so repeating it retries teardown.
-			if (!(await retirePublicApps(deps, pid, nid))) {
+			if (!(await retirePublicApps(deps, pid, { nid, requestId: c.get('requestId') }))) {
 				throw new TeardownIncompleteError(
 					'The change is saved. Some running sessions are still stopping.',
 				);
@@ -445,7 +445,7 @@ app.openapi(
 				})
 				.catch(() => {});
 		}
-		if (!(await retirePublicApps(deps, pid, nid))) {
+		if (!(await retirePublicApps(deps, pid, { nid, requestId: c.get('requestId') }))) {
 			throw new TeardownIncompleteError(
 				'Public access is off. Some running sessions are still stopping.',
 			);
@@ -525,10 +525,11 @@ app.openapi(publish, async (c) => {
 			event: 'public_publication_prune_failed',
 			project_id: pid,
 			notebook_id: nid,
-			error: describeError(err),
+			request_id: c.get('requestId'),
+			error: errorMetadata(err),
 		}),
 	);
-	const retired = await retirePublicApps(deps, pid, nid);
+	const retired = await retirePublicApps(deps, pid, { nid, requestId: c.get('requestId') });
 	await deps.services.deepLinks.syncPublicationHints(
 		{ kind: 'app', project_id: pid, notebook_id: nid },
 		deps.services.publicPublications,
@@ -589,7 +590,10 @@ app.openapi(
 				})
 				.catch(() => {});
 		}
-		if (link.access.mode === 'public' && !(await retirePublicApps(deps, pid, nid))) {
+		if (
+			link.access.mode === 'public' &&
+			!(await retirePublicApps(deps, pid, { nid, requestId: c.get('requestId') }))
+		) {
 			throw new TeardownIncompleteError(
 				'The app link is renamed. Some running sessions are still stopping.',
 			);
@@ -614,7 +618,7 @@ app.openapi({ ...release, path: `${notebookPath}/:slug{[\\s\\S]+}`, hide: true }
 		{ kind: 'app', project_id: pid, notebook_id: nid },
 		c.req.valid('query').registration_id,
 	);
-	if (retire && !(await retirePublicApps(deps, pid, nid))) {
+	if (retire && !(await retirePublicApps(deps, pid, { nid, requestId: c.get('requestId') }))) {
 		throw new TeardownIncompleteError(
 			'The app link is removed. Some running sessions are still stopping.',
 		);

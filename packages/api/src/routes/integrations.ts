@@ -770,7 +770,8 @@ app.openapi(applyReconciliation, async (c) => {
 		user.id,
 	);
 	if (data.action !== 'unchanged') {
-		if (data.action !== 'created') await retirePublicApps(deps, pid, undefined, data.id);
+		if (data.action !== 'created')
+			await retirePublicApps(deps, pid, { integrationId: data.id, requestId: c.get('requestId') });
 		const event = data.action === 'created' ? 'integration.create' : 'integration.update';
 		await appendAudit(
 			deps,
@@ -870,7 +871,7 @@ app.openapi(updateIntegration, async (c) => {
 	const body = c.req.valid('json');
 	await bindLegacyLinks(deps, pid);
 	const detail = await integrations.update(pid, iid, body, user.id, ifMatchToken(c));
-	await retirePublicApps(deps, pid, undefined, iid);
+	await retirePublicApps(deps, pid, { integrationId: iid, requestId: c.get('requestId') });
 	c.header('ETag', etagFor(detail.updated_at));
 	await appendAudit(
 		deps,
@@ -903,7 +904,7 @@ app.openapi(deleteIntegration, async (c) => {
 	await bindLegacyLinks(deps, pid);
 	const deleted = await integrations.delete(pid, iid, ifMatchToken(c));
 	if (deleted) {
-		await retirePublicApps(deps, pid, undefined, iid);
+		await retirePublicApps(deps, pid, { integrationId: iid, requestId: c.get('requestId') });
 		await appendAudit(
 			deps,
 			{ requestId: c.get('requestId'), method: c.req.method, path: c.req.path, userId: user.id },
