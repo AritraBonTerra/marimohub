@@ -2204,7 +2204,9 @@ describe('Public publications', () => {
 			expected_publication_id: null,
 			files: [],
 		});
-		expect((await expectError(response, 409, 'CONFLICT')).message).toContain('operator repair');
+		expect((await expectError(response, 409, 'PUBLICATION_DAMAGED')).message).toContain(
+			'operator repair',
+		);
 		expect(logs.events()).toMatchObject([
 			{
 				request_id: response.headers.get('X-Request-Id'),

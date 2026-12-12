@@ -80,7 +80,8 @@ export function PublishReviewDialog({
 				file.preselected || published.has(file.path) ? [file.path] : [],
 			),
 		);
-	const drifted = publish.error instanceof ApiRequestError && publish.error.status === 409;
+	const conflict =
+		publish.error instanceof ApiRequestError && publish.error.status === 409 ? publish.error : null;
 
 	const description = useRef<HTMLSpanElement>(null);
 	const reload = () => {
@@ -145,7 +146,7 @@ export function PublishReviewDialog({
 			confirmLabel="Publish"
 			pendingLabel="Publishing…"
 			isPending={publishing}
-			confirmDisabled={!review || drifted || (gateClosed && selected.size > 0)}
+			confirmDisabled={!review || !!conflict || (gateClosed && selected.size > 0)}
 			description={
 				<span ref={description} tabIndex={-1}>
 					Public links serve only this version and the files below. Nothing else in the workspace
@@ -237,12 +238,14 @@ export function PublishReviewDialog({
 				</div>
 			)}
 			{publish.isError &&
-				(drifted ? (
+				(conflict ? (
 					<div role="alert" className="text-sm text-destructive">
-						{publish.error.message}{' '}
-						<Button variant="ghost" onPress={reload}>
-							Reload review
-						</Button>
+						{conflict.message}{' '}
+						{conflict.code !== 'PUBLICATION_DAMAGED' && (
+							<Button variant="ghost" onPress={reload}>
+								Reload review
+							</Button>
+						)}
 					</div>
 				) : (
 					<ChangeError error={publish.error} onRetry={() => void retryPublish()} />

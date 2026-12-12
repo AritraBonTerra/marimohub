@@ -515,6 +515,7 @@ describe('AppLinksDialog publication review', () => {
 		publication = null as typeof published | null,
 		links = [saved] as { slug: string; registration_id: string; access?: object }[],
 		drift = false,
+		damaged = false,
 		integrations = [integration],
 		blocked = false,
 		allowIntegrations = true,
@@ -546,6 +547,8 @@ describe('AppLinksDialog publication review', () => {
 				const method = init?.method ?? 'GET';
 				if (pathname.endsWith('/deep-links/publication') && method === 'POST') {
 					posts.push(JSON.parse(String(init?.body)));
+					if (damaged)
+						return jsonError('PUBLICATION_DAMAGED', 'Publication requires operator repair.', 409);
 					if (drifting) {
 						drifting = false;
 						return jsonError(
@@ -975,6 +978,18 @@ describe('AppLinksDialog publication review', () => {
 		expect(screen.getByText(/disconnects current visitors/)).toHaveTextContent(
 			'keeps working until its sandbox stops',
 		);
+	});
+
+	it('blocks republishing a damaged publication without offering a reload', async () => {
+		const user = setupUser();
+		setup({ publication: published, damaged: true });
+		await user.click(await screen.findByRole('button', { name: 'Publish latest' }));
+		await screen.findByRole('checkbox', { name: 'data.csv' });
+		const publish = screen.getByRole('button', { name: 'Publish' });
+		await user.click(publish);
+		expect(await screen.findByText(/requires operator repair/)).toBeVisible();
+		expect(screen.queryByRole('button', { name: 'Reload review' })).not.toBeInTheDocument();
+		expect(publish).toBeDisabled();
 	});
 
 	it('keeps focus in the same dialog and preserves choices while reloading the same review', async () => {

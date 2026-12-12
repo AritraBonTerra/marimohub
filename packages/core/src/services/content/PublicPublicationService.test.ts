@@ -170,9 +170,10 @@ describe('PublicPublicationService', () => {
 			expect(await services.publicPublications.active(pid, nid)).toBeNull();
 			expect((await preview()).publication).toBeNull();
 			const attempt = publish();
-			await expect(attempt).rejects.toBeInstanceOf(ConflictError);
 			await expect(attempt).rejects.toMatchObject({
 				name: 'DamagedPublicationError',
+				code: 'PUBLICATION_DAMAGED',
+				status: 409,
 				message: expect.stringContaining('operator repair'),
 			});
 		},

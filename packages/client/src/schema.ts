@@ -3260,6 +3260,7 @@ export interface components {
 					| 'NOT_FOUND'
 					| 'HTML_SNAPSHOTS_DISABLED'
 					| 'CONFLICT'
+					| 'PUBLICATION_DAMAGED'
 					| 'APP_ASSIGNMENT_EXPIRED'
 					| 'PREVIEW_NOT_READY'
 					| 'RUN_NOT_FOLLOWABLE'

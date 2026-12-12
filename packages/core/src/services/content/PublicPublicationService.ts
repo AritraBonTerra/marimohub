@@ -2,7 +2,13 @@ import { SessionService } from '../runtime/SessionService';
 import { isTerminal } from '../runtime/sessionState';
 import { decodeTime, isValid, ulid } from 'ulidx';
 import type { Bucket } from '../../ports/bucket';
-import { UnavailableError, ConflictError, NotFoundError, ValidationError } from '../../errors';
+import {
+	DomainError,
+	UnavailableError,
+	ConflictError,
+	NotFoundError,
+	ValidationError,
+} from '../../errors';
 import { isPublicDeepLink } from '../../deepLinks';
 import type { DeepLinkService } from './DeepLinkService';
 import type { IntegrationEntry } from '../../ports/integrations';
@@ -144,7 +150,9 @@ function missingIfCorrupt(error: unknown) {
 	throw error;
 }
 
-export class DamagedPublicationError extends ConflictError {
+export class DamagedPublicationError extends DomainError {
+	readonly code = 'PUBLICATION_DAMAGED';
+	readonly status = 409;
 	readonly name = 'DamagedPublicationError';
 	constructor(cause?: StoredObjectError) {
 		super('The stored public publication is damaged and requires operator repair.', { cause });
