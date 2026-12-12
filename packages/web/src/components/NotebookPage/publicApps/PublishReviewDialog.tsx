@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { ApiRequestError } from '@/api/client';
 import { fetchPublication, usePublishNotebook, usePublishPreviewQuery } from '@/api/deepLinks';
@@ -19,37 +19,30 @@ interface ReviewProps {
 	onPublished: () => void;
 }
 
-export function PublishReviewDialog(props: ReviewProps) {
-	const preview = usePublishPreviewQuery(props.projectId, props.notebookId);
-	const review =
-		preview.isSuccess && preview.isFetchedAfterMount && !preview.isFetching
-			? preview.data
-			: undefined;
-	return (
-		<ReviewForm
-			key={`${review?.version_id}:${review?.publication?.publication_id}`}
-			{...props}
-			review={review}
-			preview={preview}
-		/>
-	);
-}
-
-type Preview = ReturnType<typeof usePublishPreviewQuery>;
-function ReviewForm({
+export function PublishReviewDialog({
 	projectId,
 	notebookId,
 	republishing,
 	integrationsOptIn,
 	onClose,
 	onPublished,
-	preview,
-	review,
-}: ReviewProps & { preview: Preview; review: Preview['data'] }) {
+}: ReviewProps) {
+	const preview = usePublishPreviewQuery(projectId, notebookId);
+	const review =
+		preview.isSuccess && preview.isFetchedAfterMount && !preview.isFetching
+			? preview.data
+			: undefined;
 	const publish = usePublishNotebook(projectId, notebookId);
 	const publishing = publish.isPending;
 	const [selection, setSelection] = useState<Set<string> | null>(null);
 	const [selectedIds, setSelectedIds] = useState<Set<string> | null>(null);
+	const identity = review && `${review.version_id}:${review.publication?.publication_id}`;
+	const [selectionIdentity, setSelectionIdentity] = useState(identity);
+	if (identity && identity !== selectionIdentity) {
+		setSelectionIdentity(identity);
+		setSelection(null);
+		setSelectedIds(null);
+	}
 	const approved = review?.publication?.approved_integrations ?? [];
 	const selected = selectedIds ?? new Set(approved.map((entry) => entry.id));
 	const chosenIntegrations = review?.integrations.filter((entry) => selected.has(entry.id)) ?? [];
@@ -66,7 +59,9 @@ function ReviewForm({
 		);
 	const drifted = publish.error instanceof ApiRequestError && publish.error.status === 409;
 
+	const description = useRef<HTMLSpanElement>(null);
 	const reload = () => {
+		description.current?.focus();
 		publish.reset();
 		void preview.refetch();
 	};
@@ -128,7 +123,12 @@ function ReviewForm({
 			pendingLabel="Publishing…"
 			isPending={publishing}
 			confirmDisabled={!review || drifted || (gateClosed && selected.size > 0)}
-			description="Public links serve only this version and the files below. Nothing else in the workspace reaches visitors."
+			description={
+				<span ref={description} tabIndex={-1}>
+					Public links serve only this version and the files below. Nothing else in the workspace
+					reaches visitors.
+				</span>
+			}
 			onConfirm={() => {
 				if (!review) return;
 				submit({

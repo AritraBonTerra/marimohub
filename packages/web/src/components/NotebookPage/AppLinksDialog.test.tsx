@@ -977,6 +977,27 @@ describe('AppLinksDialog publication review', () => {
 		);
 	});
 
+	it('keeps focus in the same dialog and preserves choices while reloading the same review', async () => {
+		const user = setupUser();
+		const t = setup({ publication: published, drift: true });
+		await user.click(await screen.findByRole('button', { name: 'Publish latest' }));
+		const dialog = await screen.findByRole('dialog', { name: 'Review public publication' });
+		await user.click(await screen.findByRole('checkbox', { name: 'data.csv' }));
+		await user.click(screen.getByRole('checkbox', { name: 'analytics (postgres)' }));
+		await user.click(screen.getByRole('button', { name: 'Publish' }));
+		const pending = deferred<Response>();
+		t.state.preview = pending.promise;
+		await user.click(await screen.findByRole('button', { name: 'Reload review' }));
+		await screen.findByText(/Loading files and integrations/);
+		expect(dialog).toBeInTheDocument();
+		expect(document.activeElement?.closest('[role="dialog"]')).toBe(dialog);
+		pending.resolve(ok({ ...previewFor(hash('b')), publication: published }));
+		expect(await screen.findByRole('checkbox', { name: 'data.csv' })).toBeChecked();
+		expect(screen.getByRole('checkbox', { name: 'analytics (postgres)' })).not.toBeChecked();
+		expect(dialog).toBeInTheDocument();
+		expect(document.activeElement?.closest('[role="dialog"]')).toBe(dialog);
+	});
+
 	it('reloads the review after a file changed', async () => {
 		const user = setupUser();
 		const t = setup({ publication: published, drift: true });
