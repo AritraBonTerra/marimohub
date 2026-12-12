@@ -103,10 +103,11 @@ describe('GET /admin/runtime', () => {
 		vi.spyOn(bucket, 'list').mockImplementation(async (options) => {
 			if (options?.prefix !== paths.publicAppPoolsPrefix) return list(options);
 			if (options.cursor === 'stale') throw new Error('list failed for "pools": 400 Bad Request');
+			if (options.cursor === 's3') throw new Error('The continuation token provided is incorrect');
 			if (options.cursor === 'garbage') throw new Error('Invalid continuation token');
 			throw new Error('Storage unavailable');
 		});
-		for (const cursor of ['garbage', 'stale', '', 'x'.repeat(1025)]) {
+		for (const cursor of ['garbage', 's3', 'stale', '', 'x'.repeat(1025)]) {
 			const error = await expectError(
 				await request('GET', `${path}?cursor=${cursor}`),
 				400,

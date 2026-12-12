@@ -167,7 +167,7 @@ export class AppPoolStore {
 				if (!cursor || !(error instanceof Error)) throw error;
 				const rejectedToken =
 					/cursor|continuation.?token|page.?token/i.test(error.message) &&
-					/invalid|malformed|expired|bad|reject/i.test(error.message);
+					/invalid|incorrect|malformed|expired|bad|reject/i.test(error.message);
 				if (rejectedToken || /list failed .*: 400\b/i.test(error.message))
 					throw new BadRequestError('Invalid cursor');
 				throw error;
