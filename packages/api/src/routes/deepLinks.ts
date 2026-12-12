@@ -482,7 +482,7 @@ app.openapi(activePublication, async (c) => {
 	const { pid, nid } = c.req.valid('param');
 	await authorizePublish(c, pid, nid, 'read a public publication');
 	await readPublicAccess(deps, pid, nid);
-	const publication = await deps.services.publicPublications.current(pid, nid);
+	const publication = await deps.services.publicPublications.active(pid, nid, 'review');
 	return c.json(
 		{
 			success: true as const,

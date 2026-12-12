@@ -1,7 +1,6 @@
 import { SessionService } from '../runtime/SessionService';
 import { isTerminal } from '../runtime/sessionState';
 import { decodeTime, isValid, ulid } from 'ulidx';
-import type { z } from 'zod';
 import type { Bucket } from '../../ports/bucket';
 import { UnavailableError, ConflictError, NotFoundError, ValidationError } from '../../errors';
 import { isPublicDeepLink } from '../../deepLinks';
@@ -116,6 +115,16 @@ class PublicationChangedError extends ConflictError {
 	readonly name = 'PublicationChangedError';
 }
 
+function missingIfCorrupt(error: unknown) {
+	if (error instanceof StoredObjectError) return null;
+	throw error;
+}
+
+function conflictIfCorrupt(error: unknown): never {
+	if (error instanceof StoredObjectError) throw drifted('The publication');
+	throw error;
+}
+
 const drifted = (what: string) =>
 	new ConflictError(`${what} changed since it was reviewed. Review the publication again.`);
 
@@ -134,12 +143,7 @@ export class PublicPublicationService {
 		projectId: ProjectId,
 		notebookId: NotebookId,
 	): Promise<PublicPublicationManifest | null> {
-		const head = await readPublicPublicationHead(this.bucket, projectId, notebookId);
-		if (!head) return null;
-		const manifest = await this.manifest(projectId, notebookId, head.publication_id);
-		return head.legacy_approval
-			? { ...manifest, approved_integrations: head.legacy_approval.approved_integrations }
-			: manifest;
+		return this.active(projectId, notebookId, 'review');
 	}
 
 	/**
@@ -149,23 +153,29 @@ export class PublicPublicationService {
 	async active(
 		projectId: ProjectId,
 		notebookId: NotebookId,
+		view: 'launch' | 'review' = 'launch',
 	): Promise<PublicPublicationManifest | null> {
-		const nb = paths.project(projectId).notebook(notebookId);
-		const read = async <T>(schema: z.ZodType<T>, key: string): Promise<T | null> => {
-			const object = await this.bucket.get(key);
-			if (!object) return null;
-			return readStored(schema, object, key).catch((error: unknown) => {
-				if (error instanceof StoredObjectError) return null;
-				throw error;
-			});
-		};
-		const head = await read(PublicPublicationHeadSchema, nb.publicPublication);
-		if (!head) return null;
-		const manifest = await read(
-			PublicPublicationManifestSchema,
-			nb.publicPublicationRecord(head.publication_id).manifest,
+		const head = await readPublicPublicationHead(this.bucket, projectId, notebookId).catch(
+			missingIfCorrupt,
 		);
-		if (manifest?.publication_id !== head.publication_id || manifest.notebook_id !== notebookId)
+		if (!head) return null;
+		const manifest = await this.manifest(projectId, notebookId, head.publication_id);
+		return manifest && view === 'review' && head.legacy_approval
+			? { ...manifest, approved_integrations: head.legacy_approval.approved_integrations }
+			: manifest;
+	}
+
+	private async manifest(projectId: ProjectId, notebookId: NotebookId, publicationId: string) {
+		const key = paths
+			.project(projectId)
+			.notebook(notebookId)
+			.publicPublicationRecord(publicationId).manifest;
+		const object = await this.bucket.get(key);
+		if (!object) return null;
+		const manifest = await readStored(PublicPublicationManifestSchema, object, key).catch(
+			missingIfCorrupt,
+		);
+		if (manifest?.publication_id !== publicationId || manifest.notebook_id !== notebookId)
 			return null;
 		// Only this service writes manifests, but a launch must not trust one it could not have written.
 		const listed = manifest.files.map((file) => file.path);
@@ -269,26 +279,12 @@ export class PublicPublicationService {
 		});
 	}
 
-	private async manifest(
-		projectId: ProjectId,
-		notebookId: NotebookId,
-		publicationId: string,
-	): Promise<PublicPublicationManifest> {
-		const key = paths
-			.project(projectId)
-			.notebook(notebookId)
-			.publicPublicationRecord(publicationId).manifest;
-		const object = await this.bucket.get(key);
-		if (!object) throw new Error(`Public publication manifest ${key} is missing`);
-		return readStored(PublicPublicationManifestSchema, object, key);
-	}
-
 	async preview(projectId: ProjectId, notebookId: NotebookId): Promise<PublicPublicationPreview> {
 		const committed = await this.committed(projectId, notebookId);
 		const [entry, pyproject, publication] = await Promise.all([
 			this.read(committed.entry),
 			committed.pyproject ? this.read(committed.pyproject) : null,
-			this.current(projectId, notebookId),
+			this.active(projectId, notebookId, 'review'),
 		]);
 		// Keep only hashes, plus module text within a budget spent in path order so every preview
 		// agrees. A module past the budget can still be preselected; its own imports are not followed.
@@ -406,8 +402,11 @@ export class PublicPublicationService {
 			if ((await this.committed(projectId, notebookId, false)).versionId !== input.version_id)
 				throw drifted('The notebook');
 		};
-		const initial = await readPublicPublicationHead(this.bucket, projectId, notebookId);
+		const initial = await readPublicPublicationHead(this.bucket, projectId, notebookId).catch(
+			conflictIfCorrupt,
+		);
 		const active = initial && (await this.manifest(projectId, notebookId, initial.publication_id));
+		if (initial && !active) throw drifted('The publication');
 		if (
 			active &&
 			active.version_id === committed.versionId &&
@@ -477,7 +476,9 @@ export class PublicPublicationService {
 			const concurrent = await withCasRetry(this.bucket, async (cas) => {
 				const object = await this.bucket.get(nb.publicPublication);
 				const head = object
-					? await readStored(PublicPublicationHeadSchema, object, nb.publicPublication)
+					? await readStored(PublicPublicationHeadSchema, object, nb.publicPublication).catch(
+							conflictIfCorrupt,
+						)
 					: null;
 				// An earlier attempt's write may have landed even though it reported a conflict, and a
 				// later publish may already have replaced it; either way it must not be written again.
@@ -490,6 +491,7 @@ export class PublicPublicationService {
 				await assertVersion();
 				if (head) {
 					const current = await this.manifest(projectId, notebookId, head.publication_id);
+					if (!current) throw drifted('The publication');
 					if (equivalent(current, files)) return current;
 				}
 				if ((head?.publication_id ?? null) !== input.expected_publication_id)

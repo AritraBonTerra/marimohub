@@ -148,6 +148,30 @@ describe('PublicPublicationService', () => {
 		expect(await services.publicPublications.current(pid, nid)).toEqual(publication);
 	});
 
+	it.each(['head', 'manifest', 'missing', 'duplicate'])(
+		'rejects a damaged %s on review and publish',
+		async (kind) => {
+			const { publication } = await publish();
+			const key =
+				kind === 'head'
+					? nb().publicPublication
+					: nb().publicPublicationRecord(publication.publication_id).manifest;
+			if (kind === 'missing') await bucket.delete(key);
+			else
+				await bucket.put(
+					key,
+					kind === 'duplicate'
+						? JSON.stringify({
+								...publication,
+								files: [...publication.files, publication.files[0]],
+							})
+						: '{}',
+				);
+			expect(await services.publicPublications.active(pid, nid)).toBeNull();
+			expect((await preview()).publication).toBeNull();
+			await expect(publish()).rejects.toBeInstanceOf(ConflictError);
+		},
+	);
 	it('repeating the active publication changes nothing', async () => {
 		const first = await publish();
 		const again = await publish();

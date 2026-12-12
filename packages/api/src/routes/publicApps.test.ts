@@ -2612,6 +2612,12 @@ describe('Public launches', () => {
 			}
 
 			expect((await t.client.app.request('/api/public/v1/apps/dash')).status).toBe(404);
+			expect(
+				await expectOk(
+					await t.client.request('GET', `${t.base}/deep-links/publication`),
+					'deep-links.publication',
+				),
+			).toBeNull();
 			await expectError(
 				await t.client.app.request('/api/public/v1/visits', {
 					method: 'POST',
