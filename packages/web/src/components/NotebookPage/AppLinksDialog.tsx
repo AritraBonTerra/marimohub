@@ -16,12 +16,7 @@ import {
 	useRenameDeepLink,
 	useUpdateDeepLinkAccess,
 } from '@/api/deepLinks';
-import {
-	projectQueryOptions,
-	useCapabilitiesQuery,
-	useIntegrationsQuery,
-	useNotebookQuery,
-} from '@/api/hooks';
+import { projectQueryOptions, useCapabilitiesQuery, useNotebookQuery } from '@/api/hooks';
 import { Button } from '@/components/ui/Button';
 import { Callout } from '@/components/ui/Callout';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
@@ -62,8 +57,8 @@ function ChangeError({ error, onRetry }: { error: Error; onRetry?: () => void })
 }
 
 type PendingToggle =
-	| { kind: 'enable'; slug: string; registration_id: string }
-	| { kind: 'disable'; slug: string; registration_id: string };
+	| { kind: 'enable'; slug: string; registration_id: string; grant: string | null }
+	| { kind: 'disable'; slug: string; registration_id: string; grant: string | null };
 
 const INTEGRATIONS_WARNING =
 	'Visitors can make this notebook’s approved queries run with the project’s integration credentials.';
@@ -75,7 +70,6 @@ const shortCommit = (commit: string) => commit.slice(0, 7);
 
 type ProjectIntegration = { id: string; name: string; kind: string };
 
-/** The opt-in shared by making a link public and republishing. */
 function IntegrationsOptIn({
 	checked,
 	onChange,
@@ -129,8 +123,6 @@ function IntegrationsOptIn({
 /**
  * The owner confirms exactly which files public links serve. The entry notebook and
  * `pyproject.toml` are always included; other files start checked only when preselected.
- * With `integrationsOptIn`, the owner also chooses whether the notebook's public links use
- * project integrations; `onPublished` receives that choice.
  */
 function PublishReviewDialog({
 	projectId,
@@ -141,32 +133,37 @@ function PublishReviewDialog({
 	integrationsOptIn,
 	onClose,
 	onPublished,
-	beforePublish,
 }: {
 	projectId: string;
 	notebookId: string;
 	isOpen: boolean;
 	republishing: boolean;
 	usesProjectIntegrations: boolean;
-	integrationsOptIn?: { initial: boolean; integrations: readonly ProjectIntegration[] };
+	integrationsOptIn: boolean;
 	onClose: () => void;
-	onPublished: (includeProjectIntegrations?: boolean) => void;
-	/** Runs before the publication goes live; publishing stops if it returns false. */
-	beforePublish?: (includeProjectIntegrations: boolean) => Promise<boolean>;
+	onPublished: () => void;
 }) {
 	const preview = usePublishPreviewQuery(projectId, notebookId, isOpen);
 	const publish = usePublishNotebook(projectId, notebookId);
-	// Pre-publication updates count as publishing, so the review stays locked through them.
-	const [preparing, setPreparing] = useState(false);
-	const publishing = preparing || publish.isPending;
+	const publishing = publish.isPending;
 	const [selection, setSelection] = useState<{ version_id: string; paths: Set<string> } | null>(
 		null,
 	);
 	const [includeIntegrations, setIncludeIntegrations] = useState<boolean | null>(null);
-	const includeProjectIntegrations = integrationsOptIn
-		? (includeIntegrations ?? integrationsOptIn.initial)
-		: undefined;
 	const review = preview.isFetching ? undefined : preview.data;
+	const approved = review?.publication?.approved_integrations;
+	const includeProjectIntegrations =
+		integrationsOptIn &&
+		(includeIntegrations ??
+			Boolean(
+				approved?.length &&
+				approved.length === review?.integrations.length &&
+				approved.every((entry) =>
+					review.integrations.some(
+						(live) => live.id === entry.id && live.revision === entry.revision,
+					),
+				),
+			));
 	const filePaths = useMemo(() => review?.files.map((file) => file.path) ?? [], [review]);
 	const published = new Set(review?.publication?.files.map((file) => file.path));
 	const chosen =
@@ -186,6 +183,7 @@ function PublishReviewDialog({
 		onClose();
 	};
 	const reload = () => {
+		setIncludeIntegrations(null);
 		setSelection(null);
 		publish.reset();
 		void preview.refetch();
@@ -199,20 +197,13 @@ function PublishReviewDialog({
 		}
 		setSelection({ version_id: review.version_id, paths });
 	};
-	const submit = async (body: Parameters<typeof publish.mutate>[0]) => {
-		// Integrations come off before the new version goes live, so no visitor ever gets the new
-		// version with credentials the owner just excluded.
+	const submit = (body: Parameters<typeof publish.mutate>[0]) => {
 		if (publishing) return;
-		if (includeProjectIntegrations === false && beforePublish) {
-			setPreparing(true);
-			const ready = await beforePublish(false).finally(() => setPreparing(false));
-			if (!ready) return;
-		}
 		publish.mutate(body, {
 			onSuccess: () => {
 				toast.success('Published for public links');
 				close();
-				onPublished(includeProjectIntegrations);
+				onPublished();
 			},
 		});
 	};
@@ -242,7 +233,7 @@ function PublishReviewDialog({
 			close();
 			return;
 		}
-		void submit(request);
+		submit(request);
 	};
 
 	return (
@@ -258,8 +249,10 @@ function PublishReviewDialog({
 			description="Public links serve only this version and the files below. Nothing else in the workspace reaches visitors."
 			onConfirm={() => {
 				if (!review) return;
-				void submit({
+				submit({
 					version_id: review.version_id,
+					expected_publication_id: review.publication?.publication_id ?? null,
+					approved_integrations: includeProjectIntegrations ? review.integrations : [],
 					files: review.files.flatMap(({ path, sha256 }) =>
 						chosen.has(path) ? [{ path, sha256 }] : [],
 					),
@@ -335,9 +328,9 @@ function PublishReviewDialog({
 					</fieldset>
 					{integrationsOptIn ? (
 						<IntegrationsOptIn
-							checked={includeProjectIntegrations === true}
+							checked={includeProjectIntegrations}
 							onChange={setIncludeIntegrations}
-							integrations={integrationsOptIn.integrations}
+							integrations={review.integrations}
 							disabled={publishing}
 						/>
 					) : (
@@ -405,18 +398,9 @@ export function AppLinksDialog({
 	const publicationQuery = usePublicationQuery(projectId, notebookId, publicationEligible);
 	const publication = publicationQuery.isSuccess ? publicationQuery.data : undefined;
 	const currentVersionId = notebookQuery.data?.source.current_version_id;
-	const integrationsQuery = useIntegrationsQuery(
-		{ pid: projectId },
-		canManage && publicLinksAvailable && allowIntegrationsOptIn,
-	);
-	const projectIntegrations = (integrationsQuery.data ?? []).filter(
-		(entry) => entry.scope === 'project' && entry.enabled,
-	);
-
 	const { copy } = useCopyToClipboard();
 	const [slug, setSlug] = useState('');
 	const [pendingToggle, setPendingToggle] = useState<PendingToggle | null>(null);
-	const [includeProjectIntegrations, setIncludeProjectIntegrations] = useState(false);
 	/** Open while reviewing; `enable` is the link to make public once published. */
 	const [review, setReview] = useState<{ enable?: PendingToggle } | null>(null);
 	const [renaming, setRenaming] = useState<{ registration_id: string; value: string } | null>(null);
@@ -424,7 +408,7 @@ export function AppLinksDialog({
 	const valid = DeepLinkSlugSchema.safeParse(canonicalSlug).success;
 	const renamedSlug = renaming?.value.trim().toLowerCase() ?? '';
 	const renameValid = DeepLinkSlugSchema.safeParse(renamedSlug).success;
-	const publicLinks = currentLinks?.filter((link) => link.access?.mode === 'public') ?? [];
+
 	const resetChanges = () => {
 		updateAccess.reset();
 		release.reset();
@@ -465,51 +449,6 @@ export function AppLinksDialog({
 			{ onSuccess: () => toast.success('Running sessions stopped') },
 		);
 	};
-	/** Brings every public link's integrations opt-in in line with the republish review. */
-	const applyIntegrationsChoice = async (include: boolean) => {
-		let changed = false;
-		let stopping = false;
-		const failed: string[] = [];
-		// Reload first: a link another manager made private since must not be made public again.
-		const refreshed = await links.refetch();
-		if (refreshed.isError || !refreshed.data) {
-			toast.error('The links could not be reloaded, so integrations were not updated.');
-			return false;
-		}
-		const stillPublic = refreshed.data.filter((link) => link.access?.mode === 'public');
-		// Every link is attempted: stopping early would leave later links on the old choice.
-		for (const link of stillPublic) {
-			if (Boolean(link.access?.allow_project_integrations) === include) continue;
-			try {
-				await updateAccess.mutateAsync({
-					slug: link.slug,
-					registration_id: link.registration_id,
-					access: { mode: 'public', allow_project_integrations: include },
-				});
-				changed = true;
-			} catch (error) {
-				// The change is saved; the hub keeps stopping the old sessions.
-				if (error instanceof ApiRequestError && error.code === 'TEARDOWN_INCOMPLETE') {
-					changed = true;
-					stopping = true;
-				} else failed.push(link.slug);
-			}
-		}
-		if (failed.length > 0) {
-			toast.error(
-				`Integrations were not updated for ${failed.join(', ')}. Review and republish again.`,
-			);
-			return false;
-		}
-		updateAccess.reset();
-		if (changed)
-			toast.success(
-				`${include ? 'Public links use project integrations' : 'Project integrations removed'}${
-					stopping ? '. Some running sessions are still stopping.' : ''
-				}`,
-			);
-		return true;
-	};
 	const removeLink = (link: { slug: string; registration_id: string }) =>
 		release.mutate(link, { onSuccess: () => toast.success('App link removed') });
 	const retryAccessChange = async () => {
@@ -526,9 +465,12 @@ export function AppLinksDialog({
 			updateAccess.reset();
 			return;
 		}
-		updateAccess.mutate(request, {
-			onSuccess: () => toast.success('Running sessions stopped'),
-		});
+		updateAccess.mutate(
+			{ ...request, expected_grant_id: current.access.grant_id ?? null },
+			{
+				onSuccess: () => toast.success('Running sessions stopped'),
+			},
+		);
 	};
 	const pending =
 		register.isPending || release.isPending || rename.isPending || updateAccess.isPending;
@@ -559,7 +501,7 @@ export function AppLinksDialog({
 					<ul className="flex flex-col gap-2">
 						{currentLinks?.map((link) => {
 							const isPublic = link.access?.mode === 'public';
-							const usesProjectIntegrations = Boolean(link.access?.allow_project_integrations);
+							const usesProjectIntegrations = (publication?.approved_integrations?.length ?? 0) > 0;
 							return (
 								<li
 									key={link.registration_id}
@@ -610,9 +552,9 @@ export function AppLinksDialog({
 													}
 													onPress={() => {
 														resetChanges();
-														setIncludeProjectIntegrations(false);
 														const toggle: PendingToggle = {
 															kind: isPublic ? 'disable' : 'enable',
+															grant: link.access?.grant_id ?? null,
 															slug: link.slug,
 															registration_id: link.registration_id,
 														};
@@ -900,12 +842,8 @@ export function AppLinksDialog({
 						{
 							slug: pendingToggle.slug,
 							registration_id: pendingToggle.registration_id,
-							access: {
-								mode: 'public',
-								...(allowIntegrationsOptIn && includeProjectIntegrations
-									? { allow_project_integrations: true }
-									: {}),
-							},
+							expected_grant_id: null,
+							access: { mode: 'public' },
 						},
 						{
 							onSuccess: () => {
@@ -919,12 +857,8 @@ export function AppLinksDialog({
 					);
 				}}
 			>
-				{allowIntegrationsOptIn && (
-					<IntegrationsOptIn
-						checked={includeProjectIntegrations}
-						onChange={setIncludeProjectIntegrations}
-						integrations={projectIntegrations}
-					/>
+				{!!publication?.approved_integrations?.length && (
+					<Callout variant="warning">{INTEGRATIONS_WARNING}</Callout>
 				)}
 			</ConfirmDialog>
 
@@ -933,24 +867,11 @@ export function AppLinksDialog({
 				notebookId={notebookId}
 				isOpen={review !== null}
 				republishing={Boolean(publication)}
-				usesProjectIntegrations={publicLinks.some(
-					(link) => link.access?.allow_project_integrations,
-				)}
-				integrationsOptIn={
-					allowIntegrationsOptIn && publicLinks.length > 0
-						? {
-								initial: publicLinks.every((link) => link.access?.allow_project_integrations),
-								integrations: projectIntegrations,
-							}
-						: undefined
-				}
+				usesProjectIntegrations={(publication?.approved_integrations?.length ?? 0) > 0}
+				integrationsOptIn={allowIntegrationsOptIn}
 				onClose={() => setReview(null)}
-				beforePublish={applyIntegrationsChoice}
-				onPublished={(includeProjectIntegrations) => {
+				onPublished={() => {
 					if (review?.enable) setPendingToggle(review.enable);
-					// Removal already ran before publishing; adding waits until the new version is live.
-					else if (includeProjectIntegrations === true)
-						void applyIntegrationsChoice(true).catch(() => {});
 				}}
 			/>
 
@@ -969,6 +890,7 @@ export function AppLinksDialog({
 						{
 							slug: pendingToggle.slug,
 							registration_id: pendingToggle.registration_id,
+							expected_grant_id: pendingToggle.grant,
 							access: { mode: 'inherit' },
 						},
 						{

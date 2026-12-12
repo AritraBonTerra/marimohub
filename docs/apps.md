@@ -142,7 +142,7 @@ uses the same notebook pool and visit assignments.
 </figure>
 
 Select the pencil icon to rename a link. The link keeps its access, including
-public access and the project integrations opt-in, and its old name is released.
+public access, and its old name is released.
 Old URLs stop working; share the new one. Renaming a public link counts as a
 public access change (see below), so its visitors must reopen the app.
 
@@ -159,7 +159,7 @@ individual app links publicly accessible without sign-in.
 
 1. Set `MARIMOHUB_PUBLIC_APP_LINKS=on` (default `off`).
 2. Optionally set `MARIMOHUB_PUBLIC_APPS_ALLOW_INTEGRATIONS=on` (default `off`)
-   to allow managers to opt individual public links into **project-scoped**
+   to allow managers to approve **project-scoped**
    integrations (such as read-only database connections or custom environment
    variables). Visitors of such a link can make the notebook's approved queries
    run with the project's integration credentials. Use read-only credentials.
@@ -187,13 +187,19 @@ one publication. Publishing again replaces it and stops the notebook's public
 sandboxes, so current visitors are disconnected and reopen the app to get the
 new version. Making the last link private keeps the publication.
 When the deployment allows project integrations, the review also offers
-**Include this project’s integrations** for the notebook's public links. It
-starts checked only if every public link already includes them, and publishing
-applies the choice to each public link.
+**Include this project’s integrations**. Publishing approves the listed names
+and revisions for all public links. Adding an integration later does not
+expose it. Editing, disabling, or removing an approved integration stops public
+sandboxes. The app stays unavailable until a manager reviews and publishes
+again. Turning off the integrations gate also blocks apps that require them.
+Reopening the gate does not restore a blocked approval. External secret values
+can rotate independently of the reviewed configuration.
 
 Scripts can use the same flow from an interactive browser session:
 `GET …/deep-links/publish-preview`, then `POST …/deep-links/publication` with
-the reviewed `version_id` and `files`. `GET …/deep-links/publication` returns the
+the reviewed `version_id`, `files`, `approved_integrations` and
+`expected_publication_id` (null for a first publication). Access changes
+require the current `expected_grant_id` (null for a private link). `GET …/deep-links/publication` returns the
 active publication. `POST …/deep-links/{slug}/rename` with the link's
 `registration_id` and a `new_slug` renames a link.
 
@@ -201,10 +207,9 @@ Key isolation guarantees:
 
 - **Dedicated public pools.** Public visits never share a sandbox with
   authenticated app pools. By default, public apps run credential-free (no
-  integrations, no WIF, no AI proxy, no MCP). When a manager explicitly enables
-  project-scoped integrations on a link, that link uses a separate public pool
-  from credential-free links and still omits org-wide integrations, WIF, AI
-  proxy, and MCP.
+  integrations, no WIF, no AI proxy, no MCP). Public links share a notebook pool.
+  A sandbox with approved integrations never serves a credential-free link.
+  Organization integrations, WIF, AI proxy, and MCP stay disabled.
 - **Security labels and moves fail closed.** Notebooks or projects with security
   labels cannot be made public. Applying a security label makes public links
   private and retires active public sandboxes. A notebook cannot move to another

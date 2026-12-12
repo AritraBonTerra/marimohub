@@ -97,16 +97,18 @@ export function useUpdateDeepLinkAccess(pid: string, nid: string) {
 		mutationFn: ({
 			slug,
 			registration_id,
+			expected_grant_id,
 			access,
 		}: {
 			slug: string;
 			registration_id: string;
-			access: { mode: 'inherit' } | { mode: 'public'; allow_project_integrations?: boolean };
+			expected_grant_id: string | null;
+			access: { mode: 'inherit' | 'public' };
 		}) =>
 			apiData(
 				apiClient.PATCH('/api/v1/projects/{pid}/notebooks/{nid}/deep-links/{slug}', {
 					params: { path: { pid, nid, slug } },
-					body: { registration_id, access },
+					body: { registration_id, expected_grant_id, access },
 				}),
 			),
 		// A failed request may have saved the change; see TEARDOWN_INCOMPLETE.
@@ -198,7 +200,12 @@ export function usePublishNotebook(pid: string, nid: string) {
 	const client = useQueryClient();
 	return useMutation({
 		meta: { suppressErrorToast: true },
-		mutationFn: (body: { version_id: string; files: { path: string; sha256: string }[] }) =>
+		mutationFn: (body: {
+			expected_publication_id: string | null;
+			approved_integrations: { id: string; name: string; kind: string; revision: string }[];
+			version_id: string;
+			files: { path: string; sha256: string }[];
+		}) =>
 			apiData(
 				apiClient.POST('/api/v1/projects/{pid}/notebooks/{nid}/deep-links/publication', {
 					params: { path: { pid, nid } },

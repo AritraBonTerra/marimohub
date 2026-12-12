@@ -1853,7 +1853,7 @@ export const CONFIG_SPEC: ConfigGroup[] = [
 						id: 'MARIMOHUB_PUBLIC_APPS_ALLOW_INTEGRATIONS',
 						name: 'Public app project integrations opt-in',
 						description:
-							'Allow project managers to opt individual public app links into injecting that project’s own integrations (`off` | `on`). WIF, org integrations, AI proxy, and MCP remain disabled.',
+							'Allow project managers to approve specific project integration revisions when publishing public apps (`off` | `on`). WIF, org integrations, AI proxy, and MCP remain disabled.',
 						default: 'off',
 					},
 					{
