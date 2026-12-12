@@ -1,3 +1,4 @@
+import { readPublicAccess, matchesPublicState } from './publicAccess';
 import type { PromiseMemo } from '@marimo-hub/core/async';
 import { weakMemo } from '@marimo-hub/core/cache';
 import { sessionResponseSchemas } from '@marimo-hub/core/session-response';
@@ -725,6 +726,7 @@ export async function retirePublicApps(
 	deps: ApiDeps,
 	pid: ProjectId,
 	nid?: NotebookId,
+	integrationId?: string,
 ): Promise<boolean> {
 	const notebookIds = nid
 		? [nid]
@@ -737,7 +739,7 @@ export async function retirePublicApps(
 			);
 	if (!notebookIds) return false;
 	const stopped = await mapWithConcurrency(notebookIds, BUCKET_SCAN_CONCURRENCY, (notebookId) =>
-		retireNotebookPublicApps(deps, pid, notebookId).catch((err: unknown) => {
+		retireNotebookPublicApps(deps, pid, notebookId, integrationId).catch((err: unknown) => {
 			logPublicRetireFailure(pid, notebookId, err);
 			return false;
 		}),
@@ -749,8 +751,13 @@ async function retireNotebookPublicApps(
 	deps: ApiDeps,
 	pid: ProjectId,
 	nid: NotebookId,
+	integrationId?: string,
 ): Promise<boolean> {
-	const readState = () => deps.services.deepLinks.publicAccessState(pid, nid);
+	if (integrationId) {
+		const current = await deps.services.publicPublications.current(pid, nid);
+		if (!current?.approved_integrations?.some((entry) => entry.id === integrationId)) return true;
+	}
+	const readState = async () => (await readPublicAccess(deps, pid, nid))?.state ?? null;
 	const fences = await Promise.allSettled(
 		PUBLIC_APP_POOL_NAMESPACES.map((namespace) =>
 			fenceSupersededPublicApps(deps, namespace, pid, nid, readState, { reservations: true }),
@@ -762,7 +769,7 @@ async function retireNotebookPublicApps(
 	const stopped = await retireSessions(
 		deps,
 		sessions.filter(
-			(s) => (s.status !== 'running' && s.status !== 'starting') || s.public_access_state !== state,
+			(s) => (s.status !== 'running' && s.status !== 'starting') || !matchesPublicState(s, state),
 		),
 	);
 	const failed = fences.find((fence) => fence.status === 'rejected');

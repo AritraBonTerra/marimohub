@@ -1,6 +1,7 @@
 import { afterEach, assert, describe, expect, it, vi } from 'vitest';
 import {
 	ALL_APP_POOL_NAMESPACES,
+	OrgIntegrationsStore,
 	AppPoolStore,
 	AppPoolService,
 	SandboxProvisioner,
@@ -93,7 +94,7 @@ async function setupProjectAndNotebook() {
 	await services.publicPublications.publish(
 		project.id,
 		notebook.id,
-		{ version_id, files: [] },
+		{ version_id, files: [], approved_integrations: [], expected_publication_id: null },
 		ACTOR,
 	);
 	return { bucket, services, project, notebook };
@@ -103,14 +104,15 @@ async function publishLink(
 	client: ReturnType<typeof createTestApi>,
 	pid: ProjectId,
 	nid: NotebookId,
-	{ slug, allowProjectIntegrations }: { slug: string; allowProjectIntegrations?: boolean },
+	{ slug }: { slug: string },
 ) {
 	const base = `/projects/${pid}/notebooks/${nid}/deep-links`;
 	const link = await expectOk(await client.request('POST', base, { slug }), 'deep-links.register');
 	await expectOk(
 		await client.request('PATCH', `${base}/${slug}`, {
 			registration_id: link.registration_id,
-			access: { mode: 'public', allow_project_integrations: allowProjectIntegrations },
+			expected_grant_id: null,
+			access: { mode: 'public' },
 		}),
 	);
 	return link;
@@ -143,6 +145,7 @@ describe('Public app links', () => {
 		await expectError(
 			await manager.request('PATCH', `${base}/sales`, {
 				registration_id: link.registration_id,
+				expected_grant_id: null,
 				access: { mode: 'public' },
 			}),
 			422,
@@ -186,6 +189,7 @@ describe('Public app links', () => {
 			await expectOk(
 				await request('PATCH', `${base}/sales`, {
 					registration_id: link.registration_id,
+					expected_grant_id: null,
 					access: { mode: 'public' },
 				}),
 			);
@@ -231,6 +235,7 @@ describe('Public app links', () => {
 		await expectError(
 			await patManager.request('PATCH', `${base}/${slug}`, {
 				registration_id: link.registration_id,
+				expected_grant_id: null,
 				access: { mode: 'public' },
 			}),
 			403,
@@ -243,6 +248,7 @@ describe('Public app links', () => {
 		await expectError(
 			await editorApi.request('PATCH', `${base}/${slug}`, {
 				registration_id: link.registration_id,
+				expected_grant_id: null,
 				access: { mode: 'public' },
 			}),
 			403,
@@ -252,6 +258,7 @@ describe('Public app links', () => {
 		const published = await expectOk(
 			await manager.request('PATCH', `${base}/${slug}`, {
 				registration_id: link.registration_id,
+				expected_grant_id: null,
 				access: { mode: 'public' },
 			}),
 			'deep-links.updateAccess',
@@ -351,6 +358,7 @@ describe('Public app links', () => {
 		const disabled = await expectOk(
 			await managerGateOff.request('PATCH', `${base}/${slug}`, {
 				registration_id: link.registration_id,
+				expected_grant_id: published.access.grant_id,
 				access: { mode: 'inherit' },
 			}),
 			'deep-links.updateAccess',
@@ -369,6 +377,7 @@ describe('Public app links', () => {
 		const republished = await expectOk(
 			await manager.request('PATCH', `${base}/${slug}`, {
 				registration_id: link.registration_id,
+				expected_grant_id: null,
 				access: { mode: 'public' },
 			}),
 			'deep-links.updateAccess',
@@ -418,6 +427,7 @@ describe('Public app links', () => {
 		await expectOk(
 			await client.request('PATCH', `${base}/deep-links/bounds`, {
 				registration_id: link.registration_id,
+				expected_grant_id: null,
 				access: { mode: 'public' },
 			}),
 		);
@@ -483,7 +493,10 @@ describe('Public app links', () => {
 			'two',
 			{ kind: 'app', project_id: project.id, notebook_id: notebook.id },
 			two.registration_id,
-			{ mode: 'inherit' },
+			{
+				mode: 'inherit',
+				expected_grant_id: (await services.deepLinks.resolvePublic('two')).access.grant_id!,
+			},
 			ACTOR,
 		);
 		expect(await authorizeProxyRequest(request(), client.deps)).toMatchObject({
@@ -516,6 +529,7 @@ describe('Public app links', () => {
 		await expectOk(
 			await client.request('PATCH', `${base}/jobs`, {
 				registration_id: link.registration_id,
+				expected_grant_id: null,
 				access: { mode: 'public' },
 			}),
 		);
@@ -567,98 +581,11 @@ describe('Public app links', () => {
 		expect(headers.has('x-mhub-app-jobs-url')).toBe(false);
 	});
 
-	it('passes project-only integration scope only when both the link and deployment opt in', async () => {
-		const { bucket, project, notebook } = await setupProjectAndNotebook();
-		const integrations = new ProjectIntegrationsStore({ bucket, registry: defaultRegistry() });
-		const resolveForSession = vi.spyOn(integrations, 'resolveForSession');
-		const publicApps = makePublicConfig({ allowProjectIntegrations: true });
-		const compute = makeFakeCompute();
-		const manager = createTestApi({ bucket, compute, deps: { publicApps, integrations } });
-		const anon = createTestApi({
-			bucket,
-			compute,
-			deps: {
-				authenticator: { authenticate: async () => null },
-				publicApps,
-				integrations,
-			},
-		});
-		const base = `/projects/${project.id}/notebooks/${notebook.id}/deep-links`;
-
-		// Link 1: credential-free (default)
-		const plain = await expectOk(
-			await manager.request('POST', base, { slug: 'plain' }),
-			'deep-links.register',
-		);
-		await expectOk(
-			await manager.request('PATCH', `${base}/plain`, {
-				registration_id: plain.registration_id,
-				access: { mode: 'public' },
-			}),
-			'deep-links.updateAccess',
-		);
-		const plainStart = await anon.app.request('/api/public/v1/visits', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ slug: 'plain' }),
-		});
-		expect(plainStart.status).toBe(200);
-		expect(resolveForSession).not.toHaveBeenCalled();
-
-		// Link 2: opted into project-scoped integrations (isolated pool, scope: 'project-only')
-		const bq = await expectOk(
-			await manager.request('POST', base, { slug: 'bq-demo' }),
-			'deep-links.register',
-		);
-		await expectOk(
-			await manager.request('PATCH', `${base}/bq-demo`, {
-				registration_id: bq.registration_id,
-				access: { mode: 'public', allow_project_integrations: true },
-			}),
-			'deep-links.updateAccess',
-		);
-		const bqStart = await anon.app.request('/api/public/v1/visits', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ slug: 'bq-demo' }),
-		});
-		expect(bqStart.status).toBe(200);
-		expect(resolveForSession).toHaveBeenCalledOnce();
-		const [, callCtx] = resolveForSession.mock.calls[0];
-		expect(callCtx.scope).toBe('project-only');
-		expect(callCtx.resolveFederatedCredentials).toBeUndefined();
-	});
-
-	it('keeps opted-in links running credential-free once the deployment gate is off', async () => {
-		const { bucket, services, project, notebook } = await setupProjectAndNotebook();
-		await publishLink(
-			createTestApi({
-				bucket,
-				deps: { publicApps: makePublicConfig({ allowProjectIntegrations: true }) },
-			}),
-			project.id,
-			notebook.id,
-			{ slug: 'opted-in', allowProjectIntegrations: true },
-		);
-
-		const client = createTestApi({
-			bucket,
-			compute: makeFakeCompute(),
-			deps: { publicApps: makePublicConfig({ allowProjectIntegrations: false }) },
-		});
-		expect((await openVisit(client, 'opted-in')).status).toBe('running');
-		await sweepAppPools(client.deps);
-
-		const active = await services.sessions.listActivePublicApps();
-		expect(active).toHaveLength(1);
-		expect(sessionAppPoolNamespace(active[0])).toBe('public');
-	});
-
 	it.each([false, true])(
 		'keeps member controls off public pools (project integrations: %s)',
 		async (allowProjectIntegrations) => {
 			const { bucket, services, project, notebook } = await setupProjectAndNotebook();
-			const namespace = allowProjectIntegrations ? 'public-integrations' : 'public';
+			const namespace = 'public';
 			const client = createTestApi({
 				bucket,
 				compute: makeFakeCompute(),
@@ -666,7 +593,6 @@ describe('Public app links', () => {
 			});
 			await publishLink(client, project.id, notebook.id, {
 				slug: 'demo',
-				allowProjectIntegrations,
 			});
 			const sessionsPath = `/projects/${project.id}/notebooks/${notebook.id}/sessions`;
 			const member = await expectOk(
@@ -831,6 +757,7 @@ describe('Public app links', () => {
 		await expectOk(
 			await superAdmin.request('PATCH', `${base}/kpi`, {
 				registration_id: link.registration_id,
+				expected_grant_id: null,
 				access: { mode: 'public' },
 			}),
 			'deep-links.updateAccess',
@@ -890,12 +817,12 @@ function trackedCompute() {
 describe('Public access changes', () => {
 	async function setup({
 		allowProjectIntegrations = true,
-		links = [{ slug: 'one' }, { slug: 'two', allowProjectIntegrations: true }],
+		links = [{ slug: 'one' }, { slug: 'two' }],
 		sleep,
 		deps = {},
 	}: {
 		allowProjectIntegrations?: boolean;
-		links?: { slug: string; allowProjectIntegrations?: boolean }[];
+		links?: { slug: string }[];
 		sleep?: ApiDeps['sleep'];
 		deps?: TestApiOptions['deps'];
 	} = {}) {
@@ -913,9 +840,10 @@ describe('Public access changes', () => {
 				link.slug,
 				(await publishLink(client, project.id, notebook.id, link)).registration_id,
 			);
-		const setAccess = (slug: string, access: object) =>
+		const setAccess = async (slug: string, access: object) =>
 			client.request('PATCH', `${base}/deep-links/${slug}`, {
 				registration_id: registered.get(slug),
+				expected_grant_id: (await services.deepLinks.resolve(slug)).access.grant_id ?? null,
 				access,
 			});
 		const remove = (slug: string) =>
@@ -930,12 +858,15 @@ describe('Public access changes', () => {
 					headers: { [PUBLIC_VISIT_TOKEN_HEADER]: token },
 				})
 			).status;
-		const commitPrivate = (slug: string) =>
+		const commitPrivate = async (slug: string) =>
 			services.deepLinks.setAccess(
 				slug,
 				{ kind: 'app', project_id: project.id, notebook_id: notebook.id },
 				registered.get(slug)!,
-				{ mode: 'inherit' },
+				{
+					mode: 'inherit',
+					expected_grant_id: (await services.deepLinks.resolvePublic(slug)).access.grant_id!,
+				},
 				ACTOR,
 			);
 		const live = () => services.sessions.listActivePublicApps();
@@ -953,6 +884,8 @@ describe('Public access changes', () => {
 			);
 			return {
 				version_id: preview.version_id,
+				approved_integrations: [],
+				expected_publication_id: preview.publication?.publication_id ?? null,
 				files: preview.files
 					.filter((file) => file.path === path)
 					.map(({ sha256 }) => ({ path, sha256 })),
@@ -988,7 +921,12 @@ describe('Public access changes', () => {
 			ACTOR,
 		);
 		const { version_id } = await t.services.publicPublications.preview(pid, other.id);
-		await t.services.publicPublications.publish(pid, other.id, { version_id, files: [] }, ACTOR);
+		await t.services.publicPublications.publish(
+			pid,
+			other.id,
+			{ version_id, files: [], approved_integrations: [], expected_publication_id: null },
+			ACTOR,
+		);
 		await publishLink(t.client, pid, other.id, { slug: 'other' });
 		const scan = vi.spyOn(t.client.deps.services.sessions, 'listActivePublicApps');
 		for (let i = 0; i < 5; i++) await openVisit(t.client, 'one');
@@ -1095,6 +1033,10 @@ describe('Public access changes', () => {
 				deps: {
 					publicApps: makePublicConfig({
 						allowProjectIntegrations: true,
+						poolPolicy: {
+							...makePublicConfig().poolPolicy,
+							maxVisitsPerSession: action === 'reserve' ? 1 : 5,
+						},
 						maxConcurrentSessions: 1,
 					}),
 				},
@@ -1275,7 +1217,7 @@ describe('Public access changes', () => {
 		);
 		const visits = [await openVisit(t.client, 'one'), await openVisit(t.client, 'two')];
 		const before = await t.live();
-		expect(before.map(sessionAppPoolNamespace).sort()).toEqual(['public', 'public-integrations']);
+		expect(before.map(sessionAppPoolNamespace).sort()).toEqual(['public']);
 
 		await expectOk(await t.setAccess('one', { mode: 'inherit' }));
 
@@ -1300,21 +1242,18 @@ describe('Public access changes', () => {
 		).toMatchObject([{ session_id: member.session_id, state: 'ready' }]);
 	});
 
-	it.each(['make public', 'toggle integrations'] as const)(
-		'stops sandboxes of the other links on %s',
-		async (change) => {
-			const t = await setup();
-			const visit = await openVisit(t.client, 'one');
-			if (change === 'make public')
-				await publishLink(t.client, t.project.id, t.notebook.id, { slug: 'three' });
-			else await expectOk(await t.setAccess('two', { mode: 'public' }));
-			expect(await t.live()).toEqual([]);
-			expect(await t.heartbeat(visit.visit_token)).toBe(404);
-			expect((await openVisit(t.client, 'one')).status).toBe('running');
-		},
-	);
+	it('stops sandboxes of the other links when making a link public', async () => {
+		const t = await setup();
+		const visit = await openVisit(t.client, 'one');
 
-	it('republishing stops every public sandbox and keeps integrations in their own pool', async () => {
+		await publishLink(t.client, t.project.id, t.notebook.id, { slug: 'three' });
+
+		expect(await t.live()).toEqual([]);
+		expect(await t.heartbeat(visit.visit_token)).toBe(404);
+		expect((await openVisit(t.client, 'one')).status).toBe('running');
+	});
+
+	it('republishing stops every public sandbox and shares the new publication across links', async () => {
 		const t = await setup();
 		const visits = [await openVisit(t.client, 'one'), await openVisit(t.client, 'two')];
 		const before = await t.live();
@@ -1337,18 +1276,7 @@ describe('Public access changes', () => {
 		await openVisit(t.client, 'one');
 		await openVisit(t.client, 'two');
 		const reopened = await t.live();
-		expect(
-			reopened.map((session) => [
-				sessionAppPoolNamespace(session),
-				Boolean(session.allow_project_integrations),
-			]),
-		).toEqual(
-			expect.arrayContaining([
-				['public', false],
-				['public-integrations', true],
-			]),
-		);
-		expect(reopened).toHaveLength(2);
+		expect(reopened.map(sessionAppPoolNamespace)).toEqual(['public']);
 	});
 
 	it('reports a failed teardown after republishing, and repeating the request finishes it', async () => {
@@ -1418,7 +1346,7 @@ describe('Public access changes', () => {
 		).toMatchObject({ members: [], assignments: [] });
 	});
 
-	it('renaming a public link keeps its integrations opt-in and stops every public sandbox', async () => {
+	it('renaming a public link stops every public sandbox', async () => {
 		const t = await setup();
 		const visits = [await openVisit(t.client, 'one'), await openVisit(t.client, 'two')];
 		const before = await t.live();
@@ -1444,14 +1372,14 @@ describe('Public access changes', () => {
 			},
 		});
 		await expectError(await rename(token), 403);
-		expect(await t.live()).toHaveLength(2);
+		expect(await t.live()).toHaveLength(1);
 
 		t.state.failDestroy = true;
 		const failed = await rename();
 		expect(failed.status).toBe(503);
 		expect(await failed.json()).toMatchObject({ error: { code: 'TEARDOWN_INCOMPLETE' } });
 		const renamed = await t.services.deepLinks.resolve('team/two');
-		expect(renamed.access).toMatchObject({ mode: 'public', allow_project_integrations: true });
+		expect(renamed.access.mode).toBe('public');
 		expect(renamed.access.grant_id).not.toBe(old.access.grant_id);
 		await expect(t.services.deepLinks.resolve('two')).rejects.toThrow('not found');
 
@@ -1475,7 +1403,7 @@ describe('Public access changes', () => {
 		expect(gone.status).toBe(404);
 		expect((await openVisit(t.client, 'team/two')).status).toBe('running');
 		const [session] = await t.live();
-		expect(sessionAppPoolNamespace(session)).toBe('public-integrations');
+		expect(sessionAppPoolNamespace(session)).toBe('public');
 	});
 
 	it.each(['notebook', 'project'] as const)(
@@ -1728,20 +1656,306 @@ describe('Public access changes', () => {
 		);
 		expect(pool?.assignments.map((item) => item.session_id)).not.toContain(old.session_id);
 	});
+});
 
-	it('removing an opted-in link stops its sandbox in the default pool once the gate is off', async () => {
-		const t = await setup({ links: [{ slug: 'opted', allowProjectIntegrations: true }] });
-		const gateOff = createTestApi({
-			bucket: t.bucket,
-			compute: t.compute,
-			deps: { publicApps: makePublicConfig({ allowProjectIntegrations: false }) },
+describe('Publication integration approval', () => {
+	async function setup() {
+		const t = await setupProjectAndNotebook();
+		const {
+			bucket,
+			project: { id: pid },
+			notebook: { id: nid },
+		} = t;
+		const options = { bucket, registry: defaultRegistry() };
+		const integrations = new ProjectIntegrationsStore(options);
+		const script = (name: string) => ({
+			name,
+			kind: 'startup_script',
+			config: { script: `echo ${name}` },
 		});
-		await openVisit(gateOff, 'opted');
-		const [session] = await t.live();
-		expect(sessionAppPoolNamespace(session)).toBe('public');
-		await expectOk(await t.remove('opted'));
-		expect(t.destroyed).toEqual(new Set([session.sandbox_id]));
-		expect(await t.live()).toEqual([]);
+		const original = await integrations.create(pid, script('original'), ACTOR);
+		await new OrgIntegrationsStore(options).create(script('organization'), ACTOR);
+		const publicApps = makePublicConfig({ allowProjectIntegrations: true });
+		publicApps.poolPolicy.maxVisitsPerSession = 1;
+		publicApps.maxSessionsPerClientPerNotebook = 5;
+		publicApps.poolPolicy.maxSessionsPerVersion = 5;
+		const compute = makeFakeCompute();
+		const client = createTestApi({ bucket, compute, deps: { publicApps, integrations } });
+		const base = `/projects/${pid}/notebooks/${nid}/deep-links`;
+		const preview = async () =>
+			expectOk(await client.request('GET', `${base}/publish-preview`), 'deep-links.publishPreview');
+		const review = await preview();
+		const body = {
+			version_id: review.version_id,
+			files: [],
+			expected_publication_id: review.publication!.publication_id,
+			approved_integrations: review.integrations,
+		};
+		const publish = () => client.request('POST', `${base}/publication`, body);
+		const start = (slug = 'demo') =>
+			client.app.request('/api/public/v1/visits', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ slug }),
+			});
+		const live = () => t.services.sessions.listActivePublicApps();
+		const heartbeat = async (token: string) =>
+			client.app.request('/api/public/v1/visits/heartbeat', {
+				method: 'POST',
+				headers: { [PUBLIC_VISIT_TOKEN_HEADER]: token },
+			});
+		const add = () => integrations.create(pid, script('later'), ACTOR);
+		await publishLink(client, pid, nid, { slug: 'demo' });
+		return {
+			...t,
+			pid,
+			nid,
+			base,
+			compute,
+			client,
+			integrations,
+			publicApps,
+			original,
+			body,
+			publish,
+			start,
+			live,
+			heartbeat,
+			add,
+		};
+	}
+
+	async function legacyRecords() {
+		const t = await setup();
+		const { bucket, services, pid, nid, client } = t;
+		await publishLink(client, pid, nid, { slug: 'plain' });
+		const plain = await openVisit(client, 'plain');
+		const integrated = await openVisit(client, 'demo');
+		const link = await services.deepLinks.resolvePublic('demo');
+		await bucket.put(
+			paths.deepLink('demo'),
+			JSON.stringify({ ...link, access: { ...link.access, allow_project_integrations: true } }),
+		);
+		const publication = await services.publicPublications.current(pid, nid);
+		const manifest = paths
+			.project(pid)
+			.notebook(nid)
+			.publicPublicationRecord(publication!.publication_id).manifest;
+		await bucket.put(
+			manifest,
+			JSON.stringify({ ...publication, approved_integrations: undefined }),
+		);
+		// Phase 2 used the same grant hash, but stored opted-in visits in a separate pool.
+		const pool = await new AppPoolStore(bucket, undefined, 'public').read(pid, nid);
+		assert(pool);
+		const [first, second] = pool.members;
+		const session = await services.sessions.getSession(pid, second.session_id);
+		await bucket.put(
+			paths.session(pid, second.session_id),
+			JSON.stringify({
+				...session,
+				allow_project_integrations: true,
+				integrations: [
+					{ id: t.original.id, kind: t.original.kind, name: t.original.name, version: 1 },
+				],
+			}),
+		);
+		for (const member of [first, second]) {
+			await bucket.put(
+				paths.publicAppPool(pid, nid, member === first ? 'default' : 'integrations'),
+				JSON.stringify({
+					...pool,
+					members: [member],
+					assignments: pool.assignments.filter((entry) => entry.session_id === member.session_id),
+				}),
+			);
+		}
+		await bucket.put(
+			paths.publicAppAdmissions,
+			JSON.stringify({ schema_version: 1, leases: [], starts: [] }),
+		);
+		return { ...t, integrated, plain, manifest };
+	}
+
+	it('serves Phase 2 visits in both pools and snapshots legacy consent once without changing the slug or manifest', async () => {
+		const t = await legacyRecords();
+		const { bucket, pid, nid, services, client } = t;
+		const manifestBefore = await bucket.get(t.manifest);
+		const grantBefore = await bucket.get(paths.deepLink('demo'));
+		const render = vi.spyOn(t.integrations, 'resolveForSession');
+		await Promise.all([
+			t.heartbeat(t.integrated.visit_token).then((r) => expect(r.status).toBe(200)),
+			openVisit(client, 'demo'),
+		]);
+		expect(render).toHaveBeenCalledWith(
+			pid,
+			expect.objectContaining({ scope: 'project-only', allowedIds: [t.original.id] }),
+		);
+		expect(render.mock.calls[0][1].resolveFederatedCredentials).toBeUndefined();
+		await t.add();
+		await openVisit(client, 'demo');
+		await sweepAppPools(client.deps);
+		expect((await t.heartbeat(t.plain.visit_token)).status).toBe(200);
+		expect((await t.heartbeat(t.integrated.visit_token)).status).toBe(200);
+		const current = await services.publicPublications.current(pid, nid);
+		expect(current?.approved_integrations).toEqual(t.body.approved_integrations);
+		expect((await bucket.get(t.manifest))?.etag).toBe(manifestBefore?.etag);
+		expect((await bucket.get(paths.deepLink('demo')))?.etag).toBe(grantBefore?.etag);
+		const sessions = await t.live();
+		expect(sessions.map(sessionAppPoolNamespace).sort()).toEqual([
+			'public',
+			'public',
+			'public',
+			'public-integrations',
+		]);
+		const launched = sessions.filter((session) =>
+			session.public_access_state?.startsWith('integrated:'),
+		);
+		expect(launched).toHaveLength(2);
+		for (const session of launched)
+			expect(session.integrations?.map((pin) => pin.id)).toEqual([t.original.id]);
+		expect(
+			JSON.parse(await (await bucket.get(paths.publicAppAdmissions))!.text()).leases,
+		).toHaveLength(4);
+	});
+
+	it.each(['legacy', 'reviewed'])(
+		'blocks %s consent when the gate closes and never revives it on reopen',
+		async (kind) => {
+			const t = kind === 'legacy' ? await legacyRecords() : await setup();
+			if (kind === 'reviewed') {
+				await expectOk(await t.publish());
+				await openVisit(t.client, 'demo');
+			}
+			t.publicApps.allowProjectIntegrations = false;
+			const info = await t.client.app.request('/api/public/v1/apps/demo');
+			expect(info.status).toBe(503);
+			expect(await info.text()).toContain('review the published integrations');
+			expect((await t.start()).status).toBe(503);
+			await sweepAppPools(t.client.deps);
+			expect(await t.live()).toHaveLength(0);
+			t.publicApps.allowProjectIntegrations = true;
+			expect((await t.start()).status).toBe(503);
+			expect(await t.live()).toHaveLength(0);
+		},
+	);
+
+	it.each(['edit', 'disable', 'delete', 'reconcile'])(
+		'retires approved sessions on %s and refuses stale approvals',
+		async (change) => {
+			const t = await setup();
+			expect(t.body.approved_integrations.map((entry) => entry.id)).toEqual([t.original.id]);
+			await expectOk(await t.publish());
+			await t.add();
+			await openVisit(t.client, 'demo');
+			expect((await t.live())[0].integrations?.map((entry) => entry.id)).toEqual([t.original.id]);
+			const path = `/projects/${t.pid}/integrations/${t.original.id}`;
+			const response =
+				change === 'reconcile'
+					? await t.client.request('POST', `/projects/${t.pid}/integrations/reconcile/apply`, {
+							desired: {
+								mode: 'upsert',
+								kind: t.original.kind,
+								name: t.original.name,
+								config: { script: 'echo updated' },
+							},
+							expected: { state: 'existing', id: t.original.id, revision: t.original.updated_at },
+						})
+					: change === 'delete'
+						? await t.client.request('DELETE', path)
+						: await t.client.request(
+								'PATCH',
+								path,
+								change === 'disable' ? { enabled: false } : { config: { script: 'echo changed' } },
+							);
+			expect(response.status).toBe(200);
+			expect(await t.live()).toHaveLength(0);
+			expect((await t.start()).status).toBe(503);
+			expect((await t.publish()).status).toBe(409);
+		},
+	);
+
+	it('fences a rotation that arrives before the first visitor after cutover', async () => {
+		const t = await legacyRecords();
+		await expectOk(
+			await t.client.request('PATCH', `/projects/${t.pid}/integrations/${t.original.id}`, {
+				config: { script: 'echo rotated' },
+			}),
+		);
+		expect(await t.live()).toHaveLength(0);
+		expect((await t.start()).status).toBe(503);
+	});
+
+	it('does not boot when an approved integration cannot render', async () => {
+		const t = await setup();
+		await expectOk(await t.publish());
+		const boot = vi.spyOn(t.compute, 'create');
+		vi.spyOn(t.integrations, 'resolveForSession').mockResolvedValue(undefined);
+		expect((await t.start()).status).toBe(503);
+		expect(boot).not.toHaveBeenCalled();
+		expect(await t.live()).toHaveLength(0);
+	});
+
+	it('rejects org approvals and leaves visitors connected when an unrelated integration changes', async () => {
+		const t = await setup();
+		const org = (await t.integrations.list(t.pid)).find((entry) => entry.scope === 'org')!;
+		const forged = { id: org.id, name: org.name, kind: org.kind, revision: org.updated_at };
+		await expectError(
+			await t.client.request('POST', `${t.base}/publication`, {
+				...t.body,
+				approved_integrations: [forged],
+			}),
+			409,
+		);
+		await expectOk(await t.publish());
+		const visit = await openVisit(t.client, 'demo');
+		const other = await t.add();
+		await expectOk(
+			await t.client.request('PATCH', `/projects/${t.pid}/integrations/${other.id}`, {
+				enabled: false,
+			}),
+		);
+		expect((await t.heartbeat(visit.visit_token)).status).toBe(200);
+	});
+
+	it('rejects stale and missing grants, disabled approval and unknown revisions', async () => {
+		const t = await setup();
+		const link = await t.services.deepLinks.resolvePublic('demo');
+		const access = { registration_id: link.registration_id, access: { mode: 'public' } };
+		expect((await t.client.request('PATCH', `${t.base}/demo`, access)).status).toBe(422);
+		expect(
+			(await t.client.request('PATCH', `${t.base}/demo`, { ...access, expected_grant_id: null }))
+				.status,
+		).toBe(409);
+		t.publicApps.allowProjectIntegrations = false;
+		expect((await t.publish()).status).toBe(409);
+		t.publicApps.allowProjectIntegrations = true;
+		t.body.approved_integrations[0].revision = 'stale';
+		expect((await t.publish()).status).toBe(409);
+	});
+
+	it('skips teardown on private rename and release', async () => {
+		const t = await setup();
+		await openVisit(t.client, 'demo');
+		const registered = await expectOk(
+			await t.client.request('POST', t.base, { slug: 'private' }),
+			'deep-links.register',
+		);
+		const read = vi.spyOn(t.client.deps.services.deepLinks, 'publicAccessState');
+		const renamed = await expectOk(
+			await t.client.request('POST', `${t.base}/private/rename`, {
+				new_slug: 'other',
+				registration_id: registered.registration_id,
+			}),
+			'deep-links.rename',
+		);
+		await expectOk(
+			await t.client.request(
+				'DELETE',
+				`${t.base}/other?registration_id=${renamed.registration_id}`,
+			),
+		);
+		expect(read).not.toHaveBeenCalled();
 	});
 });
 
@@ -1785,6 +1999,8 @@ describe('Public publications', () => {
 		const publication = await expectOk(
 			await client.request('POST', `${base}/publication`, {
 				version_id: preview.version_id,
+				approved_integrations: [],
+				expected_publication_id: preview.publication?.publication_id ?? null,
 				files,
 			}),
 			'deep-links.publish',
@@ -1821,6 +2037,7 @@ describe('Public publications', () => {
 		);
 		const refused = await client.request('PATCH', `${base}/dash`, {
 			registration_id: link.registration_id,
+			expected_grant_id: null,
 			access: { mode: 'public' },
 		});
 		expect(refused.status).toBe(409);
@@ -1843,6 +2060,8 @@ describe('Public publications', () => {
 		await expectError(
 			await client.request('POST', `${base}/publication`, {
 				version_id,
+				approved_integrations: [],
+				expected_publication_id: null,
 				files: [{ sha256: 'a'.repeat(64), ...file }],
 			}),
 			status,
@@ -1857,7 +2076,12 @@ describe('Public publications', () => {
 			'deep-links.publishPreview',
 		);
 		const publish = (api = client) =>
-			api.request('POST', `${base}/publication`, { version_id, files: [] });
+			api.request('POST', `${base}/publication`, {
+				version_id,
+				files: [],
+				approved_integrations: [],
+				expected_publication_id: null,
+			});
 
 		const gateOff = createTestApi({ bucket });
 		await expectError(await publish(gateOff), 422);
@@ -2008,6 +2232,8 @@ describe('Public launches', () => {
 			return expectOk(
 				await client.request('POST', `${base}/deep-links/publication`, {
 					version_id: preview.version_id,
+					approved_integrations: [],
+					expected_publication_id: preview.publication?.publication_id ?? null,
 					files: preview.files
 						.filter((file) => approved.includes(file.path))
 						.map(({ path, sha256 }) => ({ path, sha256 })),

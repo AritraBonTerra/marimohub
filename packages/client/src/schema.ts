@@ -1333,7 +1333,7 @@ export interface paths {
 		head?: never;
 		/**
 		 * Enable or disable public access for an app link
-		 * @description Enabling public access requires a browser session, the `deep-link.publish` permission, a notebook without security labels, and a publication (`POST …/deep-links/publication`); a 409 means there is none yet. Every change stops the public sandboxes the notebook’s new public access does not cover, which disconnects their visitors on any of its links. A 503 `TEARDOWN_INCOMPLETE` means the change is saved but some sandboxes are still stopping. Repeat the request to retry.
+		 * @description Enabling public access requires a browser session, the `deep-link.publish` permission, a notebook without security labels, and a publication (`POST …/deep-links/publication`); a 409 means there is no publication or the reviewed grant has changed. Every change stops the public sandboxes the notebook’s new public access does not cover, which disconnects their visitors on any of its links. A 503 `TEARDOWN_INCOMPLETE` means the change is saved but some sandboxes are still stopping. Refresh the link and retry with its current grant ID.
 		 */
 		patch: operations['deep-links.updateAccess'];
 		trace?: never;
@@ -1349,7 +1349,7 @@ export interface paths {
 		put?: never;
 		/**
 		 * Move an app link to a new slug
-		 * @description Moves the link to the new slug with the same access and project integrations opt-in, then releases the old slug for reuse. Old URLs stop working. A 409 means the new slug is taken or the link changed since the caller read it. Renaming a public link requires a browser session and the `deep-link.publish` permission; it issues a new public grant, which stops every public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the rename is saved but some sandboxes are still stopping. Repeat the request under the new slug to retry.
+		 * @description Claims the new slug privately and releases the old slug before restoring public access. Old URLs stop working. A 409 means the new slug is taken or the link changed since the caller read it. Renaming a public link requires a browser session and the `deep-link.publish` permission; it issues a new public grant, which stops every public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the rename is saved but some sandboxes are still stopping. Repeat the request under the new slug to retry.
 		 */
 		post: operations['deep-links.rename'];
 		delete?: never;
@@ -1411,7 +1411,7 @@ export interface paths {
 		put?: never;
 		/**
 		 * Publish the reviewed notebook version and files for public app links
-		 * @description Copies the reviewed version and files into a new immutable publication for the notebook’s public links. A 409 means the version or a file changed since the review; the active publication is unchanged. Publishing stops every public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the publication is active but some sandboxes are still stopping. Repeating the same request retries the teardown without publishing again.
+		 * @description Copies the reviewed version and files into a new immutable publication for the notebook’s public links. A 409 means the publication, version, files or approved integrations changed since the review; the active publication is unchanged. Publishing stops every public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the publication is active but some sandboxes are still stopping. Repeating the same request retries the teardown without publishing again.
 		 */
 		post: operations['deep-links.publish'];
 		delete?: never;
@@ -4689,6 +4689,12 @@ export interface components {
 			created_at: string;
 		};
 		PublicPublishPreview: {
+			integrations: {
+				id: string;
+				name: string;
+				kind: string;
+				revision: string;
+			}[];
 			version_id: string;
 			/** @description The Git commit of the version, for synced notebooks. */
 			commit: string | null;
@@ -4722,6 +4728,12 @@ export interface components {
 					path: string;
 					size_bytes: number;
 					sha256: string;
+				}[];
+				approved_integrations?: {
+					id: string;
+					name: string;
+					kind: string;
+					revision: string;
 				}[];
 				published_by: string;
 				/** Format: date-time */
@@ -15407,10 +15419,11 @@ export interface operations {
 				'application/json': {
 					/** Format: ulid */
 					registration_id: string;
+					/** Format: ulid */
+					expected_grant_id: string | null;
 					access: {
 						/** @enum {string} */
 						mode: 'inherit' | 'public';
-						allow_project_integrations?: boolean;
 					};
 				};
 			};
@@ -15971,6 +15984,12 @@ export interface operations {
 								size_bytes: number;
 								sha256: string;
 							}[];
+							approved_integrations?: {
+								id: string;
+								name: string;
+								kind: string;
+								revision: string;
+							}[];
 							published_by: string;
 							/** Format: date-time */
 							published_at: string;
@@ -16068,6 +16087,14 @@ export interface operations {
 		requestBody: {
 			content: {
 				'application/json': {
+					/** Format: ulid */
+					expected_publication_id: string | null;
+					approved_integrations: {
+						id: string;
+						name: string;
+						kind: string;
+						revision: string;
+					}[];
 					version_id: string;
 					/**
 					 * @description The extra workspace files to publish, exactly as reviewed. The entry notebook and `pyproject.toml` are always published.
@@ -16101,6 +16128,12 @@ export interface operations {
 								path: string;
 								size_bytes: number;
 								sha256: string;
+							}[];
+							approved_integrations?: {
+								id: string;
+								name: string;
+								kind: string;
+								revision: string;
 							}[];
 							published_by: string;
 							/** Format: date-time */

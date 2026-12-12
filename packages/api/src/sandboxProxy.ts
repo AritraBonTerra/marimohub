@@ -1,3 +1,4 @@
+import { readPublicAccess, matchesPublicState } from './publicAccess';
 import { appJobsEndpoint } from './jobs/appJobsEndpoint';
 import { deploymentState, withRequestMemo } from './requestMemo';
 /**
@@ -15,6 +16,7 @@ import {
 	openPublicAppVisitToken,
 	publicAppVisitActor,
 	sessionAudience,
+	sessionAppPoolNamespace,
 	sessionMode,
 	sessionResourceNotebookId,
 	NotFoundError,
@@ -26,7 +28,7 @@ import {
 	sessionPersistsEdits,
 	verifyProxyToken,
 } from '@marimo-hub/core';
-import type { AppPoolNamespace, AuthenticatedPrincipal, ProjectId } from '@marimo-hub/core';
+import type { AuthenticatedPrincipal, ProjectId } from '@marimo-hub/core';
 import type { ApiDeps, HonoEnv } from './context';
 import { errorMetadataChain, logEvent } from './log';
 import { SANDBOX_PROXY_PREFIXES } from './proxyRoutes';
@@ -224,23 +226,15 @@ async function authorizePublicProxyRequest(
 	}
 
 	// Teardown may not have reached a session started under the notebook's earlier public access.
-	const access = await deps.services.deepLinks.publicAccessState(projectId, claims.nid).then(
-		(state) => ({ state }),
+	const access = await readPublicAccess(deps, projectId, claims.nid, claims.grant).catch(
 		() => null,
 	);
-	if (!access) {
-		return rejectProxy(503, 'SERVICE_UNAVAILABLE', 'Session authorization could not be verified');
-	}
-	if (session.public_access_state !== access.state) {
+	if (
+		!access ||
+		!matchesPublicState(session, access.state, access.publication.approved_integrations)
+	)
 		return rejectProxy(410, 'GONE', 'Session is no longer running');
-	}
-
-	const allowIntegrations =
-		config.allowProjectIntegrations && link.access.allow_project_integrations === true;
-	if (Boolean(session.allow_project_integrations) !== allowIntegrations) {
-		return rejectProxy(404, 'NOT_FOUND', 'Session not found');
-	}
-	const namespace: AppPoolNamespace = allowIntegrations ? 'public-integrations' : 'public';
+	const namespace = sessionAppPoolNamespace(session);
 	try {
 		const allowed = await new AppPoolService(
 			deps.bucket,

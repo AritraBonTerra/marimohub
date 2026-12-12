@@ -1,3 +1,9 @@
+import type { LaunchPublication } from '../publicAccess';
+import {
+	readPublicAccess,
+	matchesPublicState,
+	PublicIntegrationsUnavailableError,
+} from '../publicAccess';
 import { sha256Hex } from '@marimo-hub/core/sha256';
 import { createRoute, z } from '@hono/zod-openapi';
 import type { Context } from 'hono';
@@ -16,18 +22,17 @@ import {
 	ResourceExhaustedError,
 	sealPublicAppVisitToken,
 	sessionAudience,
+	sessionAppPoolNamespace,
 	SessionId,
 	UnavailableError,
 } from '@marimo-hub/core';
 import type {
-	AppPoolNamespace,
 	AuthenticatedPrincipal,
 	DeepLink,
 	NotebookMeta,
 	Project,
 	PublicAppVisitTokenClaims,
 	PublicDeepLinkAccess,
-	PublicPublicationManifest,
 	Session,
 } from '@marimo-hub/core';
 import type { HonoEnv, PublicAppsConfig, ResolvedApiDeps } from '../context';
@@ -168,14 +173,13 @@ interface ResolvedPublicTarget {
 	link: DeepLink & { access: PublicDeepLinkAccess };
 	project: Project;
 	meta: NotebookMeta;
-	publication: PublicPublicationManifest;
-	allowProjectIntegrations: boolean;
-	namespace: AppPoolNamespace;
+	publication: LaunchPublication;
 }
 
 /** Only confirmed absence is a 404; a storage failure must not read as a withdrawn link. */
 function nullIfNotFound(error: unknown): null {
 	if (error instanceof NotFoundError) return null;
+	if (error instanceof PublicIntegrationsUnavailableError) throw error;
 	throw new UnavailableError('This app is temporarily unavailable. Retry shortly.', {
 		cause: error,
 	});
@@ -189,8 +193,7 @@ async function resolveLivePublicTarget(
 	if (!config) return null;
 	const link = await deps.services.deepLinks.resolvePublic(slug).catch(nullIfNotFound);
 	if (!link || !isPublicDeepLink(link)) return null;
-	const allowProjectIntegrations =
-		config.allowProjectIntegrations && link.access.allow_project_integrations === true;
+
 	const [project, meta] = await Promise.all([
 		deps.services.projects
 			.getProject(link.target.project_id, { consistency: 'validated' })
@@ -205,17 +208,18 @@ async function resolveLivePublicTarget(
 	if (!meta || meta.status === 'deleted' || meta.preview || meta.security_labels !== undefined) {
 		return null;
 	}
-	const publication = await deps.services.publicPublications
-		.active(link.target.project_id, link.target.notebook_id)
-		.catch(nullIfNotFound);
-	if (!publication) return null;
+	const access = await readPublicAccess(
+		deps,
+		link.target.project_id,
+		link.target.notebook_id,
+		link.access.grant_id,
+	).catch(nullIfNotFound);
+	if (!access) return null;
 	return {
 		link,
 		project,
 		meta,
-		publication,
-		allowProjectIntegrations,
-		namespace: allowProjectIntegrations ? 'public-integrations' : 'public',
+		publication: access.publication,
 	};
 }
 
@@ -237,10 +241,12 @@ async function startedUnderOtherAccess(
 	claims: PublicAppVisitTokenClaims,
 	session: Session,
 ): Promise<boolean> {
-	const state = await deps.services.deepLinks
-		.publicAccessState(claims.pid, claims.nid)
-		.catch(nullIfNotFound);
-	return session.public_access_state !== state;
+	const access = await readPublicAccess(deps, claims.pid, claims.nid, claims.grant).catch(
+		nullIfNotFound,
+	);
+	return (
+		!access || !matchesPublicState(session, access.state, access.publication.approved_integrations)
+	);
 }
 
 async function openVerifiedVisit(
@@ -481,7 +487,6 @@ app.openapi(startVisitRoute, async (c) => {
 				grantId: resolved.link.access.grant_id,
 				publication: resolved.publication,
 				visitId,
-				allowProjectIntegrations: resolved.allowProjectIntegrations,
 				config,
 			},
 			request: {
@@ -560,22 +565,24 @@ app.openapi(currentVisitRoute, async (c) => {
 	const { claims, resolved } = verified;
 	const waitSeconds = c.req.valid('query').wait ?? 0;
 
+	let session = await deps.services.sessions
+		.getSession(claims.pid, claims.sid)
+		.catch(nullIfNotFound);
+	if (!session || sessionAudience(session) !== 'public')
+		return publicError(c, 404, 'NOT_FOUND', 'App link not found');
 	const pool = new AppPoolService(
 		deps.bucket,
 		deps.services.sessions,
 		config.poolPolicy,
 		deps.metrics,
 		undefined,
-		resolved.namespace,
+		sessionAppPoolNamespace(session),
 	);
 	const allowed = await pool
 		.canAccess(claims.pid, claims.nid, publicAppVisitActor(claims.vid), claims.sid, false)
 		.catch(nullIfNotFound);
 	if (!allowed) return publicError(c, 404, 'NOT_FOUND', 'App link not found');
 
-	let session = await deps.services.sessions
-		.getSession(claims.pid, claims.sid)
-		.catch(nullIfNotFound);
 	const waiters = publicAppLimits(config).waiters;
 	// Over the waiter cap the poll answers at once, so long-polls cannot hold every request slot.
 	if (
@@ -681,7 +688,7 @@ app.openapi(heartbeatVisitRoute, async (c) => {
 		config.poolPolicy,
 		deps.metrics,
 		undefined,
-		resolved.namespace,
+		sessionAppPoolNamespace(session),
 	);
 	const renewed = await pool
 		.heartbeat(claims.pid, claims.nid, publicAppVisitActor(claims.vid), claims.sid, {
@@ -726,9 +733,7 @@ app.openapi(leaveVisitRoute, async (c) => {
 	if (!claims) return publicError(c, 404, 'NOT_FOUND', 'App link not found');
 	const session = await deps.services.sessions.getSession(claims.pid, claims.sid).catch(() => null);
 	if (session && sessionAudience(session) === 'public') {
-		const namespace: AppPoolNamespace = session.allow_project_integrations
-			? 'public-integrations'
-			: 'public';
+		const namespace = sessionAppPoolNamespace(session);
 		await new AppPoolService(
 			deps.bucket,
 			deps.services.sessions,
