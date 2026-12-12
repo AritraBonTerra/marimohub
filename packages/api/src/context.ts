@@ -688,5 +688,6 @@ export type HonoEnv = {
 		authMethod: 'pat' | 'session';
 		/** Per-request correlation id set by the `hono/request-id` middleware. */
 		requestId: string;
+		publicTarget?: { project_id: ProjectId; notebook_id: NotebookId };
 	};
 };

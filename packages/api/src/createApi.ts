@@ -261,7 +261,7 @@ export function createApi(rawDeps: ApiDeps) {
 				path,
 				user: c.get('user')?.id ?? null,
 				status,
-				...requestResourceContext(path),
+				...(isPublic ? c.get('publicTarget') : requestResourceContext(path)),
 				error: isPublic
 					? errorMetadataChain(err, 3, 'public')
 					: err instanceof HTTPException

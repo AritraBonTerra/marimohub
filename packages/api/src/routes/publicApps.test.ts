@@ -104,6 +104,21 @@ describe('Public app links', () => {
 		},
 	);
 
+	it('logs resolved public IDs without the slug, query or token on failure', async () => {
+		const { bucket, project, notebook } = await setupProjectAndNotebook();
+		const client = createTestApi({ bucket, deps: { publicApps: makePublicConfig() } });
+		const slug = 'sensitive-slug';
+		await publishLink(client, project.id, notebook.id, { slug });
+		vi.spyOn(client.deps.services.projects, 'getProject').mockRejectedValueOnce(new Error(slug));
+		const logs = captureLogEvents('request_error');
+		const response = await client.app.request(`/api/public/v1/apps/${slug}?private=query-value`, {
+			headers: { [PUBLIC_VISIT_TOKEN_HEADER]: 'secret-token' },
+		});
+		expect(response.status).toBe(503);
+		expect(logs.events()).toMatchObject([{ project_id: project.id, notebook_id: notebook.id }]);
+		expect(JSON.stringify(logs.events())).not.toMatch(/sensitive-slug|query-value|secret-token/);
+	});
+
 	it.each([false, true])(
 		'withholds WIF from public visits (credentials endpoint: %s)',
 		async (credentialsEndpoint) => {

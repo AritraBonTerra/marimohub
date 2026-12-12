@@ -154,13 +154,18 @@ function nullIfNotFound(error: unknown): null {
 }
 
 async function resolveLivePublicTarget(
-	deps: ResolvedApiDeps,
+	c: Context<HonoEnv>,
 	slug: string,
 ): Promise<ResolvedPublicTarget | null> {
+	const deps = c.get('deps');
 	const config = deps.publicApps;
 	if (!config) return null;
 	const link = await deps.services.deepLinks.resolvePublic(slug).catch(nullIfNotFound);
 	if (!link || !isPublicDeepLink(link)) return null;
+	c.set('publicTarget', {
+		project_id: link.target.project_id,
+		notebook_id: link.target.notebook_id,
+	});
 
 	const [project, meta] = await Promise.all([
 		deps.services.projects
@@ -233,7 +238,7 @@ async function openVerifiedVisit(
 	if (!token) return null;
 	const claims = await openPublicAppVisitToken(token, config.signingSecret);
 	if (!claims) return null;
-	const resolved = await resolveLivePublicTarget(deps, claims.slug);
+	const resolved = await resolveLivePublicTarget(c, claims.slug);
 	if (!resolved) return null;
 	if (
 		resolved.link.registration_id !== claims.reg ||
@@ -370,7 +375,7 @@ async function resolveForAdmission(
 			'Too many requests. Retry shortly.',
 			retry ?? 10,
 		);
-	const resolved = await resolveLivePublicTarget(c.get('deps'), slug);
+	const resolved = await resolveLivePublicTarget(c, slug);
 	if (!resolved) return publicError(c, 404, 'NOT_FOUND', 'App link not found');
 	if (!known) {
 		limits.known.set(slug, true);
