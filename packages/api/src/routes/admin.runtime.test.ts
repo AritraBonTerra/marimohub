@@ -29,6 +29,65 @@ async function runtimeApi(superAdmin = true) {
 }
 
 describe('GET /admin/runtime', () => {
+	it('inspects both public namespaces without exposing visit data or mutating pool records', async () => {
+		const { request, deps } = await runtimeApi();
+		const { bucket } = deps;
+		const pid = createProjectId(),
+			nid = createNotebookId(),
+			sid = createSessionId();
+		for (const namespace of ['public', 'public-integrations', 'authenticated'] as const) {
+			await new AppPoolStore(bucket, undefined, namespace).mutate(pid, nid, (pool) => ({
+				pool: {
+					...pool,
+					members: [
+						{
+							session_id: sid,
+							sandbox_id: createSandboxId(),
+							user_id: ACTOR,
+							state: 'ready',
+							created_at: Date.now(),
+							operation_token: 'secret-operation',
+							operation_expires_at: Date.now() + 60000,
+						},
+					],
+					assignments: [
+						{
+							user_id: ACTOR,
+							session_id: sid,
+							client_hash: 'secret-client',
+							generation: 'secret-generation',
+							visits: [{ visit_id: 'secret-visit', expires_at: Date.now() + 60000 }],
+						},
+					],
+				},
+				value: undefined,
+			}));
+		}
+		const put = vi.spyOn(bucket, 'put'),
+			del = vi.spyOn(bucket, 'delete');
+		const res = await request('GET', '/admin/runtime/public-pools');
+		expect(res.headers.get('cache-control')).toBe('no-store');
+		const data = await expectOk(res, 'admin.runtime.publicPools');
+		expect(data).toEqual({
+			incomplete: false,
+			pools: ['public', 'public-integrations'].map((namespace) => ({
+				namespace,
+				project_id: pid,
+				notebook_id: nid,
+				deleted: false,
+				assignments: 1,
+				visits: 1,
+				members: [
+					{ session_id: sid, state: 'ready', integrated: namespace === 'public-integrations' },
+				],
+			})),
+		});
+		expect(put.mock.calls.filter(([key]) => key.startsWith(paths.publicAppPoolsPrefix))).toEqual(
+			[],
+		);
+		expect(del).not.toHaveBeenCalled();
+	});
+
 	it('projects safe runtime fields, reports policy, and shares cached reads', async () => {
 		const bucket = await createInitializedBucket();
 		const pid = createProjectId();
