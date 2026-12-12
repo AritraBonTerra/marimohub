@@ -998,6 +998,52 @@ describe('AppLinksDialog publication review', () => {
 		expect(document.activeElement?.closest('[role="dialog"]')).toBe(dialog);
 	});
 
+	it.each([
+		{ revision: 'rev2', checked: false },
+		{ revision: 'rev1', checked: true },
+	])('reloads a manual approval of rev1 against $revision', async ({ revision, checked }) => {
+		const user = setupUser();
+		const t = setup({ drift: true });
+		await screen.findByText(/Not published yet/);
+		await user.click(await screen.findByRole('button', { name: 'Make public' }));
+		const analytics = { name: 'analytics (postgres)' };
+		await user.click(await screen.findByRole('checkbox', analytics));
+		await user.click(screen.getByRole('button', { name: 'Publish' }));
+		t.state.preview = Promise.resolve(
+			ok({
+				...previewFor(hash('a')),
+				integrations: [{ ...integration, revision }],
+			}),
+		);
+		await user.click(await screen.findByRole('button', { name: 'Reload review' }));
+		expect(await screen.findByRole('checkbox', analytics)).toHaveProperty('checked', checked);
+		await user.click(screen.getByRole('button', { name: 'Publish' }));
+		await waitFor(() =>
+			expect(t.posts[1]).toMatchObject({
+				approved_integrations: checked ? [integration] : [],
+			}),
+		);
+	});
+
+	it('drops a deleted file from the selection count on reload', async () => {
+		const user = setupUser();
+		const t = setup({ drift: true });
+		await screen.findByText(/Not published yet/);
+		await user.click(await screen.findByRole('button', { name: 'Make public' }));
+		await user.click(await screen.findByRole('checkbox', { name: 'data.csv' }));
+		await user.click(screen.getByRole('button', { name: 'Publish' }));
+		t.state.preview = Promise.resolve(
+			ok({
+				...previewFor(hash('a')),
+				files: [file('helpers.py', hash('a'), true)],
+			}),
+		);
+		await user.click(await screen.findByRole('button', { name: 'Reload review' }));
+		const selectAll = await screen.findByRole('button', { name: 'Select all' });
+		expect(screen.getByText('1 of 1 selected')).toBeVisible();
+		expect(selectAll).toBeDisabled();
+	});
+
 	it('reloads the review after a file changed', async () => {
 		const user = setupUser();
 		const t = setup({ publication: published, drift: true });

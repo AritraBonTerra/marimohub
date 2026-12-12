@@ -19,6 +19,17 @@ interface ReviewProps {
 	onPublished: () => void;
 }
 
+function selectedRevisions(
+	integrations: readonly { id: string; revision: string }[],
+	include: (id: string, revision: string) => boolean,
+) {
+	const result = new Map<string, string>();
+	for (const { id, revision } of integrations) {
+		if (include(id, revision)) result.set(id, revision);
+	}
+	return result;
+}
+
 export function PublishReviewDialog({
 	projectId,
 	notebookId,
@@ -35,19 +46,31 @@ export function PublishReviewDialog({
 	const publish = usePublishNotebook(projectId, notebookId);
 	const publishing = publish.isPending;
 	const [selection, setSelection] = useState<Set<string> | null>(null);
-	const [selectedIds, setSelectedIds] = useState<Set<string> | null>(null);
+	const [revisions, setRevisions] = useState<Map<string, string> | null>(null);
 	const identity = review && `${review.version_id}:${review.publication?.publication_id}`;
 	const [selectionIdentity, setSelectionIdentity] = useState(identity);
+	const filePaths = useMemo(() => review?.files.map((file) => file.path) ?? [], [review]);
 	if (identity && identity !== selectionIdentity) {
 		setSelectionIdentity(identity);
 		setSelection(null);
-		setSelectedIds(null);
+		setRevisions(null);
+	} else if (review) {
+		if (selection) {
+			const kept = new Set(filePaths.filter((path) => selection.has(path)));
+			if (kept.size !== selection.size) setSelection(kept);
+		}
+		if (revisions) {
+			const kept = selectedRevisions(
+				review.integrations,
+				(id, revision) => revisions.get(id) === revision,
+			);
+			if (kept.size !== revisions.size) setRevisions(kept);
+		}
 	}
 	const approved = review?.publication?.approved_integrations ?? [];
-	const selected = selectedIds ?? new Set(approved.map((entry) => entry.id));
+	const selected = new Set(revisions?.keys() ?? approved.map((entry) => entry.id));
 	const chosenIntegrations = review?.integrations.filter((entry) => selected.has(entry.id)) ?? [];
 	const gateClosed = !integrationsOptIn && approved.length > 0;
-	const filePaths = useMemo(() => review?.files.map((file) => file.path) ?? [], [review]);
 	const published = new Set(review?.publication?.files.map((file) => file.path));
 	const chosen =
 		selection ??
@@ -199,7 +222,9 @@ export function PublishReviewDialog({
 						review={review}
 						integrationsOptIn={integrationsOptIn}
 						selected={selected}
-						setSelectedIds={setSelectedIds}
+						setSelectedIds={(ids) =>
+							setRevisions(ids && selectedRevisions(review.integrations, (id) => ids.has(id)))
+						}
 						publishing={publishing}
 					/>
 					{republishing && (
