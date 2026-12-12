@@ -402,6 +402,16 @@ describe('authorizeProxyRequest', () => {
 		}
 	});
 
+	it('rejects public tokens before authentication', async () => {
+		const { d } = recordedDeps();
+		const authenticate = vi.spyOn(d.authenticator, 'authenticate');
+		const token = await signProxyToken(pid, sessionId, SECRET, 'public');
+		expect(await authorizeProxyRequest(req(`/proxy/${token}/`), d)).toMatchObject({
+			kind: 'reject',
+			status: 403,
+		});
+		expect(authenticate).not.toHaveBeenCalled();
+	});
 	it('rejects a forged signature even when the user and session have a cached admission', async () => {
 		const { d, sessionReads } = recordedDeps();
 		const authenticate = vi.spyOn(d.authenticator, 'authenticate');

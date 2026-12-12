@@ -1,3 +1,4 @@
+import { deferred } from '@/test/deferred';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { toast } from 'sonner';
@@ -523,7 +524,12 @@ describe('AppLinksDialog publication review', () => {
 		teardownIncomplete = false,
 		files = undefined as ReturnType<typeof file>[] | undefined,
 	} = {}) {
-		const state = { publication, links };
+		const state = {
+			publication,
+			links,
+			version: 'ver_2',
+			preview: undefined as Promise<Response> | undefined,
+		};
 		let publicationLookups = 0;
 		const failing = { notebook: notebookFails };
 		const posts: unknown[] = [];
@@ -562,14 +568,17 @@ describe('AppLinksDialog publication review', () => {
 						? jsonError('SERVICE_UNAVAILABLE', 'Unavailable', 503)
 						: ok(state.publication);
 				}
-				if (pathname.endsWith('/deep-links/publish-preview'))
+				if (pathname.endsWith('/deep-links/publish-preview')) {
+					if (state.preview) return state.preview;
 					return ok({
 						...previewFor(hash(++previews === 1 ? 'a' : 'b')),
+						version_id: state.version,
 						...(files ? { files } : {}),
 						integrations,
 						integrations_blocked: blocked,
 						publication: state.publication,
 					});
+				}
 				if (method === 'PATCH') {
 					patches.push({ path: pathname, ...(JSON.parse(String(init?.body)) as object) });
 					return ok({ ...saved, access: { mode: 'public' } });
@@ -590,11 +599,12 @@ describe('AppLinksDialog publication review', () => {
 				return ok([]);
 			}),
 		);
-		renderWithClient(
+		const { client } = renderWithClient(
 			<AppLinksDialog projectId="proj-1" notebookId="nb-1" canManage onClose={() => {}} />,
 			{ toaster: true },
 		);
 		return {
+			client,
 			posts,
 			patches,
 			previews: () => previews,
@@ -604,6 +614,73 @@ describe('AppLinksDialog publication review', () => {
 		};
 	}
 
+	it('withholds consent while the integration review loads or fails, including cached previews', async () => {
+		const user = setupUser();
+		const t = setup();
+		const pending = deferred<Response>();
+		t.state.preview = pending.promise;
+		await screen.findByText(/Not published yet/);
+		t.client.setQueryData(deepLinkKeys.publishPreview('proj-1', 'nb-1'), {
+			...previewFor(hash('a')),
+			integrations: [],
+		});
+		await user.click(screen.getByRole('button', { name: 'Make public' }));
+		await screen.findByText(/Loading files and integrations/);
+		const expectBlocked = () => {
+			expect(screen.getByRole('button', { name: 'Publish' })).toBeDisabled();
+			expect(screen.queryByText(/No enabled project-scoped/)).not.toBeInTheDocument();
+			expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+		};
+		expectBlocked();
+		pending.resolve(jsonError('SERVICE_UNAVAILABLE', 'Review unavailable', 503));
+		expect(await screen.findByRole('alert')).toHaveTextContent('Review unavailable');
+		expectBlocked();
+		t.state.preview = undefined;
+		await user.click(screen.getByRole('button', { name: 'Try again' }));
+		expect(await screen.findByRole('checkbox', { name: 'analytics (postgres)' })).not.toBeChecked();
+		expect(screen.getByRole('button', { name: 'Publish' })).toBeEnabled();
+		expect(t.posts).toEqual([]);
+	});
+
+	it('refetches changed files and versions on reopen', async () => {
+		const user = setupUser();
+		const t = setup({ publication: published });
+		await user.click(await screen.findByRole('button', { name: 'Publish latest' }));
+		await user.click(await screen.findByRole('checkbox', { name: 'data.csv' }));
+		await user.click(screen.getByRole('button', { name: 'Cancel' }));
+		t.state.version = 'ver_3';
+		await user.click(await screen.findByRole('button', { name: 'Publish latest' }));
+		expect(await screen.findByRole('checkbox', { name: 'data.csv' })).not.toBeChecked();
+		expect(t.previews()).toBe(2);
+		await user.click(screen.getByRole('button', { name: 'Publish' }));
+		await waitFor(() =>
+			expect(t.posts[0]).toMatchObject({
+				version_id: 'ver_3',
+				files: [{ path: 'helpers.py', sha256: hash('b') }],
+			}),
+		);
+	});
+
+	it.each(['version', 'publication'])(
+		'resets file and integration choices on a new %s',
+		async (change) => {
+			const user = setupUser();
+			const t = setup({ publication: published });
+			await user.click(await screen.findByRole('button', { name: 'Publish latest' }));
+			await user.click(await screen.findByRole('checkbox', { name: 'data.csv' }));
+			await user.click(screen.getByRole('checkbox', { name: 'analytics (postgres)' }));
+			t.client.setQueryData(deepLinkKeys.publishPreview('proj-1', 'nb-1'), {
+				...previewFor(hash('a')),
+				version_id: change === 'version' ? 'ver_3' : 'ver_2',
+				publication:
+					change === 'publication' ? { ...published, publication_id: 'other' } : published,
+			});
+			await waitFor(() =>
+				expect(screen.getByRole('checkbox', { name: 'data.csv' })).not.toBeChecked(),
+			);
+			expect(screen.getByRole('checkbox', { name: 'analytics (postgres)' })).toBeChecked();
+		},
+	);
 	it('selects and clears every workspace file at once', async () => {
 		const user = setupUser();
 		const t = setup();
@@ -898,6 +975,73 @@ describe('AppLinksDialog publication review', () => {
 		expect(screen.getByText(/disconnects current visitors/)).toHaveTextContent(
 			'keeps working until its sandbox stops',
 		);
+	});
+
+	it('keeps focus in the same dialog and preserves choices while reloading the same review', async () => {
+		const user = setupUser();
+		const t = setup({ publication: published, drift: true });
+		await user.click(await screen.findByRole('button', { name: 'Publish latest' }));
+		const dialog = await screen.findByRole('dialog', { name: 'Review public publication' });
+		await user.click(await screen.findByRole('checkbox', { name: 'data.csv' }));
+		await user.click(screen.getByRole('checkbox', { name: 'analytics (postgres)' }));
+		await user.click(screen.getByRole('button', { name: 'Publish' }));
+		const pending = deferred<Response>();
+		t.state.preview = pending.promise;
+		await user.click(await screen.findByRole('button', { name: 'Reload review' }));
+		await screen.findByText(/Loading files and integrations/);
+		expect(dialog).toBeInTheDocument();
+		expect(document.activeElement?.closest('[role="dialog"]')).toBe(dialog);
+		pending.resolve(ok({ ...previewFor(hash('b')), publication: published }));
+		expect(await screen.findByRole('checkbox', { name: 'data.csv' })).toBeChecked();
+		expect(screen.getByRole('checkbox', { name: 'analytics (postgres)' })).not.toBeChecked();
+		expect(dialog).toBeInTheDocument();
+		expect(document.activeElement?.closest('[role="dialog"]')).toBe(dialog);
+	});
+
+	it.each([
+		{ revision: 'rev2', checked: false },
+		{ revision: 'rev1', checked: true },
+	])('reloads a manual approval of rev1 against $revision', async ({ revision, checked }) => {
+		const user = setupUser();
+		const t = setup({ drift: true });
+		await screen.findByText(/Not published yet/);
+		await user.click(await screen.findByRole('button', { name: 'Make public' }));
+		const analytics = { name: 'analytics (postgres)' };
+		await user.click(await screen.findByRole('checkbox', analytics));
+		await user.click(screen.getByRole('button', { name: 'Publish' }));
+		t.state.preview = Promise.resolve(
+			ok({
+				...previewFor(hash('a')),
+				integrations: [{ ...integration, revision }],
+			}),
+		);
+		await user.click(await screen.findByRole('button', { name: 'Reload review' }));
+		expect(await screen.findByRole('checkbox', analytics)).toHaveProperty('checked', checked);
+		await user.click(screen.getByRole('button', { name: 'Publish' }));
+		await waitFor(() =>
+			expect(t.posts[1]).toMatchObject({
+				approved_integrations: checked ? [integration] : [],
+			}),
+		);
+	});
+
+	it('drops a deleted file from the selection count on reload', async () => {
+		const user = setupUser();
+		const t = setup({ drift: true });
+		await screen.findByText(/Not published yet/);
+		await user.click(await screen.findByRole('button', { name: 'Make public' }));
+		await user.click(await screen.findByRole('checkbox', { name: 'data.csv' }));
+		await user.click(screen.getByRole('button', { name: 'Publish' }));
+		t.state.preview = Promise.resolve(
+			ok({
+				...previewFor(hash('a')),
+				files: [file('helpers.py', hash('a'), true)],
+			}),
+		);
+		await user.click(await screen.findByRole('button', { name: 'Reload review' }));
+		const selectAll = await screen.findByRole('button', { name: 'Select all' });
+		expect(screen.getByText('1 of 1 selected')).toBeVisible();
+		expect(selectAll).toBeDisabled();
 	});
 
 	it('reloads the review after a file changed', async () => {

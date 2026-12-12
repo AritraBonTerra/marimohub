@@ -42,7 +42,6 @@ import type { PublicAppRoute } from './publicAppLimits';
 import { resolveSandboxHostname, startNotebookSession } from './sessionStart';
 
 export const PUBLIC_VISIT_TOKEN_HEADER = 'x-mh-visit-token';
-export const PUBLIC_VISIT_COOKIE_NAME = 'mh_public_visit';
 
 const PUBLIC_API_SECURITY: Record<string, string[]>[] = [];
 const WAIT_MIN_SECONDS = 0;
@@ -136,37 +135,6 @@ function mapPublicError(c: Context<HonoEnv>, err: unknown) {
 		);
 	}
 	return publicError(c, 503, 'START_FAILED', 'Unable to open this app right now.');
-}
-
-function isLoopbackHost(hostname: string): boolean {
-	return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
-}
-
-function setPublicProxyCookie(
-	c: Context<HonoEnv>,
-	sandboxUrl: string | undefined,
-	visitToken: string,
-	ttlSeconds: number,
-) {
-	if (!sandboxUrl) return;
-	let parsed: URL;
-	try {
-		parsed = new URL(sandboxUrl);
-	} catch {
-		return;
-	}
-	const proxyPath = parsed.pathname.replace(/\/+$/, '');
-	if (!proxyPath.includes('/proxy/')) return;
-	const secure = parsed.protocol === 'https:' || !isLoopbackHost(parsed.hostname);
-	const parts = [
-		`${PUBLIC_VISIT_COOKIE_NAME}=${visitToken}`,
-		`Path=${proxyPath}`,
-		'HttpOnly',
-		'SameSite=Strict',
-		...(secure ? ['Secure'] : []),
-		`Max-Age=${Math.max(1, Math.floor(ttlSeconds))}`,
-	];
-	c.header('Set-Cookie', parts.join('; '), { append: true });
 }
 
 interface ResolvedPublicTarget {
@@ -531,14 +499,6 @@ app.openapi(startVisitRoute, async (c) => {
 				: started.status === 'starting'
 					? ('starting' as const)
 					: ('ended' as const);
-		if (status === 'running') {
-			setPublicProxyCookie(
-				c,
-				started.sandbox_url ?? undefined,
-				visitToken,
-				exp - Math.floor(Date.now() / 1000),
-			);
-		}
 		return c.json(
 			{
 				success: true as const,
@@ -647,9 +607,6 @@ app.openapi(currentVisitRoute, async (c) => {
 			.catch(nullIfNotFound);
 		if (!renewed) return publicError(c, 404, 'NOT_FOUND', 'App link not found');
 	}
-	if (status === 'running') {
-		setPublicProxyCookie(c, session.sandbox_url, nextToken, exp - Math.floor(Date.now() / 1000));
-	}
 	return c.json(
 		{
 			success: true as const,
@@ -707,9 +664,6 @@ app.openapi(heartbeatVisitRoute, async (c) => {
 
 	const exp = mintVisitExpiry(config, session);
 	const nextToken = await sealPublicAppVisitToken({ ...claims, exp }, config.signingSecret);
-	if (session.status === 'running') {
-		setPublicProxyCookie(c, session.sandbox_url, nextToken, exp - Math.floor(Date.now() / 1000));
-	}
 	return c.json(
 		{
 			success: true as const,

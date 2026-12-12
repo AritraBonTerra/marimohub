@@ -829,6 +829,15 @@ export function createFromEnv(
 		authBackend: authBackend(env),
 		exposureMode: exposure.mode,
 	});
+	if (publicApps && compute.capabilities?.publicAppIsolation !== true) {
+		throw new ConfigError(
+			'MARIMOHUB_PUBLIC_APP_LINKS=on requires compute with public app isolation (bounded lifetime and deployment secret exclusion)',
+			{
+				variable: 'MARIMOHUB_COMPUTE_BACKEND',
+				remediation: 'Use Modal or disable public app links.',
+			},
+		);
+	}
 	const services = createServices(
 		{
 			...hubStorage,

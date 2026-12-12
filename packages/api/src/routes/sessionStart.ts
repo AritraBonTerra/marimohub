@@ -9,4 +9,5 @@ export {
 	recoverNotebookSessionStart,
 	toSessionResponse,
 } from './sessions';
-export type { PublicSessionAccess, SessionCreateBody, SessionCreateResult } from './sessions';
+export type { PublicSessionAccess } from './publicSessionPolicy';
+export type { SessionCreateBody, SessionCreateResult } from './sessions';

@@ -25,6 +25,7 @@ import {
 	probeKernelLiveness,
 	ProjectId,
 	sleep,
+	ProxyExposure,
 	SubdomainExposure,
 	PUBLISH_REQUEST_API_PATH,
 	UnavailableError,
@@ -170,6 +171,12 @@ function requestResourceContext(path: string) {
  * for the app; tests that call a route helper directly use it to build its input.
  */
 export function resolveApiDeps(rawDeps: ApiDeps): ResolvedApiDeps {
+	if (rawDeps.publicApps) {
+		if (rawDeps.sandbox.exposure instanceof ProxyExposure)
+			throw new Error('Public apps require subdomain exposure');
+		if (rawDeps.compute.capabilities?.publicAppIsolation !== true)
+			throw new Error('Public apps require compute with public app isolation');
+	}
 	const serviceLimits = rawDeps.services?.notebooks.workspace.limits;
 	if (
 		rawDeps.workspaceLimits &&
