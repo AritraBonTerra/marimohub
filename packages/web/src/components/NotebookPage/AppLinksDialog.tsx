@@ -1,5 +1,5 @@
 import { Protect } from '@/components/ui/Protect';
-import { useId, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { DeepLinkSlugSchema } from '@marimo-hub/core/deep-link-slug';
 import { Copy, Globe, Lock, Pencil, Trash2 } from 'lucide-react';
@@ -68,58 +68,6 @@ const SLUG_HELP =
 
 const shortCommit = (commit: string) => commit.slice(0, 7);
 
-type ProjectIntegration = { id: string; name: string; kind: string };
-
-function IntegrationsOptIn({
-	checked,
-	onChange,
-	integrations,
-	disabled = false,
-}: {
-	checked: boolean;
-	onChange: (checked: boolean) => void;
-	integrations: readonly ProjectIntegration[];
-	disabled?: boolean;
-}) {
-	const id = useId();
-	return (
-		<div className="flex flex-col gap-2 rounded-md border p-3 text-sm">
-			<div className="flex items-start gap-2">
-				<input
-					id={id}
-					aria-labelledby={`${id}-label`}
-					type="checkbox"
-					className="mt-1"
-					checked={checked}
-					disabled={disabled}
-					onChange={(event) => onChange(event.target.checked)}
-				/>
-				<label id={`${id}-label`} htmlFor={id} className="cursor-pointer">
-					<span className="font-medium text-foreground">Include this project’s integrations</span>
-					<span className="mt-0.5 block text-xs text-muted-foreground">
-						Allows the public app to use enabled project-scoped integrations (such as databases or
-						custom environment variables). Use read-only credentials.
-					</span>
-				</label>
-			</div>
-			{checked && <Callout variant="warning">{INTEGRATIONS_WARNING}</Callout>}
-			{integrations.length > 0 ? (
-				<ul className="ml-6 list-disc text-xs text-muted-foreground">
-					{integrations.map((entry) => (
-						<li key={entry.id}>
-							{entry.name} ({entry.kind})
-						</li>
-					))}
-				</ul>
-			) : (
-				<p className="ml-6 text-xs text-muted-foreground">
-					No enabled project-scoped integrations configured.
-				</p>
-			)}
-		</div>
-	);
-}
-
 /**
  * The owner confirms exactly which files public links serve. The entry notebook and
  * `pyproject.toml` are always included; other files start checked only when preselected.
@@ -129,7 +77,6 @@ function PublishReviewDialog({
 	notebookId,
 	isOpen,
 	republishing,
-	usesProjectIntegrations,
 	integrationsOptIn,
 	onClose,
 	onPublished,
@@ -138,7 +85,6 @@ function PublishReviewDialog({
 	notebookId: string;
 	isOpen: boolean;
 	republishing: boolean;
-	usesProjectIntegrations: boolean;
 	integrationsOptIn: boolean;
 	onClose: () => void;
 	onPublished: () => void;
@@ -149,21 +95,18 @@ function PublishReviewDialog({
 	const [selection, setSelection] = useState<{ version_id: string; paths: Set<string> } | null>(
 		null,
 	);
-	const [includeIntegrations, setIncludeIntegrations] = useState<boolean | null>(null);
+	const [selectedIds, setSelectedIds] = useState<Set<string> | null>(null);
 	const review = preview.isFetching ? undefined : preview.data;
-	const approved = review?.publication?.approved_integrations;
-	const includeProjectIntegrations =
-		integrationsOptIn &&
-		(includeIntegrations ??
-			Boolean(
-				approved?.length &&
-				approved.length === review?.integrations.length &&
-				approved.every((entry) =>
-					review.integrations.some(
-						(live) => live.id === entry.id && live.revision === entry.revision,
-					),
-				),
-			));
+	const approved = review?.publication?.approved_integrations ?? [];
+	const selected = selectedIds ?? new Set(approved.map((entry) => entry.id));
+	const chosenIntegrations = review?.integrations.filter((entry) => selected.has(entry.id)) ?? [];
+	const changed = approved.filter(
+		(entry) =>
+			!review?.integrations.some(
+				(live) => live.id === entry.id && live.revision === entry.revision,
+			),
+	);
+	const gateClosed = !integrationsOptIn && approved.length > 0;
 	const filePaths = useMemo(() => review?.files.map((file) => file.path) ?? [], [review]);
 	const published = new Set(review?.publication?.files.map((file) => file.path));
 	const chosen =
@@ -178,12 +121,12 @@ function PublishReviewDialog({
 	const drifted = publish.error instanceof ApiRequestError && publish.error.status === 409;
 	const close = () => {
 		setSelection(null);
-		setIncludeIntegrations(null);
+		setSelectedIds(null);
 		publish.reset();
 		onClose();
 	};
 	const reload = () => {
-		setIncludeIntegrations(null);
+		setSelectedIds(null);
 		setSelection(null);
 		publish.reset();
 		void preview.refetch();
@@ -245,14 +188,14 @@ function PublishReviewDialog({
 			confirmLabel="Publish"
 			pendingLabel="Publishing…"
 			isPending={publishing}
-			confirmDisabled={!review || drifted}
+			confirmDisabled={!review || drifted || (gateClosed && selected.size > 0)}
 			description="Public links serve only this version and the files below. Nothing else in the workspace reaches visitors."
 			onConfirm={() => {
 				if (!review) return;
 				submit({
 					version_id: review.version_id,
 					expected_publication_id: review.publication?.publication_id ?? null,
-					approved_integrations: includeProjectIntegrations ? review.integrations : [],
+					approved_integrations: chosenIntegrations,
 					files: review.files.flatMap(({ path, sha256 }) =>
 						chosen.has(path) ? [{ path, sha256 }] : [],
 					),
@@ -326,15 +269,59 @@ function PublishReviewDialog({
 							files such as .env and .git are never published.
 						</p>
 					</fieldset>
-					{integrationsOptIn ? (
-						<IntegrationsOptIn
-							checked={includeProjectIntegrations}
-							onChange={setIncludeIntegrations}
-							integrations={review.integrations}
+					{(review.integrations_blocked || changed.length > 0) && (
+						<Callout variant="warning">
+							Public links that need these integrations are blocked.
+							{gateClosed
+								? ' Project integrations are disabled on this deployment.'
+								: changed.length > 0
+									? ` Changed or removed: ${changed.map((entry) => entry.name).join(', ')}. Review the current revisions before publishing.`
+									: ' Review the integrations before publishing.'}
+						</Callout>
+					)}
+					{gateClosed && (
+						<label className="flex gap-2 text-sm">
+							<input
+								type="checkbox"
+								aria-label="Remove all integration approvals and publish without credentials"
+								checked={selected.size === 0}
+								disabled={publishing}
+								onChange={(event) => setSelectedIds(event.target.checked ? new Set() : null)}
+							/>
+							Remove all integration approvals and publish without credentials
+						</label>
+					)}
+					{integrationsOptIn && (
+						<fieldset
+							className="flex flex-col gap-2 rounded-md border p-3 text-sm"
 							disabled={publishing}
-						/>
-					) : (
-						usesProjectIntegrations && <Callout variant="warning">{INTEGRATIONS_WARNING}</Callout>
+						>
+							<legend className="font-medium">Project integrations</legend>
+							{review.integrations.length === 0 && (
+								<p>No enabled project-scoped integrations configured.</p>
+							)}
+							{review.integrations.map((entry) => (
+								<label key={entry.id} className="flex items-center gap-2">
+									<input
+										type="checkbox"
+										aria-label={`${entry.name} (${entry.kind})`}
+										checked={selected.has(entry.id)}
+										onChange={(event) => {
+											const next = new Set(selected);
+											if (event.target.checked) next.add(entry.id);
+											else next.delete(entry.id);
+											setSelectedIds(next);
+										}}
+									/>
+									{entry.name} ({entry.kind})
+								</label>
+							))}
+							{chosenIntegrations.length > 0 && (
+								<Callout variant="warning">
+									{INTEGRATIONS_WARNING} Use read-only credentials.
+								</Callout>
+							)}
+						</fieldset>
 					)}
 					{republishing && (
 						<Callout variant="info">
@@ -867,7 +854,6 @@ export function AppLinksDialog({
 				notebookId={notebookId}
 				isOpen={review !== null}
 				republishing={Boolean(publication)}
-				usesProjectIntegrations={(publication?.approved_integrations?.length ?? 0) > 0}
 				integrationsOptIn={allowIntegrationsOptIn}
 				onClose={() => setReview(null)}
 				onPublished={() => {

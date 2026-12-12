@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, screen, waitFor } from '@testing-library/react';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { toast } from 'sonner';
 import { onlineManager } from '@tanstack/react-query';
 import { deepLinkKeys } from '@/api/deepLinks';
@@ -514,6 +514,9 @@ describe('AppLinksDialog publication review', () => {
 		publication = null as typeof published | null,
 		links = [saved] as { slug: string; registration_id: string; access?: object }[],
 		drift = false,
+		integrations = [integration],
+		blocked = false,
+		allowIntegrations = true,
 		publicationFails = false,
 		labeled = false,
 		notebookFails = false,
@@ -563,6 +566,8 @@ describe('AppLinksDialog publication review', () => {
 					return ok({
 						...previewFor(hash(++previews === 1 ? 'a' : 'b')),
 						...(files ? { files } : {}),
+						integrations,
+						integrations_blocked: blocked,
 						publication: state.publication,
 					});
 				if (method === 'PATCH') {
@@ -571,7 +576,9 @@ describe('AppLinksDialog publication review', () => {
 				}
 				if (pathname.endsWith('/deep-links')) return ok(state.links);
 				if (pathname.endsWith('/capabilities'))
-					return ok({ public_app_links: { available: true, allow_project_integrations: true } });
+					return ok({
+						public_app_links: { available: true, allow_project_integrations: allowIntegrations },
+					});
 				if (pathname.endsWith('/notebooks/nb-1') && failing.notebook)
 					return jsonError('SERVICE_UNAVAILABLE', 'Unavailable', 503);
 				if (pathname.endsWith('/notebooks/nb-1'))
@@ -644,7 +651,7 @@ describe('AppLinksDialog publication review', () => {
 		const data = await screen.findByRole('checkbox', { name: 'data/' });
 		// Folders come first and only the one holding a preselected file starts expanded.
 		expect(
-			screen
+			within(screen.getByRole('group', { name: 'Workspace files' }))
 				.getAllByRole('checkbox')
 				.map((box) => box.getAttribute('aria-label'))
 				.filter(Boolean),
@@ -696,7 +703,7 @@ describe('AppLinksDialog publication review', () => {
 			});
 			await user.click(await screen.findByRole('button', { name: 'Review and republish' }));
 			const optIn = await screen.findByRole('checkbox', {
-				name: /Include this project’s integrations/,
+				name: /analytics \(postgres\)/,
 			});
 			expect(optIn).toBeChecked();
 			if (!include) await user.click(optIn);
@@ -846,6 +853,37 @@ describe('AppLinksDialog publication review', () => {
 		expect(screen.queryByRole('button', { name: 'Publish latest' })).not.toBeInTheDocument();
 	});
 
+	it('keeps the live revision of an approved subset and leaves new integrations unchecked', async () => {
+		const user = setupUser();
+		const rotated = { ...integration, revision: 'rev2' };
+		const extra = { ...integration, id: 'other', name: 'other' };
+		const t = setup({ publication: published, integrations: [rotated, extra], blocked: true });
+		await user.click(await screen.findByRole('button', { name: 'Publish latest' }));
+		expect(await screen.findByRole('checkbox', { name: /analytics/ })).toBeChecked();
+		expect(screen.getByRole('checkbox', { name: /other \(postgres\)/ })).not.toBeChecked();
+		expect(screen.getByText(/Changed or removed: analytics/)).toBeVisible();
+		await user.click(screen.getByRole('button', { name: 'Publish' }));
+		await waitFor(() => expect(t.posts[0]).toMatchObject({ approved_integrations: [rotated] }));
+	});
+
+	it('requires explicit removal of approvals when the deployment gate is closed', async () => {
+		const user = setupUser();
+		const t = setup({
+			publication: published,
+			allowIntegrations: false,
+			integrations: [],
+			blocked: true,
+		});
+		await user.click(await screen.findByRole('button', { name: 'Publish latest' }));
+		const remove = await screen.findByRole('checkbox', {
+			name: /Remove all integration approvals/,
+		});
+		const publish = screen.getByRole('button', { name: 'Publish' });
+		expect(publish).toBeDisabled();
+		await user.click(remove);
+		await user.click(publish);
+		await waitFor(() => expect(t.posts[0]).toMatchObject({ approved_integrations: [] }));
+	});
 	it('offers to publish a newer version and warns about integrations and visitors', async () => {
 		const user = setupUser();
 		setup({

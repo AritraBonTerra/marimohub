@@ -186,14 +186,13 @@ for synced notebooks, and its file count. When the notebook has a newer version,
 one publication. Publishing again replaces it and stops the notebook's public
 sandboxes, so current visitors are disconnected and reopen the app to get the
 new version. Making the last link private keeps the publication.
-When the deployment allows project integrations, the review also offers
-**Include this project’s integrations**. Publishing approves the listed names
-and revisions for all public links. Adding an integration later does not
-expose it. Editing, disabling, or removing an approved integration stops public
-sandboxes. The app stays unavailable until a manager reviews and publishes
-again. Turning off the integrations gate also blocks apps that require them.
-Reopening the gate does not restore a blocked approval. External secret values
-can rotate independently of the reviewed configuration.
+Select each project integration the app needs. The review keeps approved
+integrations selected at their current revisions and leaves new ones unchecked.
+Editing, disabling, or removing an approved integration blocks links that use it
+until a manager reviews and publishes again. Turning off the integrations gate
+blocks those links while the gate is closed. Reopening it restores access if
+the approved revisions are still current. External secret values can rotate
+independently of the reviewed configuration.
 
 Scripts can use the same flow from an interactive browser session:
 `GET …/deep-links/publish-preview`, then `POST …/deep-links/publication` with
