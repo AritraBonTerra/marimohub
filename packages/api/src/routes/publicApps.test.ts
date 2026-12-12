@@ -11,9 +11,7 @@ import {
 	ProjectIntegrationsStore,
 	defaultRegistry,
 	paths,
-	DEFAULT_APP_POOL_POLICY,
 	Millis,
-	ProxyExposure,
 	PublicAdmissionStore,
 	PublicPublicationManifestSchema,
 	PublicPublicationHeadSchema,
@@ -34,51 +32,33 @@ import {
 	makeSubjectContext,
 	uid,
 } from '@marimo-hub/core/testing';
-import type { ApiDeps, PublicAppsConfig } from '../context';
-import { createInitializedBucket, createTestApi, expectError, expectOk } from '../testing';
-import type { TestApiOptions } from '../testing';
+import type { ApiDeps } from '../context';
 import {
-	PublicAppInfoSchema,
-	PublicAppVisitSchema,
-	PUBLIC_VISIT_COOKIE_NAME,
-	PUBLIC_VISIT_TOKEN_HEADER,
-} from './publicApps';
+	createInitializedBucket,
+	createTestApi as createApiFixture,
+	expectError,
+	expectOk,
+} from '../testing';
+import type { TestApiOptions } from '../testing';
+import { PublicAppInfoSchema, PublicAppVisitSchema, PUBLIC_VISIT_TOKEN_HEADER } from './publicApps';
 import {
 	CLIENT_REQUESTS_PER_MINUTE,
 	MAX_CONCURRENT_WAITERS,
 	publicAppLimits,
 } from './publicAppLimits';
-import { PublicIntegrationsUnavailableError } from '../publicAccess';
-import { authorizeProxyRequest } from '../sandboxProxy';
+import { makePublicConfig } from '../testing/publicApps';
+function createTestApi(options: TestApiOptions = {}) {
+	const compute = options.compute ?? makeFakeCompute();
+	return createApiFixture({
+		...options,
+		compute: Object.assign(compute, {
+			capabilities: { multiPort: false, ...compute.capabilities, publicAppIsolation: true },
+		}),
+	});
+}
 import { makeFakeSnapshotCompute } from '../testing/snapshotCompute';
 import { retirePublicApps } from '../shared';
 import { sweepAppPools } from '../appPools';
-
-const PUBLIC_SECRET = 'test-public-app-links-signing-secret-32-bytes!';
-const PROXY_SECRET = 'test-proxy-signing-secret-at-least-32-bytes-long!';
-
-function makePublicConfig(overrides: Partial<PublicAppsConfig> = {}): PublicAppsConfig {
-	return {
-		signingSecret: PUBLIC_SECRET,
-		allowProjectIntegrations: false,
-		maxConcurrentSessions: 5,
-		maxSessionsPerClient: 4,
-		maxSessionsPerClientPerNotebook: 2,
-		coldStartsPerClientPerMinute: 4,
-		maxConcurrentStarts: 32,
-		poolPolicy: {
-			...DEFAULT_APP_POOL_POLICY,
-			initialLeaseMs: 60_000,
-			maxSessionsPerVersion: 2,
-			maxVisitsPerSession: 5,
-			idleMs: Millis.of(300_000),
-		},
-		idleTimeoutMs: Millis.of(300_000),
-		maxLifetimeMs: Millis.of(3_600_000),
-		visitTokenTtlSeconds: 600,
-		...overrides,
-	};
-}
 
 async function setupProjectAndNotebook() {
 	const bucket = await createInitializedBucket();
@@ -326,7 +306,7 @@ describe('Public app links', () => {
 			headers: {
 				[PUBLIC_VISIT_TOKEN_HEADER]: visitBody.visit_token,
 				Authorization: `Bearer ${visitBody.visit_token}`,
-				Cookie: `${PUBLIC_VISIT_COOKIE_NAME}=${visitBody.visit_token}`,
+				Cookie: `mh_public_visit=${visitBody.visit_token}`,
 			},
 		});
 		expect(meRes.status).toBe(401);
@@ -335,7 +315,7 @@ describe('Public app links', () => {
 			{
 				headers: {
 					[PUBLIC_VISIT_TOKEN_HEADER]: visitBody.visit_token,
-					Cookie: `${PUBLIC_VISIT_COOKIE_NAME}=${visitBody.visit_token}`,
+					Cookie: `mh_public_visit=${visitBody.visit_token}`,
 				},
 			},
 		);
@@ -456,147 +436,6 @@ describe('Public app links', () => {
 		expect(fake.calls.setEnvVars).toContainEqual(
 			expect.objectContaining({ MARIMOHUB_APP_JOBS: 'off' }),
 		);
-	});
-
-	// Configuration refuses this pairing, but embedders can still compose it.
-	it('the proxy refuses a public session the access change has not fenced yet', async () => {
-		const { bucket, services, project, notebook } = await setupProjectAndNotebook();
-		const client = createTestApi({
-			bucket,
-			compute: makeFakeCompute(),
-			deps: {
-				publicApps: makePublicConfig(),
-				sandbox: {
-					...createTestApi({ bucket }).deps.sandbox,
-					exposure: new ProxyExposure(PROXY_SECRET),
-					appBaseUrl: 'https://hub.example.com',
-				},
-			},
-		});
-		await publishLink(client, project.id, notebook.id, { slug: 'one' });
-		const two = await publishLink(client, project.id, notebook.id, { slug: 'two' });
-		const { sandbox_url, visit_token } = await expectOk(
-			await client.app.request('/api/public/v1/visits', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ slug: 'one' }),
-			}),
-			PublicAppVisitSchema.parse,
-		);
-		assert(sandbox_url);
-		const request = () =>
-			new Request(`https://hub.example.com${new URL(sandbox_url).pathname}`, {
-				headers: { Cookie: `${PUBLIC_VISIT_COOKIE_NAME}=${visit_token}` },
-			});
-		expect((await authorizeProxyRequest(request(), client.deps)).kind).toBe('forward');
-
-		vi.spyOn(client.deps.services.publicPublications, 'bindIntegrations').mockRejectedValueOnce(
-			new Error('temporary read failure'),
-		);
-		expect(await authorizeProxyRequest(request(), client.deps)).toMatchObject({
-			kind: 'reject',
-			status: 503,
-		});
-
-		vi.spyOn(client.deps.services.publicPublications, 'bindIntegrations').mockRejectedValueOnce(
-			new PublicIntegrationsUnavailableError(),
-		);
-		expect(await authorizeProxyRequest(request(), client.deps)).toMatchObject({
-			kind: 'reject',
-			status: 410,
-		});
-
-		// The hub stops after committing the change, before teardown reaches the sandbox.
-		await services.deepLinks.setAccess(
-			'two',
-			{ kind: 'app', project_id: project.id, notebook_id: notebook.id },
-			two.registration_id,
-			{
-				mode: 'inherit',
-				expected_grant_id: (await services.deepLinks.resolvePublic('two')).access.grant_id!,
-			},
-			ACTOR,
-		);
-		expect(await authorizeProxyRequest(request(), client.deps)).toMatchObject({
-			kind: 'reject',
-			status: 410,
-		});
-	});
-
-	it('public proxy request carries no x-mhub-app-jobs-credential header', async () => {
-		const { bucket, project, notebook } = await setupProjectAndNotebook();
-		// A signed-in member with jobs enabled would receive a credential on a member app.
-		const client = createTestApi({
-			bucket,
-			compute: makeFakeCompute(),
-			deps: {
-				publicApps: makePublicConfig(),
-				sandbox: {
-					...createTestApi({ bucket }).deps.sandbox,
-					exposure: new ProxyExposure(PROXY_SECRET),
-					appBaseUrl: 'https://hub.example.com',
-				},
-			},
-		});
-		expect(client.deps.jobs).toBeDefined();
-		const base = `/projects/${project.id}/notebooks/${notebook.id}/deep-links`;
-		const link = await expectOk(
-			await client.request('POST', base, { slug: 'jobs' }),
-			'deep-links.register',
-		);
-		await expectOk(
-			await client.request('PATCH', `${base}/jobs`, {
-				registration_id: link.registration_id,
-				expected_grant_id: null,
-				access: { mode: 'public' },
-			}),
-		);
-		const { sandbox_url, visit_token } = await expectOk(
-			await client.app.request('/api/public/v1/visits', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ slug: 'jobs' }),
-			}),
-			PublicAppVisitSchema.parse,
-		);
-		assert(sandbox_url);
-		const sandboxPath = new URL(sandbox_url).pathname;
-		expect(
-			await authorizeProxyRequest(
-				new Request(`https://hub.example.com${sandboxPath}`),
-				client.deps,
-			),
-		).toMatchObject({ kind: 'reject' });
-		expect(
-			await authorizeProxyRequest(
-				new Request(
-					`https://hub.example.com${sandboxPath.replace('/proxy/', '/surface-proxy/')}vscode/`,
-					{ headers: { Cookie: `${PUBLIC_VISIT_COOKIE_NAME}=${visit_token}` } },
-				),
-				client.deps,
-			),
-		).toMatchObject({ kind: 'reject', status: 403 });
-
-		const request = () =>
-			new Request(`https://hub.example.com${sandboxPath}`, {
-				headers: {
-					Cookie: `${PUBLIC_VISIT_COOKIE_NAME}=${visit_token}`,
-					'X-Mhub-App-Jobs-Credential': 'mhub_app_forged',
-					'X-Mhub-App-Jobs-Url': 'https://evil.example.com',
-					'X-Custom': 'passes',
-				},
-			});
-
-		const decision = await authorizeProxyRequest(request(), client.deps);
-		expect(decision.kind).toBe('forward');
-		expect(decision).not.toHaveProperty('appJobCredential');
-
-		const upstream = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('ok'));
-		expect((await client.app.request(request())).status).toBe(200);
-		const headers = new Headers(upstream.mock.calls[0][1]?.headers);
-		expect(headers.get('x-custom')).toBe('passes');
-		expect(headers.has('x-mhub-app-jobs-credential')).toBe(false);
-		expect(headers.has('x-mhub-app-jobs-url')).toBe(false);
 	});
 
 	it.each([false, true])(

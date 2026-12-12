@@ -1,6 +1,7 @@
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import { HTTPException } from 'hono/http-exception';
 import {
+	ProxyExposure,
 	ConflictError,
 	createIntegrationId,
 	createNotebookId,
@@ -21,6 +22,22 @@ import {
 	expectPage,
 } from './testing';
 
+import { makePublicConfig } from './testing/publicApps';
+it('rejects public apps with proxy exposure or unsupported compute', async () => {
+	const bucket = await createInitializedBucket();
+	const { sandbox } = createTestApi({ bucket }).deps;
+	const publicApps = makePublicConfig();
+	expect(() =>
+		createTestApi({
+			bucket,
+			deps: {
+				publicApps,
+				sandbox: { ...sandbox, exposure: new ProxyExposure(publicApps.signingSecret) },
+			},
+		}),
+	).toThrow(/subdomain exposure/);
+	expect(() => createTestApi({ bucket, deps: { publicApps } })).toThrow(/public app isolation/);
+});
 afterEach(() => {
 	vi.restoreAllMocks();
 });

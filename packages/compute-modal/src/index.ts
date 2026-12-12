@@ -702,7 +702,7 @@ class ModalSandboxInstance implements SandboxInstance {
 }
 
 export class ModalCompute implements SandboxProvider {
-	readonly capabilities = { multiPort: false } as const;
+	readonly capabilities = { multiPort: false, publicAppIsolation: true } as const;
 	private readonly client: ModalClient;
 
 	constructor(

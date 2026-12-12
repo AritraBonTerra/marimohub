@@ -428,6 +428,8 @@ export interface SandboxProvider {
 	/** Opt-in requires strict reconnect and idempotent destruction by the original sandbox ID. */
 	readonly warmPool?: WarmPoolSupport;
 	readonly capabilities?: {
+		/** Enforces maxLifetimeMs and excludes deployment secrets when requested. */
+		publicAppIsolation?: boolean;
 		multiPort: boolean;
 		/** Applies resources.cpu and resources.memoryBytes from compute profiles. */
 		computeProfiles?: boolean;

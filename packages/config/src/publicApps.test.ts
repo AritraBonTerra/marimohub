@@ -1,3 +1,4 @@
+import { createFromEnv } from './index';
 import { describe, expect, it } from 'vitest';
 import { ConfigError } from './errors';
 import { parsePublicAppsConfig } from './publicApps';
@@ -115,5 +116,36 @@ describe('parsePublicAppsConfig', () => {
 				),
 			).toBeDefined();
 		}
+	});
+});
+
+describe('public app startup', () => {
+	const env = {
+		MARIMOHUB_STORAGE_BACKEND: 'memory',
+		MARIMOHUB_ALLOW_EPHEMERAL_STORAGE: 'true',
+		MARIMOHUB_AUTH_BACKEND: 'dev',
+		MARIMOHUB_COMPUTE_BACKEND: 'modal',
+		MARIMOHUB_COMPUTE_IMAGE: 'ghcr.io/acme/marimo:latest',
+		MARIMOHUB_COMPUTE_MODAL_TOKEN_ID: 'token-id',
+		MARIMOHUB_COMPUTE_MODAL_TOKEN_SECRET: 'token-secret',
+		MARIMOHUB_PUBLIC_APP_LINKS: 'on',
+		MARIMOHUB_PUBLIC_APPS_ALLOW_INTEGRATIONS: 'on',
+		MARIMOHUB_PUBLIC_APPS_SECRET: SECRET,
+		MARIMOHUB_SANDBOX_EXPOSURE: 'subdomain',
+		MARIMOHUB_SANDBOX_AUTH: 'off',
+	};
+	it('supports Modal subdomains with integrations and sandbox auth off', () => {
+		const deps = createFromEnv(env);
+		expect(deps.publicApps?.allowProjectIntegrations).toBe(true);
+		expect(deps.sandbox.auth).toBe('off');
+		expect(deps.sandbox.exposure?.mode).toBe('subdomain');
+	});
+	it('rejects compute without public isolation', () => {
+		expect(() => createFromEnv({ ...env, MARIMOHUB_COMPUTE_BACKEND: 'none' })).toThrow(
+			expect.objectContaining({
+				name: 'ConfigError',
+				message: expect.stringContaining('public app isolation'),
+			}),
+		);
 	});
 });
