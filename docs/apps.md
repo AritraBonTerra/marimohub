@@ -191,7 +191,9 @@ integrations selected at their current revisions and leaves new ones unchecked.
 Editing, disabling, or removing an approved integration blocks links that use it
 until a manager reviews and publishes again. Turning off the integrations gate
 blocks those links while the gate is closed. Reopening it restores access if
-the approved revisions are still current. External secret values can rotate
+the approved revisions are still current. Older opted-in links keep a snapshot
+of eligible project integrations taken at conversion, even if the gate is closed.
+Later additions require a new publication. External secret values can rotate
 independently of the reviewed configuration.
 
 Scripts can use the same flow from an interactive browser session:
@@ -248,8 +250,12 @@ Key isolation guarantees:
   `MARIMOHUB_PUBLIC_APPS_MAX_VISITS_PER_SESSION`,
   `MARIMOHUB_PUBLIC_APPS_MAX_LIFETIME_SECONDS`, and
   `MARIMOHUB_PUBLIC_APPS_IDLE_TIMEOUT_SECONDS`).
+  The per-version limit applies separately to credential-free sandboxes and
+  sandboxes with integrations.
 - **Shared audiences.** A client can hold four sandboxes across the deployment,
   including up to two per notebook, and reserve four new sandboxes per minute.
+  Sandboxes in the retiring legacy integrations pool count toward the overall
+  client and deployment limits but are exempt from the per-notebook client limit.
   Viewers sharing a network and sandbox count once. The starter holds its slot
   until teardown. Other clients release theirs when their visits expire.
   A new visit has 60 seconds to heartbeat or poll a running app, which renews
