@@ -16,6 +16,7 @@ import {
 	PublicAdmissionStore,
 	PublicPublicationManifestSchema,
 	PublicPublicationHeadSchema,
+	StoredObjectError,
 	NotebookMetaSchema,
 	SessionId,
 	createSessionId,
@@ -198,7 +199,14 @@ describe('Public app links', () => {
 				}),
 			);
 			const { deepLinks, projects, notebooks } = deps.services ?? services;
-			const fail = new Error('secret storage detail');
+			const fail = Object.assign(
+				new Error('secret storage detail\n    at visitor-token', {
+					cause: new StoredObjectError('stored.json', 'schema_mismatch', {
+						issues: [{ path: 'files.0', code: 'invalid_type' }],
+					}),
+				}),
+				{ operation: 'get' },
+			);
 			if (failing === 'deep link') vi.spyOn(deepLinks, 'resolvePublic').mockRejectedValue(fail);
 			if (failing === 'project') vi.spyOn(projects, 'getProject').mockRejectedValue(fail);
 			if (failing === 'notebook') vi.spyOn(notebooks, 'getNotebookMeta').mockRejectedValue(fail);
@@ -216,6 +224,10 @@ describe('Public app links', () => {
 			expect(id).toBeTruthy();
 			const lines = JSON.stringify(logs.mock.calls);
 			expect(lines).toContain(id);
+			expect(lines).toContain('publicApps.test.ts');
+			expect(lines).toContain('stored.json');
+			expect(lines).toContain('files.0');
+			expect(lines).toContain('error_operation');
 			expect(lines).not.toMatch(/secret storage detail|visitor-token|192\.0\.2\.42/);
 			expect(await res.text()).not.toContain('secret storage detail');
 		},

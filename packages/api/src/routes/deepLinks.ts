@@ -17,7 +17,7 @@ import {
 import type { NotebookId, ProjectId } from '@marimo-hub/core';
 import type { Context } from 'hono';
 import type { HonoEnv } from '../context';
-import { errorMetadata, logEvent } from '../log';
+import { describeError, logEvent } from '../log';
 import {
 	assertProjectRole,
 	assertSessionAuthenticated,
@@ -529,7 +529,7 @@ app.openapi(publish, async (c) => {
 			project_id: pid,
 			notebook_id: nid,
 			request_id: c.get('requestId'),
-			error: errorMetadata(err),
+			error: describeError(err),
 		}),
 	);
 	const retired = await retirePublicApps(deps, pid, { nid, requestId: c.get('requestId') });

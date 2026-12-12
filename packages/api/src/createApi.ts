@@ -32,7 +32,7 @@ import {
 	UnavailableError,
 } from '@marimo-hub/core';
 import type { ApiDeps, HonoEnv, ResolvedApiDeps } from './context';
-import { describeError, errorMetadata, logEvent } from './log';
+import { describeError, errorMetadata, errorMetadataChain, logEvent } from './log';
 import adminApp from './routes/admin';
 import migrationsApp from './routes/migrations';
 import policyAnalyzerApp from './routes/policyAnalyzer';
@@ -282,7 +282,9 @@ export function createApi(rawDeps: ApiDeps) {
 					user: c.get('user')?.id ?? null,
 					status: res.status,
 					...requestResourceContext(c.req.path),
-					error: errorMetadata(err),
+					error: c.req.path.startsWith(PUBLIC_API_PREFIX)
+						? errorMetadataChain(err, 3, 'public')
+						: errorMetadata(err),
 				});
 				return fail(c, code, internalErrorMessage(c.get('requestId')), err.status);
 			}
@@ -299,7 +301,9 @@ export function createApi(rawDeps: ApiDeps) {
 					user: c.get('user')?.id ?? null,
 					status: err.status,
 					...requestResourceContext(c.req.path),
-					error: c.req.path.startsWith(PUBLIC_API_PREFIX) ? errorMetadata(err) : describeError(err),
+					error: c.req.path.startsWith(PUBLIC_API_PREFIX)
+						? errorMetadataChain(err, 3, 'public')
+						: describeError(err),
 				});
 			}
 			return fail(c, err.code, err.message, err.status);
@@ -313,7 +317,9 @@ export function createApi(rawDeps: ApiDeps) {
 			user: c.get('user')?.id ?? null,
 			status: 500,
 			...requestResourceContext(c.req.path),
-			error: c.req.path.startsWith(PUBLIC_API_PREFIX) ? errorMetadata(err) : describeError(err),
+			error: c.req.path.startsWith(PUBLIC_API_PREFIX)
+				? errorMetadataChain(err, 3, 'public')
+				: describeError(err),
 		});
 		return fail(c, 'INTERNAL_ERROR', internalErrorMessage(c.get('requestId')), 500);
 	});

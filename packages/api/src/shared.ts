@@ -73,7 +73,7 @@ import type {
 	AuthenticatedPrincipal,
 } from '@marimo-hub/core';
 import type { ApiDeps, HonoEnv } from './context';
-import { describeError, errorMetadata, logEvent } from './log';
+import { describeError, logEvent } from './log';
 import { withInlineFallback } from './backgroundWork';
 
 // Re-export the injected-context types for route modules that import from './shared'.
@@ -812,7 +812,7 @@ function logPublicRetireFailure(
 		request_id: requestId,
 		project_id: pid,
 		notebook_id: nid,
-		error: errorMetadata(err),
+		error: describeError(err),
 	});
 }
 
