@@ -45,7 +45,7 @@ export async function readPublicAccess(
 	);
 	if (!binding) return null;
 	const { manifest, legacy } = binding;
-	const snapshot = await deepLinks.publicAccessSnapshot(pid, nid, manifest.publication_id);
+	const snapshot = await deepLinks.publicAccessSnapshot(pid, nid, manifest.publication_id, grant);
 	if (!snapshot) return null;
 	const link = grant ? snapshot.links.find((l) => l.access.grant_id === grant) : undefined;
 	if (grant && !link) return null;

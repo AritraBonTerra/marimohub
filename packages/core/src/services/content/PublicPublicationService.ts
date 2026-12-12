@@ -235,7 +235,10 @@ export class PublicPublicationService {
 				throw new PublicationChangedError('The publication changed during conversion.');
 			if (!head.legacy_approval) {
 				const links = (
-					await deepLinks.list({ kind: 'app', project_id: projectId, notebook_id: notebookId })
+					await deepLinks.list(
+						{ kind: 'app', project_id: projectId, notebook_id: notebookId },
+						'reconcile',
+					)
 				).filter(isPublicDeepLink);
 				const included = links.filter((link) => link.access.allow_project_integrations);
 				head.legacy_approval = {

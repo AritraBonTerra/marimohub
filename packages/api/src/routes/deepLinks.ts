@@ -340,7 +340,10 @@ app.openapi(list, async (c) => {
 	return c.json(
 		{
 			success: true as const,
-			data: await deps.services.deepLinks.list({ kind: 'app', project_id: pid, notebook_id: nid }),
+			data: await deps.services.deepLinks.list(
+				{ kind: 'app', project_id: pid, notebook_id: nid },
+				'reconcile',
+			),
 		},
 		200,
 	);

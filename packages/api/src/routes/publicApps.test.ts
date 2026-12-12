@@ -67,6 +67,40 @@ async function openVisit(client: ReturnType<typeof createTestApi>, slug: string)
 afterEach(() => vi.restoreAllMocks());
 
 describe('Public app links', () => {
+	it.each([true, false])(
+		'launches a legacy rename after indexing (reused marker %s)',
+		async (reuse) => {
+			const { bucket, services, project, notebook } = await setupProjectAndNotebook();
+			const client = createTestApi({ bucket, deps: { publicApps: makePublicConfig() } });
+			await publishLink(client, project.id, notebook.id, { slug: 'original' });
+			const old = await services.deepLinks.resolvePublic('original');
+			const nb = paths.project(project.id).notebook(notebook.id);
+			expect(await bucket.head(nb.deepLinkCandidates)).not.toBeNull();
+			const next = {
+				...old,
+				slug: 'renamed',
+				registration_id: '01J00000000000000000000001',
+				access: { ...old.access, grant_id: '01J00000000000000000000002' },
+			};
+			await bucket.put(nb.deepLinkIndex(next.slug), '');
+			if (reuse) {
+				const held = await services.deepLinks.register(next.slug, old.target, ACTOR);
+				await services.deepLinks.release(next.slug, old.target, held.registration_id);
+			}
+			await bucket.put(
+				paths.deepLink(old.slug),
+				JSON.stringify({ schema_version: 1, released: true, registration_id: old.registration_id }),
+			);
+			await bucket.put(paths.deepLink(next.slug), JSON.stringify(next));
+			if (reuse) await openVisit(client, next.slug);
+			expect(await services.deepLinks.list(old.target)).toEqual([next]);
+			expect(
+				(await services.deepLinks.publicAccessSnapshot(project.id, notebook.id))?.links,
+			).toEqual([next]);
+			if (!reuse) await openVisit(client, next.slug);
+		},
+	);
+
 	it.each([false, true])(
 		'withholds WIF from public visits (credentials endpoint: %s)',
 		async (credentialsEndpoint) => {
