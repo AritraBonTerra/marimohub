@@ -67,6 +67,14 @@ describe('PublicAdmissionStore', () => {
 		now = 60_000;
 		await store.reserve(lease(), 'a', policy);
 	});
+	it('counts unjoinable legacy members only against the global client cap', async () => {
+		const store = new PublicAdmissionStore(new MemoryBucket(), () => 0);
+		const first = lease();
+		const policy = { ...limits, maxSessionsPerClientPerNotebook: 1, maxSessionsPerClient: 2 };
+		await store.reserve({ ...first, integrations: true }, 'a', policy);
+		await store.reserve({ ...first, session_id: createSessionId() }, 'a', policy);
+		await expect(store.reserve(lease(), 'a', policy)).rejects.toThrow(ResourceExhaustedError);
+	});
 	it('shares notebook capacity across both namespaces and limits distinct client sessions', async () => {
 		const store = new PublicAdmissionStore(new MemoryBucket(), () => 0);
 		const first = lease();

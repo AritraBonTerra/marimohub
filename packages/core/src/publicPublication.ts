@@ -76,6 +76,7 @@ export const PublicPublicationHeadSchema = z.object({
 		.object({
 			approved_integrations: z.array(ApprovedIntegrationSchema),
 			excluded_grants: z.array(ulidString()),
+			included_grants: z.array(ulidString()).optional(),
 		})
 		.optional(),
 	integrations_blocked: z.boolean().optional(),

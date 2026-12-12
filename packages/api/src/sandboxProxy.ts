@@ -165,7 +165,9 @@ async function authorizePublicProxyRequest(
 	let link;
 	try {
 		link = await deps.services.deepLinks.resolvePublic(claims.slug);
-	} catch {
+	} catch (error) {
+		if (!(error instanceof NotFoundError))
+			return rejectProxy(503, 'SERVICE_UNAVAILABLE', 'Session authorization could not be verified');
 		return rejectProxy(404, 'NOT_FOUND', 'Session not found');
 	}
 	if (
@@ -181,7 +183,9 @@ async function authorizePublicProxyRequest(
 	let session;
 	try {
 		session = await deps.services.sessions.getSession(projectId, sessionId);
-	} catch {
+	} catch (error) {
+		if (!(error instanceof NotFoundError))
+			return rejectProxy(503, 'SERVICE_UNAVAILABLE', 'Session authorization could not be verified');
 		return rejectProxy(404, 'NOT_FOUND', 'Session not found');
 	}
 	if (
@@ -205,13 +209,17 @@ async function authorizePublicProxyRequest(
 	}
 
 	const [project, notebookLabels] = await Promise.all([
-		deps.services.projects.getProject(projectId, { consistency: 'validated' }).catch(() => null),
+		deps.services.projects
+			.getProject(projectId, { consistency: 'validated' })
+			.catch((err: unknown) => (err instanceof NotFoundError ? null : undefined)),
 		deps.services.notebooks
 			.getSecurityLabels(projectId, claims.nid, { consistency: 'validated' })
 			.catch((err: unknown) =>
 				err instanceof NotFoundError ? ('not-found' as const) : ('error' as const),
 			),
 	]);
+	if (project === undefined)
+		return rejectProxy(503, 'SERVICE_UNAVAILABLE', 'Session authorization could not be verified');
 	if (!project || project.status === 'deleted' || project.security_labels !== undefined) {
 		return rejectProxy(404, 'NOT_FOUND', 'Session not found');
 	}
@@ -227,11 +235,18 @@ async function authorizePublicProxyRequest(
 
 	// Teardown may not have reached a session started under the notebook's earlier public access.
 	const access = await readPublicAccess(deps, projectId, claims.nid, claims.grant).catch(
-		() => null,
+		(error: unknown) => (error instanceof NotFoundError ? null : undefined),
 	);
+	if (access === undefined)
+		return rejectProxy(503, 'SERVICE_UNAVAILABLE', 'Session authorization could not be verified');
 	if (
 		!access ||
-		!matchesPublicState(session, access.state, access.publication.approved_integrations)
+		!matchesPublicState(
+			session,
+			access.state,
+			access.publication.approved_integrations,
+			access.versions,
+		)
 	)
 		return rejectProxy(410, 'GONE', 'Session is no longer running');
 	const namespace = sessionAppPoolNamespace(session);

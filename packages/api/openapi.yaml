@@ -3450,6 +3450,8 @@ components:
               - kind
               - revision
             additionalProperties: false
+        integrations_blocked:
+          type: boolean
         version_id:
           type: string
         commit:

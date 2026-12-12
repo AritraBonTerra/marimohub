@@ -1,4 +1,4 @@
-import { readPublicAccess, matchesPublicState } from './publicAccess';
+import { readPublicAccess, matchesPoolAccess } from './publicAccess';
 import { BoundedLruMap, weakMemo } from '@marimo-hub/core/cache';
 import {
 	AppPoolService,
@@ -308,7 +308,7 @@ export async function fenceSupersededPublicApps(
 	namespace: AppPoolNamespace,
 	pid: ProjectId,
 	nid: NotebookId,
-	readState: () => Promise<string | null>,
+	readState: () => ReturnType<typeof readPublicAccess>,
 	{ reservations }: { reservations: boolean },
 ): Promise<boolean> {
 	const store = new AppPoolStore(deps.bucket, deps.metrics, namespace);
@@ -330,7 +330,7 @@ export async function fenceSupersededPublicApps(
 	const superseded = new Set(
 		members
 			.filter(({ session }) =>
-				session ? !matchesPublicState(session, state) : reservations || state === null,
+				session ? !matchesPoolAccess(session, state) : reservations || state === null,
 			)
 			.map(({ id }) => id),
 	);
@@ -424,7 +424,7 @@ async function sweepPublicAppPools(
 							meta.security_labels !== undefined
 						)
 							return null;
-						return (await readPublicAccess(deps, pid, nid))?.state ?? null;
+						return readPublicAccess(deps, pid, nid);
 					},
 					{ reservations: false },
 				);

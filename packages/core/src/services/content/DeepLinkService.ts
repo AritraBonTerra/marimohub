@@ -129,7 +129,11 @@ export class DeepLinkService {
 		slug: string,
 		target: DeepLinkTarget,
 		registrationId: string,
-		input: { mode: 'inherit' | 'public'; expected_grant_id: string | null },
+		input: {
+			mode: 'inherit' | 'public';
+			expected_grant_id: string | null;
+			approvedIntegrations?: boolean;
+		},
 		actor: UserId,
 	): Promise<{ link: DeepLink; changed: boolean }> {
 		const canonical = this.slug(slug);
@@ -161,6 +165,7 @@ export class DeepLinkService {
 			const nextAccess: DeepLinkAccess = {
 				mode: 'public',
 				grant_id: ulid(),
+				...(input.approvedIntegrations && { allow_project_integrations: true }),
 				enabled_by: actor,
 				enabled_at: new Date().toISOString(),
 			};
@@ -172,6 +177,31 @@ export class DeepLinkService {
 				onlyIfEtagMatches: current.etag,
 			});
 			return { link: next, changed: true };
+		});
+	}
+
+	// Older hubs only read the grant boolean. Keep the grant ID stable across publication retries.
+	async syncPublicationHints(target: DeepLinkTarget, publications: PublicPublicationService) {
+		const links = (await this.list(target)).filter(isPublicDeepLink);
+		await mapWithConcurrency(links, BUCKET_SCAN_CONCURRENCY, async (link) => {
+			await withCasRetry(this.bucket, async (cas) => {
+				const current = await this.read(link.slug);
+				if (
+					!current ||
+					'released' in current.record ||
+					!isPublicDeepLink(current.record) ||
+					current.record.access.grant_id !== link.access.grant_id
+				)
+					return;
+				const publication = await publications.active(target.project_id, target.notebook_id);
+				if (!publication?.approved_integrations) return;
+				const enabled = publication.approved_integrations.length > 0;
+				if (!!current.record.access.allow_project_integrations === enabled) return;
+				current.record.access.allow_project_integrations = enabled;
+				await cas.put(paths.deepLink(link.slug), JSON.stringify(current.record), {
+					onlyIfEtagMatches: current.etag,
+				});
+			});
 		});
 	}
 
@@ -228,23 +258,28 @@ export class DeepLinkService {
 		notebookId: NotebookId,
 		expectedPublication?: string,
 	): Promise<string | null> {
+		return (
+			(await this.publicAccessSnapshot(projectId, notebookId, expectedPublication))?.state ?? null
+		);
+	}
+	async publicAccessSnapshot(
+		projectId: ProjectId,
+		notebookId: NotebookId,
+		expectedPublication?: string,
+	) {
 		const [links, publication] = await Promise.all([
 			this.list({ kind: 'app', project_id: projectId, notebook_id: notebookId }),
 			readPublicPublicationHead(this.bucket, projectId, notebookId),
 		]);
-		const grants = links
-			.filter(isPublicDeepLink)
-			.map((link) => link.access.grant_id)
-			.sort();
-		if (
-			publication?.integrations_blocked ||
-			(expectedPublication && publication?.publication_id !== expectedPublication)
-		)
-			return null;
+		const publicLinks = links.filter(isPublicDeepLink);
+		const grants = publicLinks.map((link) => link.access.grant_id).sort();
+		if (expectedPublication && publication?.publication_id !== expectedPublication)
+			throw new ConflictError('Public publication changed. Retry shortly.');
 		if (grants.length === 0) return null;
-		return sha256Hex(
+		const state = await sha256Hex(
 			[...grants, ...(publication ? [`publication:${publication.publication_id}`] : [])].join('\n'),
 		);
+		return { state, links: publicLinks };
 	}
 
 	async register(slug: string, target: DeepLinkTarget, actor: UserId): Promise<DeepLink> {
@@ -391,6 +426,7 @@ export class DeepLinkService {
 			next.access = {
 				mode: 'public',
 				grant_id: grant,
+				allow_project_integrations: old.access.allow_project_integrations,
 				enabled_by: actor,
 				enabled_at: new Date().toISOString(),
 			};

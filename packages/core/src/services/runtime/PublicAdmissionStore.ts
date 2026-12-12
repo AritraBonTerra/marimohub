@@ -299,7 +299,8 @@ export class PublicAdmissionStore {
 			}
 			// The starter still pays for aging sandboxes across the deployment until teardown.
 			total++;
-			if (!local) continue;
+			// New visits cannot join the legacy integrations pool.
+			if (!local || lease.integrations) continue;
 			const member = pool?.members.find((m) => m.session_id === lease.session_id);
 			if (member && !isEligibleAppMember(member, pool?.latest_version_id, now, window)) continue;
 			notebook++;

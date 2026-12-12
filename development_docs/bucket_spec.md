@@ -1210,6 +1210,13 @@ is the sole writer of these records:
 - `projects/{pid}/notebooks/{nid}/public-publications/{publication_id}/files/{relative_path}`:
   immutable staged copies of the entry notebook, `pyproject.toml`, and each approved file.
 
+The manifest records approved integration revisions. For manifests without a list,
+the head stores a one-time snapshot and the included and excluded grant IDs.
+A grant issued during rollback uses its boolean to select either that snapshot
+or no integrations. It cannot add credentials to the snapshot. Conversion with
+the integration gate closed permanently blocks unsnapshotted opt-ins until a
+manager republishes. Existing lists survive temporary gate closures.
+
 Publishing copies the reviewed files under a new publication ID, verifies each copy, and
 only then moves the head by CAS. A publication is never changed after the head names it;
 republishing writes a new one. A failed copy deletes its own files and leaves the head

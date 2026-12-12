@@ -5429,6 +5429,12 @@ components:
                 type: string
                 format: ulid
                 pattern: ^[0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{26}$
+            included_grants:
+              type: array
+              items:
+                type: string
+                format: ulid
+                pattern: ^[0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{26}$
           required:
             - approved_integrations
             - excluded_grants

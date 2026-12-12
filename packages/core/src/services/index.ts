@@ -38,6 +38,7 @@ import { MaintenanceService } from './catalog/MaintenanceService';
 import { NotebookService } from './content/NotebookService';
 import { DeepLinkService } from './content/DeepLinkService';
 import { PublicPublicationService } from './content/PublicPublicationService';
+import type { PublicationIntegrations } from './content/PublicPublicationService';
 import { WorkingBranchService } from './content/WorkingBranchService';
 import type { SourceControlRegistry } from '../ports/sourceControl';
 export { assertActivePublishSession } from './runtime/SessionService';
@@ -65,6 +66,8 @@ export type { HostRetryClaim, HostRetryReply } from './runtime/HostRetryStore';
 export { DeepLinkService } from './content/DeepLinkService';
 export {
 	PUBLIC_PUBLICATION_RETENTION_MS,
+	isPublicAppIntegration,
+	reviewProjectIntegrations,
 	PublicPublicationService,
 } from './content/PublicPublicationService';
 export type {
@@ -570,6 +573,7 @@ const bucketAttrs: AttrExtractors<Bucket> = {
 };
 
 export interface CreateServicesOptions {
+	publicIntegrationMigration?: PublicationIntegrations;
 	backgroundWork?: BackgroundWork;
 	htmlSnapshots?: boolean;
 	workspaceLimits?: WorkspaceLimits;
@@ -787,11 +791,21 @@ export function createServices(
 		prune: previewRecord,
 	});
 
+	const publicPublications = wrap('PublicPublicationService', new PublicPublicationService(bucket));
+	const policy = options?.publicIntegrationMigration;
 	const migrations = wrap(
 		'MigrationService',
 		new MigrationService(
 			bucket,
-			backgroundMigrations(bucket, projects, sessions, jobRuns),
+			backgroundMigrations(
+				bucket,
+				projects,
+				sessions,
+				jobRuns,
+				policy
+					? (key) => publicPublications.migrateIntegrationApproval(key, deepLinks, policy)
+					: undefined,
+			),
 			retiredMigrations,
 		),
 	);
@@ -836,7 +850,7 @@ export function createServices(
 		jobs,
 		jobRuns,
 		deepLinks,
-		publicPublications: wrap('PublicPublicationService', new PublicPublicationService(bucket)),
+		publicPublications,
 		identities,
 		tokens,
 		cliAuthorizations,

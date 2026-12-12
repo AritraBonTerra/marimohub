@@ -1,4 +1,4 @@
-import { readPublicAccess, reviewIntegrations } from '../publicAccess';
+import { publicationPolicy, readPublicAccess, reviewIntegrations } from '../publicAccess';
 import { ulidString } from '@marimo-hub/core/string-formats';
 import { createRoute, z } from '@hono/zod-openapi';
 import {
@@ -55,6 +55,7 @@ const PublicationSchema = z.strictObject(
 const PublishPreviewSchema = z
 	.strictObject({
 		integrations: z.array(ApprovedIntegrationSchema),
+		integrations_blocked: z.boolean().optional(),
 		version_id: z.string(),
 		commit: z.string().nullable().describe('The Git commit of the version, for synced notebooks.'),
 		saved_at: z.string(),
@@ -374,9 +375,13 @@ app.openapi(
 
 		if (body.access.mode === 'public') {
 			await authorizePublish(c, pid, nid, 'enable public access for an app link');
-			// A publication is never deleted while it is active, so this cannot go stale.
-			const publication = await deps.services.publicPublications.current(pid, nid);
-			if (!publication) {
+			const binding = await deps.services.publicPublications.bindIntegrations(
+				pid,
+				nid,
+				deps.services.deepLinks,
+				publicationPolicy(deps),
+			);
+			if (!binding) {
 				throw new ConflictError(
 					'Publish the notebook for public links before making a link public',
 				);
@@ -387,6 +392,7 @@ app.openapi(
 				body.registration_id,
 				{
 					mode: 'public',
+					approvedIntegrations: binding.approved.length > 0,
 					expected_grant_id: body.expected_grant_id,
 				},
 				user.id,
@@ -399,7 +405,7 @@ app.openapi(
 						project_id: pid,
 						notebook_id: nid,
 						slug: link.slug,
-						allow_project_integrations: (publication.approved_integrations?.length ?? 0) > 0,
+						allow_project_integrations: binding.approved.length > 0,
 					})
 					.catch(() => {});
 			}
@@ -451,13 +457,14 @@ app.openapi(publishPreview, async (c) => {
 	const deps = c.get('deps');
 	const { pid, nid } = c.req.valid('param');
 	await authorizePublish(c, pid, nid, 'review a public publication');
-	await readPublicAccess(deps, pid, nid);
+	const access = await readPublicAccess(deps, pid, nid);
 	const preview = await deps.services.publicPublications.preview(pid, nid);
 	return c.json(
 		{
 			success: true as const,
 			data: {
 				...preview,
+				integrations_blocked: access?.blocked,
 				integrations: await reviewIntegrations(deps, pid),
 				publication: preview.publication && withoutSchemaVersion(preview.publication),
 				limits: {
@@ -521,7 +528,12 @@ app.openapi(publish, async (c) => {
 			error: describeError(err),
 		}),
 	);
-	if (!(await retirePublicApps(deps, pid, nid))) {
+	const retired = await retirePublicApps(deps, pid, nid);
+	await deps.services.deepLinks.syncPublicationHints(
+		{ kind: 'app', project_id: pid, notebook_id: nid },
+		deps.services.publicPublications,
+	);
+	if (!retired) {
 		throw new TeardownIncompleteError(
 			'The publication is active. Some running sessions are still stopping.',
 		);

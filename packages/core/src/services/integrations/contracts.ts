@@ -105,6 +105,7 @@ export interface ProjectIntegrationsService {
 	): Promise<IntegrationReconciliationResult>;
 	listKinds(): KindDescriptor[];
 	secretSources(): IntegrationSecretSources;
+	getEntry(projectId: ProjectId, id: IntegrationId): Promise<IntegrationEntry>;
 	list(projectId: ProjectId, options?: IntegrationListOptions): Promise<IntegrationEntry[]>;
 	get(projectId: ProjectId, id: IntegrationId): Promise<IntegrationDetail>;
 	getInheritedAgentDetail(projectId: ProjectId, id: IntegrationId): Promise<IntegrationDetail>;

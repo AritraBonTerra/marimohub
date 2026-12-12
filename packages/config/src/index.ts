@@ -775,26 +775,6 @@ export function createFromEnv(
 	const sourceControlAccounts = makeSourceControlAccounts(env, bucket, editorSandboxSharing);
 	const sourceControlConfig = makeSourceControl(env, sourceControlAccounts.githubAccounts, bucket);
 	const workspaceLimits = parseWorkspaceLimits(env);
-	const services = createServices(
-		{
-			...hubStorage,
-			artifacts:
-				hubStorage.artifacts === hubStorage.logicalBucket
-					? bucket
-					: (options?.decorateBucket?.(hubStorage.artifacts) ?? hubStorage.artifacts),
-			metadata,
-			logicalBucket: bucket,
-		},
-		metrics,
-		{
-			workspaceLimits,
-			htmlSnapshots: parseHtmlSnapshots(env),
-			backgroundWork: options?.backgroundWork,
-			tracing: options?.tracing,
-			repositoryHosts: sourceControlConfig.sourceControl?.repositoryHosts,
-			sourceControl: sourceControlConfig.sourceControl,
-		},
-	);
 	const projectAlerts = makeProjectAlerts(env, bucket, metrics);
 	const surfaces = surfacesFromEnv(env);
 	const compute = makeCompute(env, {
@@ -844,6 +824,35 @@ export function createFromEnv(
 		metrics,
 	);
 	const dataQuery = dataQueryFromEnv(env, duckdbHttpSessionFactory, metrics);
+	const integrationServices = makeIntegrations(env, bucket, metrics, dataPreview, dataQuery);
+	const publicApps = parsePublicAppsConfig(env, {
+		authBackend: authBackend(env),
+		exposureMode: exposure.mode,
+	});
+	const services = createServices(
+		{
+			...hubStorage,
+			artifacts:
+				hubStorage.artifacts === hubStorage.logicalBucket
+					? bucket
+					: (options?.decorateBucket?.(hubStorage.artifacts) ?? hubStorage.artifacts),
+			metadata,
+			logicalBucket: bucket,
+		},
+		metrics,
+		{
+			workspaceLimits,
+			publicIntegrationMigration: publicApps && {
+				enabled: publicApps.allowProjectIntegrations,
+				integrations: integrationServices.integrations,
+			},
+			htmlSnapshots: parseHtmlSnapshots(env),
+			backgroundWork: options?.backgroundWork,
+			tracing: options?.tracing,
+			repositoryHosts: sourceControlConfig.sourceControl?.repositoryHosts,
+			sourceControl: sourceControlConfig.sourceControl,
+		},
+	);
 	const deps: ApiDeps = {
 		storageLifecycle: { ready: () => hubStorage.ready(), close: () => hubStorage.close() },
 		workspaceLimits,
@@ -973,11 +982,8 @@ export function createFromEnv(
 		...makeAi(env),
 		...sourceControlConfig,
 		...sourceControlAccounts,
-		...makeIntegrations(env, bucket, metrics, dataPreview, dataQuery),
-		publicApps: parsePublicAppsConfig(env, {
-			authBackend: authBackend(env),
-			exposureMode: exposure.mode,
-		}),
+		...integrationServices,
+		publicApps,
 		backgroundWork: options?.backgroundWork,
 		// Deployment metadata surfaced read-only via GET /api/v1/version (UI footer).
 		// MARIMOHUB_VERSION / MARIMOHUB_IMAGE are baked into the image at build time

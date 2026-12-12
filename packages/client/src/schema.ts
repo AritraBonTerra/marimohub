@@ -4695,6 +4695,7 @@ export interface components {
 				kind: string;
 				revision: string;
 			}[];
+			integrations_blocked?: boolean;
 			version_id: string;
 			/** @description The Git commit of the version, for synced notebooks. */
 			commit: string | null;

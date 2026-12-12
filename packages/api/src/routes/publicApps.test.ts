@@ -488,6 +488,14 @@ describe('Public app links', () => {
 			});
 		expect((await authorizeProxyRequest(request(), client.deps)).kind).toBe('forward');
 
+		vi.spyOn(client.deps.services.publicPublications, 'bindIntegrations').mockRejectedValueOnce(
+			new Error('temporary read failure'),
+		);
+		expect(await authorizeProxyRequest(request(), client.deps)).toMatchObject({
+			kind: 'reject',
+			status: 503,
+		});
+
 		// The hub stops after committing the change, before teardown reaches the sandbox.
 		await services.deepLinks.setAccess(
 			'two',
@@ -1819,24 +1827,171 @@ describe('Publication integration approval', () => {
 		).toHaveLength(4);
 	});
 
-	it.each(['legacy', 'reviewed'])(
-		'blocks %s consent when the gate closes and never revives it on reopen',
+	it.each(['converted', 'reviewed'])(
+		'restores %s approvals after a temporary gate closure',
 		async (kind) => {
-			const t = kind === 'legacy' ? await legacyRecords() : await setup();
-			if (kind === 'reviewed') {
-				await expectOk(await t.publish());
-				await openVisit(t.client, 'demo');
-			}
+			const t = kind === 'converted' ? await legacyRecords() : await setup();
+			if (kind === 'reviewed') await expectOk(await t.publish());
+			await openVisit(t.client, 'demo');
+			const key = paths.project(t.pid).notebook(t.nid).publicPublication;
+			const before = await t.bucket.get(key);
 			t.publicApps.allowProjectIntegrations = false;
-			const info = await t.client.app.request('/api/public/v1/apps/demo');
-			expect(info.status).toBe(503);
-			expect(await info.text()).toContain('review the published integrations');
 			expect((await t.start()).status).toBe(503);
 			await sweepAppPools(t.client.deps);
-			expect(await t.live()).toHaveLength(0);
+			expect((await t.bucket.get(key))?.etag).toBe(before?.etag);
 			t.publicApps.allowProjectIntegrations = true;
-			expect((await t.start()).status).toBe(503);
-			expect(await t.live()).toHaveLength(0);
+			await t.add();
+			await openVisit(t.client, 'demo');
+			expect(
+				(await t.live())
+					.find((s) => s.public_access_state?.startsWith('integrated:'))
+					?.integrations?.map((pin) => pin.id),
+			).toEqual([t.original.id]);
+		},
+	);
+
+	it('latches only unconverted consent and keeps the plain visit alive', async () => {
+		const t = await legacyRecords();
+		t.publicApps.allowProjectIntegrations = false;
+		const info = await t.client.app.request('/api/public/v1/apps/demo');
+		expect(info.status).toBe(503);
+		expect(await info.text()).toContain('review the published integrations');
+		await sweepAppPools(t.client.deps);
+		expect((await t.heartbeat(t.plain.visit_token)).status).toBe(200);
+		t.publicApps.allowProjectIntegrations = true;
+		expect((await t.start()).status).toBe(503);
+		await openVisit(t.client, 'plain');
+		const preview = await expectOk(
+			await t.client.request('GET', `${t.base}/publish-preview`),
+			'deep-links.publishPreview',
+		);
+		expect(preview.integrations_blocked).toBe(true);
+	});
+
+	it.each(['migration', 'create'])(
+		'freezes idle legacy links before an addition via %s',
+		async (via) => {
+			const t = await setup();
+			const { bucket, services, pid, nid } = t;
+			const link = await services.deepLinks.resolvePublic('demo');
+			await bucket.put(
+				paths.deepLink('demo'),
+				JSON.stringify({ ...link, access: { ...link.access, allow_project_integrations: true } }),
+			);
+			const publication = await services.publicPublications.current(pid, nid);
+			await bucket.put(
+				paths.project(pid).notebook(nid).publicPublicationRecord(publication!.publication_id)
+					.manifest,
+				JSON.stringify({ ...publication, approved_integrations: undefined }),
+			);
+			expect(await t.live()).toEqual([]);
+			if (via === 'migration') {
+				const { migrations } = createServices(bucket, undefined, {
+					publicIntegrationMigration: { enabled: true, integrations: t.integrations },
+				});
+				for (let i = 0; i < 10 && !migrations.isComplete('public-integration-approvals-v1'); i++)
+					await migrations.tick();
+				expect(migrations.isComplete('public-integration-approvals-v1')).toBe(true);
+				await t.add();
+			} else {
+				expect(
+					(
+						await t.client.request('POST', `/projects/${pid}/integrations`, {
+							kind: 'startup_script',
+							name: 'later',
+							config: { script: 'echo later' },
+						})
+					).status,
+				).toBe(201);
+			}
+			await openVisit(t.client, 'demo');
+			expect((await t.live())[0].integrations?.map((pin) => pin.id)).toEqual([t.original.id]);
+		},
+	);
+
+	it('checks converted approvals without listing integrations or rewriting the head', async () => {
+		const t = await legacyRecords();
+		const resolve = () => t.client.app.request('/api/public/v1/apps/demo');
+		expect((await resolve()).status).toBe(200);
+		const list = vi.spyOn(t.integrations, 'list');
+		const put = vi.spyOn(t.bucket, 'put');
+		expect((await resolve()).status).toBe(200);
+		expect(list).not.toHaveBeenCalled();
+		expect(put.mock.calls.map(([key]) => key)).not.toContain(
+			paths.project(t.pid).notebook(t.nid).publicPublication,
+		);
+	});
+
+	it('preserves rollback hints across publication, grant issuance and rename', async () => {
+		const t = await setup();
+		await expectOk(await t.publish());
+		const hint = async (slug: string) =>
+			(await t.services.deepLinks.resolvePublic(slug)).access.allow_project_integrations;
+		expect(await hint('demo')).toBe(true);
+		const second = await publishLink(t.client, t.pid, t.nid, { slug: 'second' });
+		expect(await hint('second')).toBe(true);
+		await expectOk(
+			await t.client.request('POST', `${t.base}/second/rename`, {
+				registration_id: second.registration_id,
+				new_slug: 'renamed',
+			}),
+		);
+		expect(await hint('renamed')).toBe(true);
+	});
+
+	it('honours rollback grants without broadening the original snapshot', async () => {
+		const t = await legacyRecords();
+		await t.heartbeat(t.integrated.visit_token);
+		await t.add();
+		const link = await t.services.deepLinks.resolvePublic('demo');
+		for (const enabled of [false, true]) {
+			await t.bucket.put(
+				paths.deepLink('demo'),
+				JSON.stringify({
+					...link,
+					access: {
+						...link.access,
+						grant_id: enabled ? '01ARZ3NDEKTSV4RRFFQ69G5FAX' : '01ARZ3NDEKTSV4RRFFQ69G5FAY',
+						allow_project_integrations: enabled,
+					},
+				}),
+			);
+			const before = new Set((await t.live()).map((s) => s.session_id));
+			await openVisit(t.client, 'demo');
+			const session = (await t.live()).find((s) => !before.has(s.session_id));
+			assert(session);
+			expect(session.integrations?.map((pin) => pin.id) ?? []).toEqual(
+				enabled ? [t.original.id] : [],
+			);
+		}
+	});
+
+	it.each(['empty', 'subset', 'wrong version'])(
+		'checks pre-cutover pins mid-visit (%s)',
+		async (scenario) => {
+			const t = await legacyRecords();
+			const legacy = (await t.live()).find((s) => s.allow_project_integrations)!;
+			if (scenario === 'subset') await t.add();
+			else {
+				if (scenario === 'empty') await t.integrations.delete(t.pid, t.original.id);
+				await t.bucket.put(
+					paths.session(t.pid, legacy.session_id),
+					JSON.stringify({
+						...legacy,
+						integrations:
+							scenario === 'empty'
+								? []
+								: legacy.integrations?.map((pin) => ({ ...pin, version: 2 })),
+					}),
+				);
+			}
+			const response = await t.heartbeat(t.integrated.visit_token);
+			if (scenario === 'wrong version') expect(response.status).not.toBe(200);
+			else {
+				expect(response.status).toBe(200);
+				await sweepAppPools(t.client.deps);
+				expect((await t.heartbeat(t.integrated.visit_token)).status).toBe(200);
+			}
 		},
 	);
 
@@ -1882,7 +2037,8 @@ describe('Publication integration approval', () => {
 				config: { script: 'echo rotated' },
 			}),
 		);
-		expect(await t.live()).toHaveLength(0);
+		expect((await t.heartbeat(t.plain.visit_token)).status).toBe(200);
+		expect(await t.live()).toHaveLength(1);
 		expect((await t.start()).status).toBe(503);
 	});
 

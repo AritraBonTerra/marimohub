@@ -1,4 +1,4 @@
-import { readPublicAccess, matchesPublicState } from './publicAccess';
+import { readPublicAccess, matchesPoolAccess } from './publicAccess';
 import type { PromiseMemo } from '@marimo-hub/core/async';
 import { weakMemo } from '@marimo-hub/core/cache';
 import { sessionResponseSchemas } from '@marimo-hub/core/session-response';
@@ -757,7 +757,7 @@ async function retireNotebookPublicApps(
 		const current = await deps.services.publicPublications.current(pid, nid);
 		if (!current?.approved_integrations?.some((entry) => entry.id === integrationId)) return true;
 	}
-	const readState = async () => (await readPublicAccess(deps, pid, nid))?.state ?? null;
+	const readState = async () => readPublicAccess(deps, pid, nid);
 	const fences = await Promise.allSettled(
 		PUBLIC_APP_POOL_NAMESPACES.map((namespace) =>
 			fenceSupersededPublicApps(deps, namespace, pid, nid, readState, { reservations: true }),
@@ -769,7 +769,7 @@ async function retireNotebookPublicApps(
 	const stopped = await retireSessions(
 		deps,
 		sessions.filter(
-			(s) => (s.status !== 'running' && s.status !== 'starting') || !matchesPublicState(s, state),
+			(s) => (s.status !== 'running' && s.status !== 'starting') || !matchesPoolAccess(s, state),
 		),
 	);
 	const failed = fences.find((fence) => fence.status === 'rejected');

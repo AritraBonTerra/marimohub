@@ -15,6 +15,7 @@ export function backgroundMigrations(
 	projects: ProjectService,
 	sessions: SessionService,
 	jobRuns: JobRunService,
+	migrateApproval?: (key: string) => Promise<void>,
 ): readonly BackgroundMigration[] {
 	return [
 		{
@@ -66,6 +67,25 @@ export function backgroundMigrations(
 			progressUnit: 'objects',
 			after: [],
 		},
+		...(migrateApproval
+			? [
+					{
+						...bucketMigration({
+							id: 'public-integration-approvals-v1',
+							bucket,
+							prefix: 'projects/',
+							batchSize: 500,
+							migrate: migrateApproval,
+						}),
+						title: 'Snapshot public app integrations',
+						description:
+							'Bind existing public links to the project integrations approved at deployment.',
+						impact: 'Public apps remain available during conversion.',
+						progressUnit: 'objects' as const,
+						after: [],
+					},
+				]
+			: []),
 	];
 }
 

@@ -40,6 +40,24 @@ const arrive = (pool: AppPool) =>
 	});
 
 describe('pure app routing', () => {
+	it('counts the session limit separately for each integration scope', () => {
+		const pool = emptyAppPool();
+		pool.members = [member(), member()];
+		expect(
+			routeApp(
+				pool,
+				{ ...policy, maxSessionsPerVersion: 2 },
+				{
+					userId: UserId.parse('visitor'),
+					visitId: 'new',
+					versionId: version,
+					generation: 'next',
+					reservation: member({ state: 'starting', integrated: true }),
+					now,
+				},
+			).decision.kind,
+		).toBe('reserve');
+	});
 	it('keeps presence constants compatible with heartbeat cadence', () => {
 		expect(APP_HEARTBEAT_INTERVAL_MS).toBe(30_000);
 		expect(DEFAULT_APP_POOL_POLICY.userLeaseMs).toBe(APP_USER_LEASE_MS);

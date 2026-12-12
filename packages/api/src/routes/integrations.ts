@@ -1,4 +1,4 @@
-import { readPublicAccess } from '../publicAccess';
+import { publicationPolicy } from '../publicAccess';
 import { asRecord } from '@marimo-hub/core/validation';
 import { utcTimestamp } from '@marimo-hub/core/string-formats';
 import { createRoute, z } from '@hono/zod-openapi';
@@ -732,17 +732,12 @@ const applyReconciliation = createRoute({
 	},
 });
 
-// A rotation can be the first request after cutover. Capture the previous revision
-// before changing the project that a still-running legacy sandbox is using.
-async function bindLegacySessions(deps: ApiDeps, pid: ProjectId) {
-	if (!deps.publicApps) return;
-	const sessions = await deps.services.sessions.listActiveByProject(pid);
-	const notebooks = new Set(
-		sessions
-			.filter((session) => session.allow_project_integrations)
-			.map((session) => session.notebook_id),
+async function bindLegacyLinks(deps: ApiDeps, pid: ProjectId) {
+	await deps.services.publicPublications.bindProject(
+		pid,
+		deps.services.deepLinks,
+		publicationPolicy(deps),
 	);
-	for (const nid of notebooks) await readPublicAccess(deps, pid, nid);
 }
 
 const app = createApp();
@@ -767,7 +762,7 @@ app.openapi(applyReconciliation, async (c) => {
 	await assertProjectRole(deps.services.projects, pid, user, 'integration.manage', deps);
 	assertReconcileBudget(user.id);
 	const { desired, expected } = c.req.valid('json');
-	await bindLegacySessions(deps, pid);
+	await bindLegacyLinks(deps, pid);
 	const data = await requireIntegrations(deps).applyReconciliation(
 		pid,
 		reconcileInput(desired),
@@ -825,7 +820,7 @@ app.openapi(createIntegration, async (c) => {
 	const integrations = requireIntegrations(deps);
 	await assertProjectRole(deps.services.projects, pid, user, 'integration.manage', deps);
 	const body = c.req.valid('json');
-	await bindLegacySessions(deps, pid);
+	await bindLegacyLinks(deps, pid);
 	const detail = await integrations.create(pid, body, user.id);
 	// Audit trail (kind/name only — never config). Best-effort; never fail the write.
 	await appendAudit(
@@ -873,7 +868,7 @@ app.openapi(updateIntegration, async (c) => {
 	const integrations = requireIntegrations(deps);
 	await assertProjectRole(deps.services.projects, pid, user, 'integration.manage', deps);
 	const body = c.req.valid('json');
-	await bindLegacySessions(deps, pid);
+	await bindLegacyLinks(deps, pid);
 	const detail = await integrations.update(pid, iid, body, user.id, ifMatchToken(c));
 	await retirePublicApps(deps, pid, undefined, iid);
 	c.header('ETag', etagFor(detail.updated_at));
@@ -905,7 +900,7 @@ app.openapi(deleteIntegration, async (c) => {
 	await assertProjectRole(deps.services.projects, pid, user, 'integration.manage', deps);
 	// A no-op delete (already gone, or an id from the org tier) still succeeds
 	// but must not fabricate an audit-trail deletion.
-	await bindLegacySessions(deps, pid);
+	await bindLegacyLinks(deps, pid);
 	const deleted = await integrations.delete(pid, iid, ifMatchToken(c));
 	if (deleted) {
 		await retirePublicApps(deps, pid, undefined, iid);

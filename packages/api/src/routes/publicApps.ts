@@ -245,7 +245,13 @@ async function startedUnderOtherAccess(
 		nullIfNotFound,
 	);
 	return (
-		!access || !matchesPublicState(session, access.state, access.publication.approved_integrations)
+		!access ||
+		!matchesPublicState(
+			session,
+			access.state,
+			access.publication.approved_integrations,
+			access.versions,
+		)
 	);
 }
 

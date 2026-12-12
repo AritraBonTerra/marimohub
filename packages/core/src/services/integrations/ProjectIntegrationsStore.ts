@@ -2168,7 +2168,7 @@ class ScopedIntegrationsStore {
 		return null;
 	}
 
-	private async getHead(scope: IntegrationScope, id: IntegrationId): Promise<IntegrationRecord> {
+	async getHead(scope: IntegrationScope, id: IntegrationId): Promise<IntegrationRecord> {
 		const body = await this.bucket.get(scope.integration(id).head);
 		if (!body) throw new NotFoundError(`Integration ${id} not found`);
 		return this.parseHead(scope, id, await readStoredJson(body, scope.integration(id).head));
@@ -2618,6 +2618,10 @@ export class ProjectIntegrationsStore implements ProjectIntegrationsService {
 		);
 	}
 
+	async getEntry(projectId: ProjectId, id: IntegrationId) {
+		const scope = projectScope(projectId);
+		return toEntry(scope, await this.store.getHead(scope, id));
+	}
 	get(projectId: ProjectId, id: IntegrationId): Promise<IntegrationDetail> {
 		return this.store.get(projectScope(projectId), id);
 	}
