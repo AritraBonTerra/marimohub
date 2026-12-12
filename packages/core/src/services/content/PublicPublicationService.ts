@@ -32,7 +32,7 @@ import {
 	VersionSchema,
 	readStored,
 } from '../../schema';
-import { mapWithConcurrency, Semaphore, settleAllOrThrow } from '../../concurrency';
+import { mapWithConcurrency, settleAllOrThrow } from '../../concurrency';
 import { sha256Hex } from '../../internal/sha256';
 import { decodeUtf8PreservingBom } from '../../text';
 import { withCasRetry } from '../catalog/cas';
@@ -43,7 +43,7 @@ import { assertNotMoving } from './notebookMoveRecord';
 export const PUBLIC_PUBLICATION_RETENTION_MS = 60 * 60_000;
 
 const HASH_CONCURRENCY = 4;
-const COPY_CONCURRENCY = 2;
+const COPY_CONCURRENCY = 16;
 /** Total module text the preview holds for its import scan; modules past it are not followed. */
 const MAX_IMPORT_SCAN_BYTES = 8 * 1024 * 1024;
 
@@ -67,6 +67,29 @@ export interface PublishPublicationInput {
 interface CommittedFile {
 	path: string;
 	key: string;
+	size?: number;
+}
+
+async function copyReviewedFiles(
+	sources: CommittedFile[],
+	copy: (file: CommittedFile) => Promise<PublicPublicationFile>,
+) {
+	const { maxFileBytes } = PUBLIC_PUBLICATION_LIMITS;
+	const files: PublicPublicationFile[] = [];
+	let batch: CommittedFile[] = [];
+	let reserved = 0;
+	for (const source of sources) {
+		// The committed entry has no listed size. Reserve a full slot before fetching it.
+		const size = source.size ?? maxFileBytes;
+		if (batch.length === COPY_CONCURRENCY || reserved + size > 2 * maxFileBytes) {
+			files.push(...(await settleAllOrThrow(batch.map(copy))));
+			batch = [];
+			reserved = 0;
+		}
+		batch.push(source);
+		reserved += size;
+	}
+	return files.concat(await settleAllOrThrow(batch.map(copy)));
 }
 
 export async function readPublicPublicationHead(
@@ -379,7 +402,7 @@ export class PublicPublicationService {
 				`A public publication holds at most ${PUBLIC_PUBLICATION_LIMITS.maxTotalBytes} bytes`,
 			);
 		const readReviewed = async (source: CommittedFile) => {
-			const result = await this.read(source);
+			const result = await this.read(source, source.size);
 			const want = expected.get(source.path);
 			if (want !== undefined && want !== result.file.sha256) throw drifted(source.path);
 			return result;
@@ -422,9 +445,8 @@ export class PublicPublicationService {
 			)
 		) {
 			// A teardown retry must still detect workspace drift, even when staging is unavailable.
-			const reviewed = await mapWithConcurrency(
+			const reviewed = await copyReviewedFiles(
 				sources,
-				COPY_CONCURRENCY,
 				async (source) => (await readReviewed(source)).file,
 			);
 			if (equivalent(active, reviewed)) {
@@ -441,26 +463,20 @@ export class PublicPublicationService {
 		const record = nb.publicPublicationRecord(publicationId);
 		let committing = false;
 		try {
-			// Every copy settles before a failure surfaces, so cleanup never races a pending write.
-			const copies = new Semaphore(COPY_CONCURRENCY);
 			let totalBytes = 0;
-			const files = await settleAllOrThrow(
-				sources.map((source) =>
-					copies.run(async () => {
-						const { file, bytes } = await readReviewed(source);
-						totalBytes += bytes.byteLength;
-						if (totalBytes > PUBLIC_PUBLICATION_LIMITS.maxTotalBytes)
-							throw new ValidationError(
-								`A public publication holds at most ${PUBLIC_PUBLICATION_LIMITS.maxTotalBytes} bytes`,
-							);
-						await this.bucket.put(record.file(file.path), bytes, { onlyIfNotExists: true });
-						const staged = await this.bucket.get(record.file(file.path));
-						if (!staged || (await sha256Hex(await staged.bytes())) !== file.sha256)
-							throw new Error(`Staged public publication file ${file.path} did not verify`);
-						return file;
-					}),
-				),
-			);
+			const files = await copyReviewedFiles(sources, async (source) => {
+				const { file, bytes } = await readReviewed(source);
+				totalBytes += bytes.byteLength;
+				if (totalBytes > PUBLIC_PUBLICATION_LIMITS.maxTotalBytes)
+					throw new ValidationError(
+						`A public publication holds at most ${PUBLIC_PUBLICATION_LIMITS.maxTotalBytes} bytes`,
+					);
+				await this.bucket.put(record.file(file.path), bytes, { onlyIfNotExists: true });
+				const staged = await this.bucket.get(record.file(file.path));
+				if (!staged || (await sha256Hex(await staged.bytes())) !== file.sha256)
+					throw new Error(`Staged public publication file ${file.path} did not verify`);
+				return file;
+			});
 			const publication: PublicPublicationManifest = {
 				schema_version: 1,
 				publication_id: publicationId,
@@ -559,13 +575,14 @@ export class PublicPublicationService {
 		return pruned;
 	}
 
-	private async read(file: CommittedFile) {
+	private async read(file: CommittedFile, reservedBytes?: number) {
 		const object = await this.bucket.get(file.key);
 		if (!object) throw drifted(file.path);
 		if (object.size > PUBLIC_PUBLICATION_LIMITS.maxFileBytes)
 			throw new ValidationError(
 				`${JSON.stringify(file.path)} is larger than ${PUBLIC_PUBLICATION_LIMITS.maxFileBytes} bytes`,
 			);
+		if (reservedBytes !== undefined && object.size > reservedBytes) throw drifted(file.path);
 		const bytes = await object.bytes();
 		return {
 			path: file.path,
@@ -630,7 +647,9 @@ export class PublicPublicationService {
 			commit: stored.commit ?? null,
 			savedAt: stored.saved_at,
 			entry,
-			pyproject: pyprojectObject ? { path: 'pyproject.toml', key: pyprojectKey } : null,
+			pyproject: pyprojectObject
+				? { path: 'pyproject.toml', key: pyprojectKey, size: pyprojectObject.size }
+				: null,
 			extras,
 		};
 	}

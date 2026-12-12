@@ -11,7 +11,7 @@ import {
 import type { NotebookId, ProjectId } from '../../ids';
 import { paths } from '../../paths';
 import { sha256Hex } from '../../internal/sha256';
-import { PublicPublicationHeadSchema } from '../../publicPublication';
+import { PUBLIC_PUBLICATION_LIMITS, PublicPublicationHeadSchema } from '../../publicPublication';
 import { NotebookMetaSchema, SourceSchema, readStored } from '../../schema';
 import {
 	PUBLIC_PUBLICATION_RETENTION_MS,
@@ -274,30 +274,49 @@ describe('PublicPublicationService', () => {
 		await expect(preview()).rejects.toBeInstanceOf(ConflictError);
 	});
 
-	it('bounds source buffers through staged readback', async () => {
-		for (let i = 0; i < 10; i++) await writeWorkspace(`data/${i}`, 'x');
-		const { files, version_id } = await preview();
-		const sourceKeys = new Set(files.map((file) => nb().workspaceFile(file.path)));
-		const get = bucket.get.bind(bucket);
-		let pending = 0,
-			peak = 0;
-		vi.spyOn(bucket, 'get').mockImplementation(async (key) => {
-			if (sourceKeys.has(key)) peak = Math.max(peak, ++pending);
-			const result = await get(key);
-			if (key.includes('/files/') && sourceKeys.has(nb().workspaceFile(key.split('/files/')[1])))
-				pending--;
-			return result;
-		});
-		await services.publicPublications.publish(
-			pid,
-			nid,
-			{ files, version_id, expected_publication_id: null, approved_integrations: [] },
-			ACTOR,
-		);
-		expect(peak).toBeGreaterThan(0);
-		expect(peak).toBeLessThanOrEqual(2);
-		expect(pending).toBe(0);
-	});
+	it.each([1, PUBLIC_PUBLICATION_LIMITS.maxFileBytes])(
+		'bounds in-flight source bytes through readback at %i bytes per file',
+		async (size) => {
+			for (let i = 0; i < 36; i++) await writeWorkspace(`data/${i}`, 'x');
+			const { files, version_id } = await preview();
+			const selected = files
+				.filter((file) => /^data\/\d+$/.test(file.path))
+				.slice(0, size === 1 ? 36 : 3);
+			const keys = new Set(selected.map((file) => nb().workspaceFile(file.path)));
+			// Simulate large reservations without allocating hundreds of megabytes in the fixture.
+			const list = bucket.list.bind(bucket);
+			vi.spyOn(bucket, 'list').mockImplementation(async (options) => {
+				const page = await list(options);
+				return {
+					...page,
+					objects: page.objects.map((object) =>
+						keys.has(object.key) ? { ...object, size } : object,
+					),
+				};
+			});
+			const get = bucket.get.bind(bucket);
+			let pending = 0,
+				peak = 0;
+			vi.spyOn(bucket, 'get').mockImplementation(async (key) => {
+				if (keys.has(key)) {
+					pending += size;
+					peak = Math.max(peak, pending);
+				}
+				const result = await get(key);
+				if (key.includes('/files/') && keys.has(nb().workspaceFile(key.split('/files/')[1])))
+					pending -= size;
+				return result;
+			});
+			await services.publicPublications.publish(
+				pid,
+				nid,
+				{ files: selected, version_id, expected_publication_id: null, approved_integrations: [] },
+				ACTOR,
+			);
+			expect(peak).toBe(size === 1 ? 16 : 2 * size);
+			expect(pending).toBe(0);
+		},
+	);
 	it('publishes as many files as a workspace holds, not just 50', async () => {
 		for (let index = 0; index < 120; index++)
 			await writeWorkspace(`data/thumbs/${index}.jpg`, `image ${index}`);
