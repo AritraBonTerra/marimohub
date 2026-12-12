@@ -1,3 +1,5 @@
+import { SessionService } from '../runtime/SessionService';
+import { isTerminal } from '../runtime/sessionState';
 import { decodeTime, isValid, ulid } from 'ulidx';
 import type { z } from 'zod';
 import type { Bucket } from '../../ports/bucket';
@@ -125,6 +127,7 @@ export class PublicPublicationService {
 	constructor(
 		private readonly bucket: Bucket,
 		private readonly now: () => number = Date.now,
+		private readonly sessions = new SessionService(bucket),
 	) {}
 
 	async current(
@@ -497,6 +500,9 @@ export class PublicPublicationService {
 					previous_publication_id: head?.publication_id ?? null,
 					updated_at: publication.published_at,
 				};
+				// Maintenance may reclaim an abandoned staging prefix after this deadline.
+				if (this.now() - decodeTime(publicationId) >= PUBLIC_PUBLICATION_RETENTION_MS)
+					throw drifted('The publication');
 				committing = true;
 				await cas.put(
 					nb.publicPublication,
@@ -520,13 +526,28 @@ export class PublicPublicationService {
 	/** Deletes publications other than the active and previous one once they age out. */
 	async pruneSuperseded(projectId: ProjectId, notebookId: NotebookId): Promise<number> {
 		const nb = paths.project(projectId).notebook(notebookId);
+		const cutoff = this.now() - PUBLIC_PUBLICATION_RETENTION_MS;
 		const head = await readPublicPublicationHead(this.bucket, projectId, notebookId);
 		const keep = new Set([head?.publication_id, head?.previous_publication_id]);
-		const cutoff = this.now() - PUBLIC_PUBLICATION_RETENTION_MS;
+		let checkedSessions = false;
 		let pruned = 0;
 		for (const prefix of await listAllPrefixes(this.bucket, nb.publicPublicationsPrefix)) {
 			const id = prefix.slice(nb.publicPublicationsPrefix.length).replace(/\/$/, '');
 			if (!isValid(id) || keep.has(id) || decodeTime(id) > cutoff) continue;
+			if (!checkedSessions) {
+				for (const session of await this.sessions.listByProject(projectId, notebookId)) {
+					if (
+						session.audience !== 'public' ||
+						(isTerminal(session.status) && (!session.sandbox_id || session.sandbox_reclaimed_at))
+					)
+						continue;
+					// Older sessions carry only a digest of the publication and grants.
+					if (!session.public_publication_id) return 0;
+					keep.add(session.public_publication_id);
+				}
+				checkedSessions = true;
+			}
+			if (keep.has(id)) continue;
 			await deleteByPrefix(this.bucket, prefix);
 			pruned++;
 		}

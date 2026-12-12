@@ -1157,6 +1157,7 @@ export const SessionSchema = z.looseObject({
 	 * session started. The session is retired once the notebook's state differs.
 	 */
 	public_access_state: z.string().optional(),
+	public_publication_id: ulidString().optional(),
 	/**
 	 * The immutable notebook version used to start the session. App sessions compare
 	 * it with the current head for staleness; edit sessions use it as save provenance.

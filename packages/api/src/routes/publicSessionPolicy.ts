@@ -133,6 +133,7 @@ export function publicSessionPolicy(
 				// Staged files outlive version pruning, so public sessions do not pin a version.
 				record: {
 					audience: 'public' as const,
+					public_publication_id: publication.publication_id,
 					public_access_state: publicAccessState ?? undefined,
 					source_version_id: undefined,
 					idle_timeout_ms: config.idleTimeoutMs,

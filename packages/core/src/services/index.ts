@@ -791,7 +791,10 @@ export function createServices(
 		prune: previewRecord,
 	});
 
-	const publicPublications = wrap('PublicPublicationService', new PublicPublicationService(bucket));
+	const publicPublications = wrap(
+		'PublicPublicationService',
+		new PublicPublicationService(bucket, Date.now, sessions),
+	);
 	const policy = options?.publicIntegrationMigration;
 	const migrations = wrap(
 		'MigrationService',

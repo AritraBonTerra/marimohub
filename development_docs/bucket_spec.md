@@ -1221,8 +1221,9 @@ the same list.
 Publishing copies the reviewed files under a new publication ID, verifies each copy, and
 only then moves the head by CAS. A publication is never changed after the head names it;
 republishing writes a new one. A failed copy deletes its own files and leaves the head
-unchanged. After each publish, publications other than the active and previous ones are
-deleted once their ID is an hour old. The head's publication ID is part of the notebook's
+unchanged. Publishing and notebook maintenance prune publications at least an hour
+old by ID, keeping the active and previous publications and any still held by a public
+session. A live session without a publication ID defers pruning for that notebook. The head's publication ID is part of the notebook's
 public access state, so publishing retires every public sandbox of the notebook. Notebook
 moves do not copy publications, so the destination's managers must publish again.
 
