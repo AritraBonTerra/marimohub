@@ -81,7 +81,7 @@ import {
 import type { SessionAudience } from './sessionState';
 import { sha256Hex } from '../../internal/sha256';
 import { deleteByPrefix, listAllObjects } from '../catalog/storage';
-import { ALL_APP_POOL_NAMESPACES, AppPoolStore } from './AppPoolStore';
+import { appPoolReaders, appPoolStores } from './AppPoolStore';
 import { pullSourceRootPath, sandboxWorkspaceLayout } from './workspaceLayout';
 
 export type KnownSessionStartup = Omit<NonNullable<Session['startup']>, 'phase' | 'observed'> & {
@@ -2020,9 +2020,7 @@ export class SessionService {
 	): Promise<ReadonlySet<VersionId>> {
 		const sessions = await this.listActiveByProject(projectId);
 		const pools = await Promise.all(
-			ALL_APP_POOL_NAMESPACES.map((ns) =>
-				new AppPoolStore(this.bucket, undefined, ns).read(projectId, notebookId),
-			),
+			appPoolStores(this.bucket).map((store) => store.read(projectId, notebookId)),
 		);
 		return new Set([
 			...sessions
@@ -3178,15 +3176,7 @@ export class SessionService {
 
 	async expireStale(): Promise<number> {
 		const now = Date.now();
-		const poolReaders = {
-			authenticated: new AppPoolStore(this.bucket, undefined, 'authenticated').reader(),
-			public: new AppPoolStore(this.bucket, undefined, 'public').reader(),
-			'public-integrations': new AppPoolStore(
-				this.bucket,
-				undefined,
-				'public-integrations',
-			).reader(),
-		};
+		const poolReaders = appPoolReaders(this.bucket);
 
 		// Scan + expire in bounded-parallel: reads and the per-session conditional
 		// PUTs are independent (each keyed by its own ETag), so the reaper pass no
@@ -3197,7 +3187,7 @@ export class SessionService {
 			if (isTerminal(session.status)) return { expired: 0, live: 0 };
 			// Pool reconciliation owns idle and startup expiry for managed apps.
 			if (sessionMode(session) === 'app' && session.status !== 'terminating') {
-				const pool = await poolReaders[sessionAppPoolNamespace(session)](
+				const pool = await poolReaders.get(sessionAppPoolNamespace(session))!(
 					session.project_id,
 					session.notebook_id,
 				);

@@ -72,7 +72,7 @@ import type { CatalogService } from '../catalog/CatalogService';
 import { projectedRole, accessProjection } from '../catalog/snapshotCache';
 import { mutateObject, mutateObjectWithOutcome, withCasRetry } from '../catalog/cas';
 import { deleteByPrefix, listAllKeys, listAllPrefixes } from '../catalog/storage';
-import { AppPoolStore } from '../runtime/AppPoolStore';
+import { appPoolStores } from '../runtime/AppPoolStore';
 import { loadProjectCatalogPatch, projectCatalogPatch } from './catalogProjection';
 import { DeepLinkService } from './DeepLinkService';
 import { createListFilter, tagsMatchFilters } from './listFilters';
@@ -1109,9 +1109,7 @@ export class ProjectService {
 				),
 			].filter(NotebookId.is),
 		);
-		const stores = (['authenticated', 'public', 'public-integrations'] as const).map(
-			(namespace) => new AppPoolStore(this.bucket, this.metrics, namespace),
-		);
+		const stores = appPoolStores(this.bucket, this.metrics);
 		await mapWithConcurrency([...notebookIds], BUCKET_SCAN_CONCURRENCY, async (notebookId) => {
 			for (const store of stores) await store.retireForDeletion(projectId, notebookId);
 		});

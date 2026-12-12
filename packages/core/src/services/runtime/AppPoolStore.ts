@@ -30,6 +30,14 @@ export const ALL_APP_POOL_NAMESPACES: readonly AppPoolNamespace[] = [
 	...PUBLIC_APP_POOL_NAMESPACES,
 ];
 
+export function appPoolStores(bucket: Bucket, metrics?: Metrics) {
+	return ALL_APP_POOL_NAMESPACES.map((namespace) => new AppPoolStore(bucket, metrics, namespace));
+}
+
+export function appPoolReaders(bucket: Bucket) {
+	return new Map(appPoolStores(bucket).map((store) => [store.namespace, store.reader()]));
+}
+
 function appPoolKey(
 	namespace: AppPoolNamespace,
 	projectId: ProjectId,

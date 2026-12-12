@@ -123,7 +123,7 @@ import type { ListFilters } from './listFilters';
 import { NotebookWorkspaceService } from './NotebookWorkspaceService';
 import { DeepLinkService } from './DeepLinkService';
 import { SessionService } from '../runtime/SessionService';
-import { AppPoolStore } from '../runtime/AppPoolStore';
+import { appPoolStores, AppPoolStore } from '../runtime/AppPoolStore';
 import { JobRunService } from '../jobs/JobRunService';
 import { nextIsoTimestamp } from '../../utcDate';
 import { decodeUtf8PreservingBom } from '../../text';
@@ -1631,11 +1631,8 @@ export class NotebookService {
 		);
 
 		await new WorkingBranchStore(this.bucket).retire(projectId, notebookId);
-		for (const namespace of ['authenticated', 'public', 'public-integrations'] as const) {
-			await new AppPoolStore(this.bucket, this.metrics, namespace).retireForDeletion(
-				projectId,
-				notebookId,
-			);
+		for (const store of appPoolStores(this.bucket, this.metrics)) {
+			await store.retireForDeletion(projectId, notebookId);
 		}
 		await this.thumbnails.retire(projectId, notebookId);
 
@@ -1966,11 +1963,8 @@ export class NotebookService {
 			);
 		}
 		await new WorkingBranchStore(this.bucket).retire(projectId, notebookId);
-		for (const namespace of ['authenticated', 'public', 'public-integrations'] as const) {
-			await new AppPoolStore(this.bucket, this.metrics, namespace).retireForDeletion(
-				projectId,
-				notebookId,
-			);
+		for (const store of appPoolStores(this.bucket, this.metrics)) {
+			await store.retireForDeletion(projectId, notebookId);
 		}
 
 		await this.deepLinks.releaseNotebook(projectId, notebookId);
