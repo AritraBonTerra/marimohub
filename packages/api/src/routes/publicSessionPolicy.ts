@@ -62,6 +62,7 @@ export function publicSessionPolicy(
 		},
 		grants: { role: 'app-user', appReadOnly: true, attach: true, stop: false, surface: false },
 		sandbox: {
+			publicationFiles: publication.files,
 			deploymentSecrets: false,
 			maxLifetimeMs,
 			sessionIdleTimeoutMs: config.idleTimeoutMs,

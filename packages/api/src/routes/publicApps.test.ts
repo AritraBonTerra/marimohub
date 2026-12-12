@@ -2407,6 +2407,32 @@ describe('Public launches', () => {
 		};
 	}
 
+	it('launches an original publication without integration approvals', async () => {
+		const t = await setup();
+		const head = await readHead(t);
+		const key = t.nb.publicPublicationRecord(head.publication_id).manifest;
+		const { approved_integrations: _approved, ...original } = PublicPublicationManifestSchema.parse(
+			JSON.parse(await (await t.bucket.get(key))!.text()),
+		);
+		await t.bucket.put(key, JSON.stringify(original));
+		expect((await t.visit()).files.get('data/approved.csv')).toBe('approved\n');
+	});
+
+	it('rejects a same-size staged replacement before launching the public app', async () => {
+		const t = await setup();
+		const head = await readHead(t);
+		await t.bucket.put(
+			t.nb.publicPublicationRecord(head.publication_id).file('data/approved.csv'),
+			'tampered\n',
+		);
+		const response = await t.client.app.request('/api/public/v1/visits', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ slug: 'dash' }),
+		});
+		expect(response.status).toBe(503);
+		expect(await t.live()).toEqual([]);
+	});
 	it('restores only the publication: approved files, no unselected, hidden, or Git files', async () => {
 		const t = await setup();
 		const { status, files } = await t.visit();

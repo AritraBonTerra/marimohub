@@ -408,6 +408,7 @@ export interface ProvisionOptions {
 	 * The default is the original local workspace of a notebook that has never moved.
 	 */
 	workspacePrefix?: string;
+	publicationFiles?: WorkspaceRestoreOptions['publicationFiles'];
 	/** Overrides workspace files. Object restores include these files in the first batch. */
 	workspaceOverlay?: WorkspaceOverlay;
 	workspaceRemovePaths?: readonly string[];
@@ -656,6 +657,7 @@ async function withSandboxSpan<T>(
 }
 
 export interface WorkspaceLoadContext {
+	publicationFiles?: WorkspaceRestoreOptions['publicationFiles'];
 	defaultFiles?: WorkspaceRestoreOptions['defaultFiles'];
 	writeFiles?: SandboxInstance['writeFiles'];
 	workspaceLimits?: WorkspaceLimits;
@@ -707,6 +709,7 @@ class CopyWorkspaceLoadStrategy implements WorkspaceLoadStrategy {
 		waitUntilReady,
 		prefetchBudget,
 		overlay,
+		publicationFiles,
 		workspaceLimits,
 		writeFiles,
 	}: WorkspaceLoadContext): Promise<WorkspaceLoadResult> {
@@ -719,6 +722,7 @@ class CopyWorkspaceLoadStrategy implements WorkspaceLoadStrategy {
 		try {
 			const stats = await restoreWorkspace(sandbox, bucketHandle, workspacePrefix, mountPath, {
 				defaultFiles,
+				publicationFiles,
 				limits: workspaceLimits,
 				writeFiles,
 				// Capture treats absent files as deletions, so a session must restore every file.
@@ -1583,6 +1587,7 @@ export class SandboxProvisioner {
 				: this.workspaceLoadStrategies.mountOrCopy;
 		if (!strategy.supportsPrefetch) await waitUntilReady();
 		const load = strategy.load({
+			publicationFiles: options.publicationFiles,
 			defaultFiles: options.restoreFilesystemSnapshotId
 				? undefined
 				: [{ path: 'pyproject.toml', content: new TextEncoder().encode(EMPTY_PYPROJECT) }],

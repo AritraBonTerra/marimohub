@@ -74,6 +74,7 @@ it.each([false, true])('isolates every public launch (integrated: %s)', async (i
 		},
 		grants: { role: 'app-user', appReadOnly: true, attach: true, stop: false, surface: false },
 		sandbox: {
+			publicationFiles: publication.files,
 			deploymentSecrets: false,
 			maxLifetimeMs: config.maxLifetimeMs + 120000,
 			sessionIdleTimeoutMs: config.idleTimeoutMs,
