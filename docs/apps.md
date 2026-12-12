@@ -230,8 +230,10 @@ Key isolation guarantees:
   sandbox stops. On Modal, the provider stops the sandbox 2 minutes
   after `MARIMOHUB_PUBLIC_APPS_MAX_LIFETIME_SECONDS` (30 minutes by default) even
   if the hub is down, and the sandbox gets none of
-  `MARIMOHUB_COMPUTE_MODAL_SECRETS`. Other compute backends rely on the hub to
-  enforce the lifetime. New visitors do not join a sandbox in its last 5 minutes
+  `MARIMOHUB_COMPUTE_MODAL_SECRETS`. Public links require a compute backend with
+  public app isolation (currently Modal). The hub refuses to start if public links
+  are enabled with an unsupported backend. New visitors do not join a
+  sandbox in its last 5 minutes
   (or the last half of a lifetime under 10 minutes); they get another sandbox
   when capacity allows. The per-version limit excludes these aging sandboxes,
   but both the original and its replacement count toward the deployment cap.

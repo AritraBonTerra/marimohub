@@ -1846,7 +1846,7 @@ export const CONFIG_SPEC: ConfigGroup[] = [
 						id: 'MARIMOHUB_PUBLIC_APP_LINKS',
 						name: 'Public app links',
 						description:
-							'Allow project managers to opt individual `/app/<slug>` links into unauthenticated public access (`off` | `on`). Public apps run in dedicated isolated pools and require `subdomain` sandbox exposure.',
+							'Allow project managers to opt individual `/app/<slug>` links into unauthenticated public access (`off` | `on`). Public apps run in dedicated isolated pools and require `subdomain` sandbox exposure. The hub refuses to start with public links enabled unless the compute backend supports public app isolation (currently Modal).',
 						default: 'off',
 					},
 					{
