@@ -517,7 +517,7 @@ Server-wide settings; no backend selector.
 | `MARIMOHUB_PUBLIC_APPS_COLD_STARTS_PER_CLIENT_PER_MINUTE` | New sandbox reservations per client in a rolling minute. Reuse is free. Four allows a burst up to the default client cap while bounding repeated teardown and restart. | — | `4` | — |
 | `MARIMOHUB_PUBLIC_APPS_MAX_CONCURRENT_STARTS` | In-flight public visit starts per hub, including reuse and kernel probes. Room for one full 25-viewer sandbox plus seven other starts. | — | `32` | — |
 | `MARIMOHUB_PUBLIC_APPS_INITIAL_LEASE_SECONDS` | Unconfirmed visit lifetime (45–120 seconds). Allows two 30-second heartbeat intervals. A heartbeat or running poll extends the visit to four minutes. | — | `60` | — |
-| `MARIMOHUB_PUBLIC_APPS_MAX_SESSIONS_PER_VERSION` | Maximum concurrent public sandboxes per notebook version (must be >= 1). | — | `2` | — |
+| `MARIMOHUB_PUBLIC_APPS_MAX_SESSIONS_PER_VERSION` | Maximum public sandboxes accepting new visits per notebook version (must be >= 1). Sandboxes past their admission window still count toward the deployment cap. | — | `2` | — |
 | `MARIMOHUB_PUBLIC_APPS_MAX_VISITS_PER_SESSION` | Maximum concurrent public browser visits per public sandbox (must be >= 1). | — | `25` | — |
 | `MARIMOHUB_PUBLIC_APPS_IDLE_TIMEOUT_SECONDS` | Idle timeout for empty public app sandboxes. | — | `300` | — |
 | `MARIMOHUB_PUBLIC_APPS_MAX_LIFETIME_SECONDS` | Non-extendable hard lifetime ceiling for public app sandboxes. The Modal adapter also makes Modal stop the sandbox 2 minutes after this, at most 24 hours after creation. Other compute backends rely on the hub alone. | — | `1800` | — |

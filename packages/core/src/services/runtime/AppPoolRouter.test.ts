@@ -51,7 +51,7 @@ describe('pure app routing', () => {
 		expect(APP_RECONNECT_GRACE_MS).toBeLessThan(APP_USER_LEASE_MS);
 	});
 
-	it('counts a live member against capacity after its admission window closes', () => {
+	it('allows a replacement when the last available member reaches its admission window', () => {
 		const expiring = member({ created_at: now - 1_000 });
 		const pool = emptyAppPool();
 		pool.members = [expiring];
@@ -72,7 +72,7 @@ describe('pure app routing', () => {
 			kind: 'reuse',
 			member: { session_id: expiring.session_id },
 		});
-		expect(route(1_000)).toEqual({ kind: 'busy' });
+		expect(route(1_000)).toMatchObject({ kind: 'reserve' });
 	});
 
 	it('packs the fullest ready member before an emptier older member', () => {

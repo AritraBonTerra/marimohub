@@ -1908,7 +1908,8 @@ export const CONFIG_SPEC: ConfigGroup[] = [
 					{
 						id: 'MARIMOHUB_PUBLIC_APPS_MAX_SESSIONS_PER_VERSION',
 						name: 'Max public app sessions per version',
-						description: 'Maximum concurrent public sandboxes per notebook version (must be >= 1).',
+						description:
+							'Maximum public sandboxes accepting new visits per notebook version (must be >= 1). Sandboxes past their admission window still count toward the deployment cap.',
 						default: '2',
 					},
 					{

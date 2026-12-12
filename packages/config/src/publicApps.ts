@@ -116,7 +116,7 @@ export function parsePublicAppsConfig(
 				DEFAULT_MAX_SESSIONS_PER_VERSION,
 			),
 			idleMs: idleTimeoutMs,
-			// Visitors arriving in a sandbox's last minutes start a fresh one instead.
+			// Replacements may overlap aging sandboxes within the deployment cap.
 			admissionWindowMs: maxLifetimeMs - Math.min(ADMISSION_MARGIN_MS, maxLifetimeMs / 2),
 		},
 		idleTimeoutMs,

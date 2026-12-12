@@ -13,7 +13,7 @@ export interface AppPoolPolicy {
 	heartbeatBatchMs?: number;
 	/**
 	 * New visits join a member only this long after it was created, so nobody arrives just before a
-	 * fixed lifetime ends it. It still counts toward the cap until retirement.
+	 * fixed lifetime ends it. Only eligible members count toward the per-version limit.
 	 */
 	admissionWindowMs?: number;
 }
@@ -219,7 +219,7 @@ export function routeApp(
 	let member = available[0];
 	const kind = member ? 'reuse' : 'reserve';
 	if (!member) {
-		if (!hasSessionCapacity(policy, current)) {
+		if (!hasSessionCapacity(policy, eligible)) {
 			return { pool: next, decision: { kind: 'busy' } };
 		}
 		member = structuredClone(input.reservation);
