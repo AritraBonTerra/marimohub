@@ -95,7 +95,9 @@ describe('Public app links', () => {
 			await bucket.put(paths.deepLink(next.slug), JSON.stringify(next));
 			if (firstRead === 'visit') await openVisit(client, next.slug);
 			if (firstRead === 'grantless')
-				expect(await services.deepLinks.publicAccessState(project.id, notebook.id)).not.toBeNull();
+				expect(
+					(await services.deepLinks.publicAccessSnapshot(project.id, notebook.id))?.links,
+				).toEqual([next]);
 			expect(await services.deepLinks.list(old.target)).toEqual([next]);
 			expect(
 				(await services.deepLinks.publicAccessSnapshot(project.id, notebook.id))?.links,
