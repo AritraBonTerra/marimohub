@@ -1921,19 +1921,33 @@ describe('Publication integration approval', () => {
 		},
 	);
 
-	it('skips project scans after the approval migration', async () => {
+	async function idleLegacyLink() {
 		const t = await setup();
-		const { migrations, publicPublications } = t.client.deps.services;
-		vi.spyOn(migrations, 'isComplete').mockImplementation(
-			(id) => id === 'public-integration-approvals-v1',
+		const { bucket, services, pid, nid } = t;
+		const link = await services.deepLinks.resolvePublic('demo');
+		await bucket.put(
+			paths.deepLink('demo'),
+			JSON.stringify({ ...link, access: { ...link.access, allow_project_integrations: true } }),
 		);
-		const bind = vi.spyOn(publicPublications, 'bindProject');
+		const publication = await services.publicPublications.current(pid, nid);
+		await bucket.put(
+			paths.project(pid).notebook(nid).publicPublicationRecord(publication!.publication_id)
+				.manifest,
+			JSON.stringify({ ...publication, approved_integrations: undefined }),
+		);
+		expect(await t.live()).toEqual([]);
+		return t;
+	}
+
+	it('fences rotation of an idle legacy link after migration', async () => {
+		const t = await idleLegacyLink();
+		vi.spyOn(t.client.deps.services.migrations, 'isComplete').mockReturnValue(true);
 		await expectOk(
 			await t.client.request('PATCH', `/projects/${t.pid}/integrations/${t.original.id}`, {
-				enabled: false,
+				config: { script: 'echo rotated' },
 			}),
 		);
-		expect(bind).not.toHaveBeenCalled();
+		expect((await t.start()).status).toBe(503);
 	});
 
 	it('allows integration changes when a concurrent publication replaces a legacy head', async () => {
@@ -1949,66 +1963,66 @@ describe('Publication integration approval', () => {
 		);
 	});
 
-	it.each(['migration', 'create', 'rollback create', 'rollback enable', 'rollback reconcile'])(
-		'freezes idle legacy links before an addition via %s',
-		async (via) => {
-			const t = await setup();
-			const { bucket, services, pid, nid } = t;
-			const link = await services.deepLinks.resolvePublic('demo');
-			await bucket.put(
-				paths.deepLink('demo'),
-				JSON.stringify({ ...link, access: { ...link.access, allow_project_integrations: true } }),
-			);
-			const publication = await services.publicPublications.current(pid, nid);
-			await bucket.put(
-				paths.project(pid).notebook(nid).publicPublicationRecord(publication!.publication_id)
-					.manifest,
-				JSON.stringify({ ...publication, approved_integrations: undefined }),
-			);
-			expect(await t.live()).toEqual([]);
-			if (via.startsWith('rollback')) {
-				vi.spyOn(t.client.deps.services.migrations, 'isComplete').mockReturnValue(true);
-			}
-			if (via === 'rollback enable' || via === 'rollback reconcile') {
-				const later = await t.add();
-				const disabled = await t.integrations.update(pid, later.id, { enabled: false }, ACTOR);
-				const path = `/projects/${pid}/integrations`;
-				const response =
-					via === 'rollback enable'
-						? await t.client.request('PATCH', `${path}/${later.id}`, { enabled: true })
-						: await t.client.request('POST', `${path}/reconcile/apply`, {
-								desired: {
-									mode: 'upsert',
-									kind: later.kind,
-									name: later.name,
-									config: { script: 'echo later' },
-								},
-								expected: { state: 'existing', id: later.id, revision: disabled.updated_at },
-							});
-				expect(response.status).toBe(200);
-			} else if (via === 'migration') {
-				const { migrations } = createServices(bucket, undefined, {
-					publicIntegrationMigration: { enabled: true, integrations: t.integrations },
-				});
-				for (let i = 0; i < 10 && !migrations.isComplete('public-integration-approvals-v1'); i++)
-					await migrations.tick();
-				expect(migrations.isComplete('public-integration-approvals-v1')).toBe(true);
-				await t.add();
-			} else {
-				expect(
-					(
-						await t.client.request('POST', `/projects/${pid}/integrations`, {
-							kind: 'startup_script',
-							name: 'later',
-							config: { script: 'echo later' },
-						})
-					).status,
-				).toBe(201);
-			}
-			await openVisit(t.client, 'demo');
-			expect((await t.live())[0].integrations?.map((pin) => pin.id)).toEqual([t.original.id]);
-		},
-	);
+	it.each([
+		'migration',
+		'create',
+		'copy',
+		'rollback create',
+		'rollback copy',
+		'rollback enable',
+		'rollback reconcile',
+	])('freezes idle legacy links before an addition via %s', async (via) => {
+		const t = await idleLegacyLink();
+		const { bucket, pid } = t;
+		if (via.startsWith('rollback')) {
+			vi.spyOn(t.client.deps.services.migrations, 'isComplete').mockReturnValue(true);
+		}
+		if (via === 'rollback enable' || via === 'rollback reconcile') {
+			const later = await t.add();
+			const disabled = await t.integrations.update(pid, later.id, { enabled: false }, ACTOR);
+			const path = `/projects/${pid}/integrations`;
+			const response =
+				via === 'rollback enable'
+					? await t.client.request('PATCH', `${path}/${later.id}`, { enabled: true })
+					: await t.client.request('POST', `${path}/reconcile/apply`, {
+							desired: {
+								mode: 'upsert',
+								kind: later.kind,
+								name: later.name,
+								config: { script: 'echo later' },
+							},
+							expected: { state: 'existing', id: later.id, revision: disabled.updated_at },
+						});
+			expect(response.status).toBe(200);
+		} else if (via === 'copy' || via === 'rollback copy') {
+			const response = await t.client.request('POST', `/projects/${pid}/integrations/copy`, {
+				source_project_id: pid,
+				source_integration_id: t.original.id,
+				name: 'copied',
+			});
+			expect(response.status).toBe(201);
+		} else if (via === 'migration') {
+			const { migrations } = createServices(bucket, undefined, {
+				publicIntegrationMigration: { enabled: true, integrations: t.integrations },
+			});
+			for (let i = 0; i < 10 && !migrations.isComplete('public-integration-approvals-v1'); i++)
+				await migrations.tick();
+			expect(migrations.isComplete('public-integration-approvals-v1')).toBe(true);
+			await t.add();
+		} else {
+			expect(
+				(
+					await t.client.request('POST', `/projects/${pid}/integrations`, {
+						kind: 'startup_script',
+						name: 'later',
+						config: { script: 'echo later' },
+					})
+				).status,
+			).toBe(201);
+		}
+		await openVisit(t.client, 'demo');
+		expect((await t.live())[0].integrations?.map((pin) => pin.id)).toEqual([t.original.id]);
+	});
 
 	it('checks converted approvals without listing integrations or rewriting the head', async () => {
 		const t = await legacyRecords();

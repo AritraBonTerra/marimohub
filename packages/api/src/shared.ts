@@ -731,13 +731,6 @@ function bindPublicApp(deps: ApiDeps, pid: ProjectId, nid: NotebookId) {
 	);
 }
 
-// Capture the old revision before a rotation replaces it or a deletion removes it.
-export async function bindLivePublicApps(deps: ApiDeps, pid: ProjectId) {
-	await mapWithConcurrency(await livePublicNotebooks(deps, pid), BUCKET_SCAN_CONCURRENCY, (nid) =>
-		bindPublicApp(deps, pid, nid),
-	);
-}
-
 /**
  * Retire the public sandboxes of a notebook (or whole project) that its current
  * public access does not cover, without disrupting authenticated member sessions.

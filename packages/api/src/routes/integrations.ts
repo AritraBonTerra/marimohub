@@ -22,7 +22,6 @@ import type {
 	TestIntegrationRequest,
 } from '@marimo-hub/core';
 import {
-	bindLivePublicApps,
 	retirePublicApps,
 	assertProjectActionOn,
 	assertProjectRole,
@@ -733,11 +732,7 @@ const applyReconciliation = createRoute({
 	},
 });
 
-async function bindLegacyLinks(deps: ApiDeps, pid: ProjectId, canAdd: boolean) {
-	// Rollbacks can leave idle legacy links that must be frozen before any addition.
-	if (!canAdd && deps.services.migrations.isComplete('public-integration-approvals-v1')) {
-		return bindLivePublicApps(deps, pid);
-	}
+async function bindLegacyLinks(deps: ApiDeps, pid: ProjectId) {
 	await deps.services.publicPublications.bindProject(
 		pid,
 		deps.services.deepLinks,
@@ -767,7 +762,7 @@ app.openapi(applyReconciliation, async (c) => {
 	await assertProjectRole(deps.services.projects, pid, user, 'integration.manage', deps);
 	assertReconcileBudget(user.id);
 	const { desired, expected } = c.req.valid('json');
-	await bindLegacyLinks(deps, pid, expected.state === 'absent' || desired.enabled !== false);
+	await bindLegacyLinks(deps, pid);
 	const data = await requireIntegrations(deps).applyReconciliation(
 		pid,
 		reconcileInput(desired),
@@ -825,7 +820,7 @@ app.openapi(createIntegration, async (c) => {
 	const integrations = requireIntegrations(deps);
 	await assertProjectRole(deps.services.projects, pid, user, 'integration.manage', deps);
 	const body = c.req.valid('json');
-	await bindLegacyLinks(deps, pid, true);
+	await bindLegacyLinks(deps, pid);
 	const detail = await integrations.create(pid, body, user.id);
 	// Audit trail (kind/name only — never config). Best-effort; never fail the write.
 	await appendAudit(
@@ -873,7 +868,7 @@ app.openapi(updateIntegration, async (c) => {
 	const integrations = requireIntegrations(deps);
 	await assertProjectRole(deps.services.projects, pid, user, 'integration.manage', deps);
 	const body = c.req.valid('json');
-	await bindLegacyLinks(deps, pid, body.enabled === true);
+	await bindLegacyLinks(deps, pid);
 	const detail = await integrations.update(pid, iid, body, user.id, ifMatchToken(c));
 	await retirePublicApps(deps, pid, undefined, iid);
 	c.header('ETag', etagFor(detail.updated_at));
@@ -905,7 +900,7 @@ app.openapi(deleteIntegration, async (c) => {
 	await assertProjectRole(deps.services.projects, pid, user, 'integration.manage', deps);
 	// A no-op delete (already gone, or an id from the org tier) still succeeds
 	// but must not fabricate an audit-trail deletion.
-	await bindLegacyLinks(deps, pid, false);
+	await bindLegacyLinks(deps, pid);
 	const deleted = await integrations.delete(pid, iid, ifMatchToken(c));
 	if (deleted) {
 		await retirePublicApps(deps, pid, undefined, iid);
@@ -993,6 +988,7 @@ app.openapi(copyIntegration, async (c) => {
 		deps,
 	);
 	await assertProjectActionOn(source, user, 'integration.manage', deps);
+	await bindLegacyLinks(deps, pid);
 	const detail = await integrations.copy(
 		body.source_project_id,
 		body.source_integration_id,
