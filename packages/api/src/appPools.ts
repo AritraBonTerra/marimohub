@@ -468,5 +468,5 @@ async function sweepPublicAppPools(
 		inert.etags = next;
 		if (deps.publicApps) deps.metrics?.gauge('public_app_pool.visits', visits);
 	}
-	if (deps.publicApps) await admissions.reap();
+	if (deps.publicApps) await admissions.reap(deps.publicApps.maxLifetimeMs);
 }

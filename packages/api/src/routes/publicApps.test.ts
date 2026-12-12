@@ -17,6 +17,8 @@ import {
 	PublicPublicationHeadSchema,
 	NotebookMetaSchema,
 	SessionId,
+	createSessionId,
+	createNotebookId,
 	sessionAppPoolNamespace,
 	sessionAudience,
 	SubdomainExposure,
@@ -1071,6 +1073,62 @@ describe('Public access changes', () => {
 		expect(await t.heartbeat(b.visit_token)).toBe(200);
 
 		expect(await t.heartbeat(c.visit_token)).toBe(200);
+	});
+
+	it.each(['join', 'reserve', 'sweep'])(
+		'adopts a rollback sandbox with an existing admission record on %s',
+		async (action) => {
+			const t = await setup({
+				deps: {
+					publicApps: makePublicConfig({
+						allowProjectIntegrations: true,
+						maxConcurrentSessions: 1,
+					}),
+				},
+			});
+			await openVisit(t.client, 'one');
+			const [session] = await t.live();
+			const key = paths.publicAppAdmissions;
+			await t.bucket.put(key, JSON.stringify({ schema_version: 1, leases: [], starts: [] }));
+			if (action === 'join') await openVisit(t.client, 'one');
+			if (action === 'sweep') await sweepAppPools(t.client.deps);
+			if (action === 'reserve') {
+				const response = await t.client.app.request('/api/public/v1/visits', {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ slug: 'two' }),
+				});
+				expect(response.status).toBe(429);
+			}
+			expect(JSON.parse(await (await t.bucket.get(key))!.text())).toMatchObject({
+				leases: [{ session_id: session.session_id }],
+			});
+			expect(await t.live()).toHaveLength(1);
+		},
+	);
+
+	it('sweeps missing and terminal sessions before their leases expire', async () => {
+		const t = await setup();
+		await openVisit(t.client, 'one');
+		const [session] = await t.live();
+		const key = paths.publicAppAdmissions;
+		const record = JSON.parse(await (await t.bucket.get(key))!.text());
+		await expectOk(await t.setAccess('one', { mode: 'inherit' }));
+		record.leases.push({ ...record.leases[0], session_id: createSessionId() });
+		await t.bucket.put(key, JSON.stringify(record));
+		await sweepAppPools(t.client.deps);
+		expect((await t.services.sessions.getSession(t.project.id, session.session_id)).status).toBe(
+			'terminated',
+		);
+		expect(JSON.parse(await (await t.bucket.get(key))!.text()).leases).toEqual([]);
+	});
+
+	it('skips a corrupt unrelated public pool on first admission', async () => {
+		const t = await setup();
+		await t.bucket.put(paths.publicAppPool(t.project.id, createNotebookId(), 'default'), '{}');
+		await openVisit(t.client, 'one');
+		expect(await t.live()).toHaveLength(1);
+		expect(await t.bucket.get(paths.publicAppAdmissions)).not.toBeNull();
 	});
 
 	it('accepts old tokens and four-minute pool leases without an admission record and adopts the live sandbox', async () => {

@@ -925,7 +925,11 @@ export {
 	AppPoolStore,
 	PUBLIC_APP_POOL_NAMESPACES,
 } from './runtime/AppPoolStore';
-export { PublicAdmissionStore, type PublicAdmissionLimits } from './runtime/PublicAdmissionStore';
+export {
+	PUBLIC_SANDBOX_GRACE_MS,
+	PublicAdmissionStore,
+	type PublicAdmissionLimits,
+} from './runtime/PublicAdmissionStore';
 export {
 	routeApp,
 	routeAppRetirement,

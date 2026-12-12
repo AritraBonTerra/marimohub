@@ -9365,8 +9365,6 @@ components:
                 type: array
                 items:
                   type: string
-              last_join:
-                type: string
             required:
               - session_id
               - project_id

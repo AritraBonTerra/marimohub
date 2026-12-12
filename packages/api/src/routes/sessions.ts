@@ -44,6 +44,7 @@ import {
 	previewAvailable,
 	AppPoolService,
 	PublicAdmissionStore,
+	PUBLIC_SANDBOX_GRACE_MS,
 	AppAssignmentExpiredError,
 	isPublicDeepLink,
 	publicAppSessionOwner,
@@ -1520,9 +1521,6 @@ export type SessionCreateResult = z.infer<typeof SessionCreateResponseSchema>;
 
 const EDITOR_STOP_WAIT_MS = 10_000;
 
-/** Lets the hub retire a public sandbox before the provider stops it. */
-const PUBLIC_SANDBOX_GRACE_MS = Millis.minutes(2);
-
 export interface PublicSessionAccess {
 	clientHash: string;
 	slug: string;
@@ -2294,8 +2292,6 @@ async function startNotebookSessionOnce(
 		replacementTarget = target;
 	}
 	const publicAdmissions = new PublicAdmissionStore(deps.bucket);
-	if (publicAccess)
-		await publicAdmissions.initialize(publicAccess.config.maxLifetimeMs + PUBLIC_SANDBOX_GRACE_MS);
 	const admissionInput = {
 		clientHash: publicAccess?.clientHash,
 		projectId: pid,

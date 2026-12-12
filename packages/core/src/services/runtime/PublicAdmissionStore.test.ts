@@ -1,11 +1,12 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { MemoryBucket } from '../../testing/MemoryBucket';
 import { createSessionId, createNotebookId, createProjectId } from '../../ids';
 import { paths } from '../../paths';
-import { ResourceExhaustedError } from '../../errors';
+import { ResourceExhaustedError, PreconditionFailedError, UnavailableError } from '../../errors';
 import { PublicAdmissionStore, PublicAdmissionsSchema } from './PublicAdmissionStore';
 
 const limits = {
+	maxLifetimeMs: 1_800_000,
 	maxConcurrentSessions: 10,
 	maxSessionsPerClient: 4,
 	maxSessionsPerClientPerNotebook: 2,
@@ -27,7 +28,7 @@ describe('PublicAdmissionStore', () => {
 	it('admits exactly the deployment cap across racing replicas and counts the final five minutes', async () => {
 		const bucket = new MemoryBucket();
 		let now = 0;
-		const store = () => new PublicAdmissionStore(bucket, () => now);
+		const store = () => new PublicAdmissionStore(new Proxy(bucket, {}), () => now);
 		const results = await Promise.allSettled(
 			Array.from({ length: 16 }, (_, i) => store().reserve(lease(), String(i), limits)),
 		);
@@ -38,7 +39,7 @@ describe('PublicAdmissionStore', () => {
 			store().reserve({ ...lease(), expires_at: 3_600_000 }, 'another', limits),
 		).rejects.toThrow(ResourceExhaustedError);
 		now++;
-		await store().reap();
+		await store().reap(limits.maxLifetimeMs);
 		expect(await read(bucket)).toMatchObject({ leases: [], starts: [] });
 	});
 	it('keeps a rolling cold-start budget across idempotent releases and repeated joins', async () => {
@@ -71,5 +72,43 @@ describe('PublicAdmissionStore', () => {
 		await store.reserve(other, 'b', policy);
 		await expect(store.join(other.session_id, 'a', policy)).rejects.toThrow(ResourceExhaustedError);
 		await expect(store.reserve(lease(), 'a', policy)).rejects.toThrow(ResourceExhaustedError);
+	});
+
+	it('batches 32 remote joins across request stores and skips unchanged joins', async () => {
+		const bucket = new MemoryBucket();
+		const store = () => new PublicAdmissionStore(bucket, () => 0);
+		const first = lease();
+		await store().reserve(first, 'starter', limits);
+		const get = bucket.get.bind(bucket);
+		const put = bucket.put.bind(bucket);
+		vi.spyOn(bucket, 'get').mockImplementation(async (...args) => {
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			return get(...args);
+		});
+		const writes = vi.spyOn(bucket, 'put').mockImplementation(async (...args) => {
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			return put(...args);
+		});
+		const viewers = Array.from({ length: 32 }, (_, i) => String(i));
+		const join = () =>
+			Promise.all(viewers.map((client) => store().join(first.session_id, client, limits)));
+		await join();
+		expect((await read(bucket)).leases[0].clients).toEqual(viewers);
+		await join();
+		expect(writes).toHaveBeenCalledOnce();
+	});
+	it('reports exhausted conditional writes as retryable', async () => {
+		const bucket = new MemoryBucket();
+		vi.spyOn(bucket, 'put').mockRejectedValue(new PreconditionFailedError());
+		vi.useFakeTimers();
+		try {
+			const failure = expect(
+				new PublicAdmissionStore(bucket, () => 0).reserve(lease(), 'starter', limits),
+			).rejects.toThrow(UnavailableError);
+			await vi.runAllTimersAsync();
+			await failure;
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });
