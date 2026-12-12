@@ -48,6 +48,7 @@ import {
 	MAX_CONCURRENT_WAITERS,
 	publicAppLimits,
 } from './publicAppLimits';
+import { PublicIntegrationsUnavailableError } from '../publicAccess';
 import { authorizeProxyRequest } from '../sandboxProxy';
 import { makeFakeSnapshotCompute } from '../testing/snapshotCompute';
 import { sweepAppPools } from '../appPools';
@@ -494,6 +495,14 @@ describe('Public app links', () => {
 		expect(await authorizeProxyRequest(request(), client.deps)).toMatchObject({
 			kind: 'reject',
 			status: 503,
+		});
+
+		vi.spyOn(client.deps.services.publicPublications, 'bindIntegrations').mockRejectedValueOnce(
+			new PublicIntegrationsUnavailableError(),
+		);
+		expect(await authorizeProxyRequest(request(), client.deps)).toMatchObject({
+			kind: 'reject',
+			status: 410,
 		});
 
 		// The hub stops after committing the change, before teardown reaches the sandbox.
@@ -1850,22 +1859,93 @@ describe('Publication integration approval', () => {
 		},
 	);
 
-	it('latches only unconverted consent and keeps the plain visit alive', async () => {
-		const t = await legacyRecords();
-		t.publicApps.allowProjectIntegrations = false;
-		const info = await t.client.app.request('/api/public/v1/apps/demo');
-		expect(info.status).toBe(503);
-		expect(await info.text()).toContain('review the published integrations');
-		await sweepAppPools(t.client.deps);
-		expect((await t.heartbeat(t.plain.visit_token)).status).toBe(200);
-		t.publicApps.allowProjectIntegrations = true;
-		expect((await t.start()).status).toBe(503);
-		await openVisit(t.client, 'plain');
-		const preview = await expectOk(
-			await t.client.request('GET', `${t.base}/publish-preview`),
-			'deep-links.publishPreview',
+	it.each(['migration', 'lazy read'])(
+		'converts with the gate off via %s and restores only the snapshot',
+		async (via) => {
+			const t = await legacyRecords();
+			t.publicApps.allowProjectIntegrations = false;
+			if (via === 'migration') {
+				const { migrations } = createServices(t.bucket, undefined, {
+					publicIntegrationMigration: { enabled: false, integrations: t.integrations },
+				});
+				for (let i = 0; i < 10 && !migrations.isComplete('public-integration-approvals-v1'); i++)
+					await migrations.tick();
+				expect(migrations.isComplete('public-integration-approvals-v1')).toBe(true);
+				await t.add();
+			}
+			const info = await t.client.app.request('/api/public/v1/apps/demo');
+			expect(info.status).toBe(503);
+			expect(await info.text()).toContain('review the published integrations');
+			await sweepAppPools(t.client.deps);
+			expect((await t.heartbeat(t.plain.visit_token)).status).toBe(200);
+			if (via === 'lazy read') await t.add();
+			t.publicApps.allowProjectIntegrations = true;
+			await openVisit(t.client, 'demo');
+			expect(
+				(await t.live())
+					.find((s) => s.public_access_state?.startsWith('integrated:'))
+					?.integrations?.map((pin) => pin.id),
+			).toEqual([t.original.id]);
+			const head = await t.bucket.get(paths.project(t.pid).notebook(t.nid).publicPublication);
+			expect(JSON.parse(await head!.text())).not.toHaveProperty('integrations_blocked');
+		},
+	);
+
+	it.each(['gate off', 'deleted integration'])(
+		'keeps reissued grants blocked with %s',
+		async (reason) => {
+			const t = await legacyRecords();
+			if (reason === 'gate off') t.publicApps.allowProjectIntegrations = false;
+			else {
+				await t.heartbeat(t.integrated.visit_token);
+				await t.integrations.delete(t.pid, t.original.id);
+			}
+			expect((await t.start()).status).toBe(503);
+			const link = await t.services.deepLinks.resolvePublic('demo');
+			for (const mode of ['inherit', 'public']) {
+				await expectOk(
+					await t.client.request('PATCH', `${t.base}/demo`, {
+						registration_id: link.registration_id,
+						access: { mode },
+						expected_grant_id: mode === 'inherit' ? link.access.grant_id : null,
+					}),
+				);
+			}
+			const result = await t.start();
+			expect(result.status).toBe(503);
+			expect(await result.text()).toContain('review the published integrations');
+			expect(
+				(await t.services.deepLinks.resolvePublic('demo')).access.allow_project_integrations,
+			).toBe(true);
+		},
+	);
+
+	it('skips project scans after the approval migration', async () => {
+		const t = await setup();
+		const { migrations, publicPublications } = t.client.deps.services;
+		vi.spyOn(migrations, 'isComplete').mockImplementation(
+			(id) => id === 'public-integration-approvals-v1',
 		);
-		expect(preview.integrations_blocked).toBe(true);
+		const bind = vi.spyOn(publicPublications, 'bindProject');
+		await expectOk(
+			await t.client.request('PATCH', `/projects/${t.pid}/integrations/${t.original.id}`, {
+				enabled: false,
+			}),
+		);
+		expect(bind).not.toHaveBeenCalled();
+	});
+
+	it('allows integration changes when a concurrent publication replaces a legacy head', async () => {
+		const t = await legacyRecords();
+		const { publicPublications } = t.client.deps.services;
+		const stale = await publicPublications.active(t.pid, t.nid);
+		await expectOk(await t.publish());
+		vi.spyOn(publicPublications, 'active').mockResolvedValueOnce(stale);
+		await expectOk(
+			await t.client.request('PATCH', `/projects/${t.pid}/integrations/${t.original.id}`, {
+				enabled: false,
+			}),
+		);
 	});
 
 	it.each(['migration', 'create'])(

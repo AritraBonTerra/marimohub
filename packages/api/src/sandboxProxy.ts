@@ -1,4 +1,8 @@
-import { readPublicAccess, matchesPublicState } from './publicAccess';
+import {
+	readPublicAccess,
+	matchesPublicState,
+	PublicIntegrationsUnavailableError,
+} from './publicAccess';
 import { appJobsEndpoint } from './jobs/appJobsEndpoint';
 import { deploymentState, withRequestMemo } from './requestMemo';
 /**
@@ -235,7 +239,10 @@ async function authorizePublicProxyRequest(
 
 	// Teardown may not have reached a session started under the notebook's earlier public access.
 	const access = await readPublicAccess(deps, projectId, claims.nid, claims.grant).catch(
-		(error: unknown) => (error instanceof NotFoundError ? null : undefined),
+		(error: unknown) =>
+			error instanceof NotFoundError || error instanceof PublicIntegrationsUnavailableError
+				? null
+				: undefined,
 	);
 	if (access === undefined)
 		return rejectProxy(503, 'SERVICE_UNAVAILABLE', 'Session authorization could not be verified');

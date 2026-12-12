@@ -98,9 +98,21 @@ export async function reviewProjectIntegrations(
 	pid: ProjectId,
 ): Promise<ApprovedIntegration[]> {
 	if (!enabled || !integrations) return [];
+	return snapshotIntegrations(integrations, pid);
+}
+
+async function snapshotIntegrations(
+	integrations: ProjectIntegrationsService | undefined,
+	pid: ProjectId,
+) {
+	if (!integrations) throw new UnavailableError('Cannot verify public app integrations.');
 	return (await integrations.list(pid, { projectOnly: true }))
 		.filter(isPublicAppIntegration)
 		.map(({ id, name, kind, updated_at }) => ({ id, name, kind, revision: updated_at }));
+}
+
+class PublicationChangedError extends ConflictError {
+	readonly name = 'PublicationChangedError';
 }
 
 const drifted = (what: string) =>
@@ -169,7 +181,13 @@ export class PublicPublicationService {
 			COPY_CONCURRENCY,
 			async (key) => {
 				const id = key.slice(prefix.length).replace(/\/$/, '');
-				if (NotebookId.is(id)) await this.bindIntegrations(projectId, id, links, policy);
+				if (!NotebookId.is(id)) return;
+				try {
+					await this.bindIntegrations(projectId, id, links, policy);
+				} catch (error) {
+					// A concurrent publication already carries an explicit list.
+					if (!(error instanceof PublicationChangedError)) throw error;
+				}
 			},
 		);
 	}
@@ -205,23 +223,21 @@ export class PublicPublicationService {
 			const object = await this.bucket.get(key);
 			if (!object) return null;
 			const head = await readStored(PublicPublicationHeadSchema, object, key);
-			if (head.publication_id !== manifest.publication_id) throw drifted('The publication');
+			if (head.publication_id !== manifest.publication_id)
+				throw new PublicationChangedError('The publication changed during conversion.');
 			if (!head.legacy_approval) {
 				const links = (
 					await deepLinks.list({ kind: 'app', project_id: projectId, notebook_id: notebookId })
 				).filter(isPublicDeepLink);
 				const included = links.filter((link) => link.access.allow_project_integrations);
-				if (included.length > 0 && policy.enabled && !policy.integrations)
-					throw new UnavailableError('Cannot verify public app integrations.');
 				head.legacy_approval = {
 					approved_integrations:
-						included.length > 0 ? await reviewProjectIntegrations(policy, projectId) : [],
+						included.length > 0 ? await snapshotIntegrations(policy.integrations, projectId) : [],
 					included_grants: included.map((link) => link.access.grant_id),
 					excluded_grants: links
 						.filter((link) => !link.access.allow_project_integrations)
 						.map((link) => link.access.grant_id),
 				};
-				if (included.length > 0 && !policy.enabled) head.integrations_blocked = true;
 				await cas.put(key, JSON.stringify(head), { onlyIfEtagMatches: object.etag });
 			}
 			const approved = head.legacy_approval.approved_integrations;
@@ -229,7 +245,7 @@ export class PublicPublicationService {
 				manifest,
 				approved,
 				legacy: head.legacy_approval,
-				blocked: !!head.integrations_blocked || (!policy.enabled && approved.length > 0),
+				blocked: !policy.enabled && approved.length > 0,
 			};
 		});
 	}
@@ -401,10 +417,7 @@ export class PublicPublicationService {
 				throw drifted('The notebook');
 		};
 		const initial = await readPublicPublicationHead(this.bucket, projectId, notebookId);
-		const active =
-			initial &&
-			!initial.integrations_blocked &&
-			(await this.manifest(projectId, notebookId, initial.publication_id));
+		const active = initial && (await this.manifest(projectId, notebookId, initial.publication_id));
 		if (active && equivalent(active)) {
 			await assertVersion();
 			return { publication: active, changed: false };
@@ -463,7 +476,7 @@ export class PublicPublicationService {
 				await assertVersion();
 				if (head) {
 					const current = await this.manifest(projectId, notebookId, head.publication_id);
-					if (!head.integrations_blocked && equivalent(current)) return current;
+					if (equivalent(current)) return current;
 				}
 				if ((head?.publication_id ?? null) !== input.expected_publication_id)
 					throw drifted('The publication');

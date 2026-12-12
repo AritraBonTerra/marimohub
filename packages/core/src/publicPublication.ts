@@ -79,7 +79,6 @@ export const PublicPublicationHeadSchema = z.object({
 			included_grants: z.array(ulidString()).optional(),
 		})
 		.optional(),
-	integrations_blocked: z.boolean().optional(),
 	previous_publication_id: ulidString().nullable(),
 	updated_at: utcTimestamp(),
 });

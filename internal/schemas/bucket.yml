@@ -5438,8 +5438,6 @@ components:
           required:
             - approved_integrations
             - excluded_grants
-        integrations_blocked:
-          type: boolean
         previous_publication_id:
           anyOf:
             - type: string

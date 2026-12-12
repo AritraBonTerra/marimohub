@@ -733,6 +733,8 @@ const applyReconciliation = createRoute({
 });
 
 async function bindLegacyLinks(deps: ApiDeps, pid: ProjectId) {
+	// After the backfill, only a rollback can introduce legacy heads. Bind those on first access.
+	if (deps.services.migrations.isComplete('public-integration-approvals-v1')) return;
 	await deps.services.publicPublications.bindProject(
 		pid,
 		deps.services.deepLinks,
