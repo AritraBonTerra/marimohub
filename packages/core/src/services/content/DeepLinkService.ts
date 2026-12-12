@@ -564,7 +564,7 @@ export class DeepLinkService {
 			);
 			if (
 				mode !== 'move' &&
-				(additions.length || inactive.size !== (index?.inactive?.length ?? 0)) &&
+				(additions.length > 0 || inactive.size !== (index?.inactive?.length ?? 0)) &&
 				(object || (await this.targetExists(target)))
 			) {
 				await cas.put(

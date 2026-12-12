@@ -560,7 +560,7 @@ app.openapi(
 			deps,
 		);
 		await loadAuthorizedNotebookMeta(deps, project, nid, user, 'deep-link.manage');
-		const existing = (await deps.services.deepLinks.list(target)).find(
+		const existing = (await deps.services.deepLinks.list(target, 'reconcile')).find(
 			(link) => link.slug === slug,
 		);
 		if (!existing) throw new NotFoundError('App link not found');

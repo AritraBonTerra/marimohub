@@ -89,7 +89,8 @@ async function copyReviewedFiles(
 		batch.push(source);
 		reserved += size;
 	}
-	return files.concat(await settleAllOrThrow(batch.map(copy)));
+	files.push(...(await settleAllOrThrow(batch.map(copy))));
+	return files;
 }
 
 export async function readPublicPublicationHead(

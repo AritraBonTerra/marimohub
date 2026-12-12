@@ -2176,12 +2176,12 @@ describe('Public publications', () => {
 	it('correlates a damaged publication with the failed publish request', async () => {
 		const { bucket, client, base, nb } = await setup();
 		const preview = await expectOk(
-			await client.request('GET', base + '/publish-preview'),
+			await client.request('GET', `${base}/publish-preview`),
 			'deep-links.publishPreview',
 		);
 		await bucket.put(nb.publicPublication, '{}');
 		const logs = captureLogEvents('request_error');
-		const response = await client.request('POST', base + '/publication', {
+		const response = await client.request('POST', `${base}/publication`, {
 			version_id: preview.version_id,
 			approved_integrations: [],
 			expected_publication_id: null,

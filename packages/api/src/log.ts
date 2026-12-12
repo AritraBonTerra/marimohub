@@ -44,8 +44,8 @@ export function errorMetadataChain(
 	const out: Record<string, unknown> = errorMetadata(err);
 	if (diagnostics === 'public' && err instanceof Error) {
 		// V8 prefixes the frames with the entire message, which can span multiple lines.
-		const header = err.message ? err.name + ': ' + err.message : err.name;
-		if (err.stack?.startsWith(header + '\n')) {
+		const header = err.message ? `${err.name}: ${err.message}` : err.name;
+		if (err.stack?.startsWith(`${header}\n`)) {
 			out.stack = err.stack
 				.slice(header.length + 1)
 				.split('\n')
