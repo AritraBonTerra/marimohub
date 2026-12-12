@@ -1,5 +1,5 @@
-import type { LaunchPublication } from '../publicAccess';
-import { readPublicAccess, sessionAccessState, matchesPublicState } from '../publicAccess';
+import type { PublicSessionAccess } from './publicSessionPolicy';
+import { publicSessionPolicy } from './publicSessionPolicy';
 import { Millis } from '@marimo-hub/core/duration';
 import { supportsSandboxPublishRequest } from './publishRequestSupport';
 import { sha256Hex } from '@marimo-hub/core/sha256';
@@ -10,7 +10,6 @@ import type { SessionLinkTemplate } from '@marimo-hub/core/session-links';
 import { createRoute, z } from '@hono/zod-openapi';
 import { all, allSettled } from 'better-all';
 import type {
-	AppPoolNamespace,
 	KnownObject,
 	ProvisionResult,
 	SecondarySurfaceId,
@@ -44,12 +43,7 @@ import {
 	assertAdmissionRank,
 	previewAvailable,
 	AppPoolService,
-	PublicAdmissionStore,
-	PUBLIC_SANDBOX_GRACE_MS,
 	AppAssignmentExpiredError,
-	isPublicDeepLink,
-	publicAppSessionOwner,
-	publicAppVisitActor,
 	sessionAppPoolNamespace,
 	sessionAudience,
 	sessionResourceNotebookId,
@@ -137,7 +131,7 @@ import {
 	scheduleNotification,
 	scheduleProjectAlert,
 } from '../notifications';
-import type { ApiDeps, PublicAppsConfig, ResolvedApiDeps, SandboxConfig } from '../context';
+import type { ApiDeps, ResolvedApiDeps, SandboxConfig } from '../context';
 import {
 	composeSessionEnv,
 	federatedCredentialsFor,
@@ -1522,17 +1516,6 @@ export type SessionCreateResult = z.infer<typeof SessionCreateResponseSchema>;
 
 const EDITOR_STOP_WAIT_MS = 10_000;
 
-export interface PublicSessionAccess {
-	clientHash: string;
-	slug: string;
-	registrationId: string;
-	grantId: string;
-	/** The only source a public launch reads: its staged files, never the live workspace. */
-	publication: LaunchPublication;
-	visitId: string;
-	config: PublicAppsConfig;
-}
-
 class StartupCompletionRejectedError extends ConflictError {
 	override readonly name = 'StartupCompletionRejectedError';
 	constructor(readonly reason: 'claim' | 'expiry' | 'workspace') {
@@ -1835,12 +1818,14 @@ async function startNotebookSessionOnce(
 	recordAuthReuse: () => void,
 ): Promise<SessionCreateResult> {
 	input.request.signal?.throwIfAborted();
-	const { deps, user, pid, nid, body, request, publicAccess } = input;
+	const { deps, pid, nid, request, publicAccess } = input;
 	const { sessions, projects, notebooks } = deps.services;
-	const mode: SessionMode = publicAccess ? 'app' : (body?.mode ?? 'edit');
-	const publicPoolNamespace: AppPoolNamespace = publicAccess ? 'public' : 'authenticated';
-	const sessionOwnerId: UserId = publicAccess ? publicAppSessionOwner(nid) : user.id;
-	const poolActorId: UserId = publicAccess ? publicAppVisitActor(publicAccess.visitId) : user.id;
+	const policy = publicAccess ? publicSessionPolicy(deps, pid, nid, publicAccess) : undefined;
+	const user = policy ? { ...input.user, id: policy.ownerId, email: '' } : input.user;
+	const body = policy
+		? { ...input.body, mode: policy.mode, app_visit_id: policy.visitId }
+		: input.body;
+	const mode: SessionMode = body?.mode ?? 'edit';
 	const lifetime = input.lifetime;
 	if (lifetime) {
 		const policy = deps.sandbox.sessionLifetime;
@@ -1877,18 +1862,9 @@ async function startNotebookSessionOnce(
 	if (project.status === 'deleted') {
 		throw new NotFoundError(`Project ${pid} not found`);
 	}
-	if (publicAccess && project.security_labels !== undefined) {
-		throw new NotFoundError('App link not found');
-	}
-	let authorization = publicAccess
-		? {
-				role: 'app-user' as const,
-				ephemeral: false,
-				profileOverrideEligible: false,
-				restrictedViewerCredentials: true,
-				subjectContextExpiresAt: undefined as string | undefined,
-			}
-		: await authorizeSessionStart(project, user, mode, deps);
+	policy?.assertUnlabeled(project.security_labels);
+	let authorization: Awaited<ReturnType<typeof authorizeSessionStart>> =
+		policy?.authorization ?? (await authorizeSessionStart(project, user, mode, deps));
 	const appUser = authorization.role === 'app-user';
 	if (
 		appUser &&
@@ -1904,7 +1880,7 @@ async function startNotebookSessionOnce(
 	const notebook = await notebookRead;
 	if (
 		notebook.meta.preview &&
-		(publicAccess ||
+		(policy ||
 			input.preview?.id !== notebook.meta.preview.preview_id ||
 			input.preview?.notebook_id !== notebook.meta.preview.notebook_id)
 	)
@@ -1913,11 +1889,8 @@ async function startNotebookSessionOnce(
 	if (notebook.meta.status === 'deleted') {
 		throw new NotFoundError(`Notebook ${nid} not found`);
 	}
-	if (publicAccess) {
-		if (notebook.meta.security_labels !== undefined) {
-			throw new NotFoundError('App link not found');
-		}
-	} else if (notebook.meta.security_labels !== undefined) {
+	if (policy) policy.assertUnlabeled(notebook.meta.security_labels);
+	else if (notebook.meta.security_labels !== undefined) {
 		authorization = await authorizeSessionStart(
 			project,
 			user,
@@ -1935,46 +1908,18 @@ async function startNotebookSessionOnce(
 		: undefined;
 	if (previewRecord && !previewAvailable(previewRecord))
 		throw new NotFoundError('Preview not found');
-	const integrated = (publicAccess?.publication.approved_integrations.length ?? 0) > 0;
-	const admissionState = publicAccess
-		? await deps.services.deepLinks.publicAccessState(pid, nid)
-		: null;
-	const publicAccessState = sessionAccessState(admissionState, integrated);
-	const assertPublicAccessCurrent = async () => {
-		if (!publicAccess) return;
-		const liveLink = await deps.services.deepLinks.resolvePublic(publicAccess.slug);
-		if (
-			!isPublicDeepLink(liveLink) ||
-			liveLink.registration_id !== publicAccess.registrationId ||
-			liveLink.access.grant_id !== publicAccess.grantId ||
-			liveLink.target.project_id !== pid ||
-			liveLink.target.notebook_id !== nid
-		) {
-			throw new NotFoundError('App link not found');
-		}
-		const live = await readPublicAccess(deps, pid, nid, publicAccess.grantId);
-		// The state read at admission may already name a newer publication than this launch serves.
-		if (
-			!live ||
-			live.state !== admissionState ||
-			live.publication.approved_integrations.length !==
-				publicAccess.publication.approved_integrations.length ||
-			live.publication.publication_id !== publicAccess.publication.publication_id
-		) {
-			throw new ConflictError('Public access to this app changed. Retry shortly.');
-		}
-	};
+	const binding = await policy?.bind();
 	input.onAuthorized?.();
 	// Sessions must end before their credentials, security context, or preview expires.
-	const authorizationExpiresAt = publicAccess
-		? new Date(Date.now() + publicAccess.config.maxLifetimeMs).toISOString()
-		: earliestDeadline(
-				entitlementAuthorizationDeadline(user),
-				earliestDeadline(
-					authorization.subjectContextExpiresAt,
-					previewRecord?.expires_at ?? undefined,
-				),
-			);
+	const authorizationExpiresAt =
+		binding?.authorizationExpiresAt ??
+		earliestDeadline(
+			entitlementAuthorizationDeadline(user),
+			earliestDeadline(
+				authorization.subjectContextExpiresAt,
+				previewRecord?.expires_at ?? undefined,
+			),
+		);
 	const existingEditorClaim = mode === 'edit' ? await sessions.getEditorClaim(pid, nid) : undefined;
 	const sharing = isPreview
 		? 'exclusive'
@@ -2000,14 +1945,8 @@ async function startNotebookSessionOnce(
 		: notebook.source.current_version_id;
 	const unsyncedSource = !workspacePolicy.persistSessionEdits && !syncedVersionId;
 	const grants = (session: SessionAdmissionRecord) =>
-		publicAccess
-			? Promise.resolve({
-					role: 'app-user' as const,
-					appReadOnly: true,
-					attach: true,
-					stop: false,
-					surface: false,
-				})
+		policy
+			? Promise.resolve(policy.grants)
 			: sessionGrantsFor(project, user, session, deps, notebook.meta.security_labels ?? null);
 	const surfaceGrantRead = grants({
 		mode,
@@ -2047,7 +1986,9 @@ async function startNotebookSessionOnce(
 		);
 	const readRestoreSnapshot = () =>
 		// A restored filesystem boots the captured editor image.
-		!publicAccess && !appImage && !ephemeral && workspacePolicy.restoreFilesystemSnapshot
+		!appImage &&
+		!ephemeral &&
+		(policy?.restoreFilesystemSnapshot ?? workspacePolicy.restoreFilesystemSnapshot)
 			? resolveRestoreSnapshot(compute, notebooks, pid, nid, {
 					sharing: mode === 'edit' ? sharing : 'shared',
 					userId: user.id,
@@ -2122,7 +2063,8 @@ async function startNotebookSessionOnce(
 			? deps.sandbox.userHome?.resolve(user)
 			: undefined;
 	const profileOverrideEligible = authorization.profileOverrideEligible;
-	const restrictedViewerCredentials = authorization.restrictedViewerCredentials;
+	const restrictedViewerCredentials =
+		policy?.useWif === false || authorization.restrictedViewerCredentials;
 	const authorizeReuse = (session: Session) => {
 		assertEditorCredential(session, user);
 		return authorizationExpiresAt
@@ -2145,23 +2087,18 @@ async function startNotebookSessionOnce(
 	}
 	const notebookPaths = paths.project(pid).notebook(nid);
 	const syncedVersionPaths = syncedVersionId ? notebookPaths.version(syncedVersionId) : undefined;
-	// A public launch restores only the staged publication: no archive, Git metadata, or overlay.
-	const publicFilesPrefix = publicAccess
-		? notebookPaths.publicPublicationRecord(publicAccess.publication.publication_id).filesPrefix
-		: undefined;
-	const entryNotebook = publicAccess?.publication.entry_notebook ?? workspacePolicy.entryNotebook;
-	const workspacePrefix =
-		publicFilesPrefix ??
-		syncedVersionPaths?.workspacePrefix ??
-		notebookPaths.workspaceAt(notebook.meta.workspace_generation).workspacePrefix;
-	const workspaceArchive = publicAccess ? undefined : syncedVersionPaths?.workspaceArchive;
-	const pullSourceGit = publicAccess
-		? {}
-		: pullSourceGitOptions(notebook.source, syncedVersionPaths);
+	const { entryNotebook, workspacePrefix, workspaceArchive, pullSourceGit } = policy?.workspace ?? {
+		entryNotebook: workspacePolicy.entryNotebook,
+		workspacePrefix:
+			syncedVersionPaths?.workspacePrefix ??
+			notebookPaths.workspaceAt(notebook.meta.workspace_generation).workspacePrefix,
+		workspaceArchive: syncedVersionPaths?.workspaceArchive,
+		pullSourceGit: pullSourceGitOptions(notebook.source, syncedVersionPaths),
+	};
 	const workspaceDir = sessionWorkspaceDir(notebook.source, deps.sandbox.workdir);
 	// Apps and synced notebooks retain their source version so clients can detect stale sessions.
 	const sourceVersionId =
-		publicAccess?.publication.version_id ??
+		policy?.poolVersionId ??
 		syncedVersionId ??
 		(MODE_POLICY[mode].persistsEdits
 			? undefined
@@ -2181,7 +2118,7 @@ async function startNotebookSessionOnce(
 		entryNotebook,
 		workspacePrefix,
 		localVersion:
-			!publicAccess && notebook.source.type === 'local'
+			!policy && notebook.source.type === 'local'
 				? notebookPaths.version(sourceVersionId ?? notebook.source.current_version_id)
 				: undefined,
 		localCapture:
@@ -2261,14 +2198,11 @@ async function startNotebookSessionOnce(
 	const appPool = new AppPoolService(
 		deps.bucket,
 		sessions,
-		publicAccess
-			? publicAccess.config.poolPolicy
-			: isPreview
-				? previewAppPoolPolicy(deps.policy.appPool)
-				: deps.policy.appPool,
+		policy?.poolPolicy ??
+			(isPreview ? previewAppPoolPolicy(deps.policy.appPool) : deps.policy.appPool),
 		deps.metrics,
 		undefined,
-		publicPoolNamespace,
+		policy?.poolNamespace ?? 'authenticated',
 	);
 	if (mode === 'app' && !sourceVersionId)
 		throw new ConflictError('The app has no committed version');
@@ -2286,24 +2220,23 @@ async function startNotebookSessionOnce(
 		await assertSessionControl(project, target, user, deps, notebook.meta.security_labels ?? null);
 		replacementTarget = target;
 	}
-	const publicAdmissions = new PublicAdmissionStore(deps.bucket);
 	const admissionInput = {
-		clientHash: publicAccess?.clientHash,
-		integrated,
+		clientHash: policy?.clientHash,
+		integrated: policy?.integrated ?? false,
 		projectId: pid,
 		notebookId: nid,
-		userId: poolActorId,
+		userId: policy?.actorId ?? user.id,
 		versionId: sourceVersionId!,
 		// The startup timeout bounds only the kernel-port wait, not cold boot, image pull,
 		// or workspace restore, and nothing renews this reservation while a start runs.
 		startupMs: Math.max((sandbox.startupTimeoutMs ?? 0) + 30_000, 900_000),
 		readSession: true,
 	};
-	const visitIdForAdmit = publicAccess ? publicAccess.visitId : body?.app_visit_id;
+
 	const admitApp = () =>
 		body?.replace_app_session_id
 			? appPool.replace({ ...admissionInput, replacesSessionId: body.replace_app_session_id })
-			: appPool.admit({ ...admissionInput, visitId: visitIdForAdmit });
+			: appPool.admit({ ...admissionInput, visitId: body?.app_visit_id });
 	const pace = deps.sleep;
 	const admitWithRetry = async () => {
 		for (let attempt = 0; ; attempt++) {
@@ -2320,7 +2253,7 @@ async function startNotebookSessionOnce(
 	};
 	const admission = mode === 'app' ? await admitWithRetry() : undefined;
 	const appAssignment = admission?.assignment
-		? { visit_id: visitIdForAdmit ?? 'api', generation: admission.assignment.generation }
+		? { visit_id: body?.app_visit_id ?? 'api', generation: admission.assignment.generation }
 		: undefined;
 	const reusableApp = async () => {
 		if (admission?.kind !== 'reuse') return;
@@ -2358,32 +2291,7 @@ async function startNotebookSessionOnce(
 			)
 				throw new NotFoundError('Preview not found');
 		}
-		if (publicAccess) {
-			await assertPublicAccessCurrent();
-			if (
-				reusableCandidate.public_access_state !== publicAccessState ||
-				!matchesPublicState(
-					reusableCandidate,
-					admissionState,
-					publicAccess.publication.approved_integrations,
-				)
-			) {
-				await appPool.invalidate(pid, nid, reusableCandidate.session_id);
-				throw new ConflictError('The app session ended. Retry shortly.');
-			}
-			if (admission?.newGeneration) {
-				try {
-					await publicAdmissions.join(
-						{ project_id: pid, notebook_id: nid, session_id: reusableCandidate.session_id },
-						publicAccess.clientHash,
-						publicAccess.config,
-					);
-				} catch (error) {
-					await appPool.discardVisit(pid, nid, admission.newGeneration);
-					throw error;
-				}
-			}
-		}
+		await binding?.reuse(appPool, reusableCandidate, admission?.newGeneration);
 		const [reusableTightened, reusableGrants] = await Promise.all([
 			authorizeReuse(reusableCandidate),
 			grants(reusableCandidate),
@@ -2407,7 +2315,7 @@ async function startNotebookSessionOnce(
 				(reusable.restricted_viewer_credentials === true) !== restrictedViewerCredentials);
 		// Reuse does not grant control: a failed probe must not let a viewer
 		// tear down another caller's app. Public app starts may replace dead public kernels.
-		const mayRetire = reusableGrants.stop || Boolean(publicAccess);
+		const mayRetire = reusableGrants.stop || Boolean(policy);
 		// Recovery already probed this runtime; ordinary reuse still needs a liveness check.
 		const kernelUrl =
 			!recoveredStartup && mayRetire && reusable.status === 'running' && reusable.sandbox_id
@@ -2419,7 +2327,7 @@ async function startNotebookSessionOnce(
 			// Probing and surface startup can overlap a stop or an authorization update.
 			if (mode === 'edit') reusable = await revalidateEditorReuse(reusable);
 			// A republish during the probe must not hand out the superseded sandbox.
-			if (publicAccess) await assertPublicAccessCurrent();
+			await binding?.recheckAccess();
 			const currentGrants = (await accept(reusable, true)) ?? reusableGrants;
 			const response = toSessionResponse(reusable, currentGrants, deps.theme?.session_links);
 			return {
@@ -2542,7 +2450,7 @@ async function startNotebookSessionOnce(
 		!replacingAfterTakeover;
 	const deferBootForAdmission =
 		atomicEditorAdmission ||
-		Boolean(publicAccess) ||
+		Boolean(policy) ||
 		capsFor(deps, mode, pid, user.id).some(
 			({ max, preflight }) => !preflight && max !== undefined && max > 0,
 		);
@@ -2684,11 +2592,12 @@ async function startNotebookSessionOnce(
 				projectId: pid,
 				project,
 				workload: sessionWorkload,
-				principal: { userId: sessionOwnerId, email: publicAccess ? '' : user.email },
-				restricted: publicAccess ? !integrated : restrictedViewerCredentials,
-				scope: publicAccess ? 'project-only' : 'all',
-				approved: publicAccess?.publication.approved_integrations,
-				federatedCredentials: publicAccess ? undefined : federatedCredentials,
+				...(policy?.integrations ?? {
+					principal: { userId: user.id, email: user.email },
+					restricted: restrictedViewerCredentials,
+					scope: 'all' as const,
+					federatedCredentials,
+				}),
 				onRendered: (render) => {
 					observer.tag('integrations_rendered_count', render.attachments.length);
 					if (render.warnings.length > 0) {
@@ -2719,7 +2628,9 @@ async function startNotebookSessionOnce(
 					endpointDelivery: credentialsEndpoint !== undefined,
 				});
 				// Visitors reach subdomain kernels directly, so the hub cannot strip forged job headers.
-				return publicAccess ? mergeSessionEnv(env, { vars: { MARIMOHUB_APP_JOBS: 'off' } }) : env;
+				return policy
+					? mergeSessionEnv(env, { vars: { MARIMOHUB_APP_JOBS: policy.appJobs } })
+					: env;
 			});
 			const gitIdentity =
 				mode === 'edit' && sandbox.gitIdentity === 'user'
@@ -2793,7 +2704,7 @@ async function startNotebookSessionOnce(
 			onSandboxDestroyed: recordSandboxCleanup,
 			sandboxId,
 			projectId: pid,
-			userId: sessionOwnerId,
+			userId: user.id,
 			notebookId: nid,
 			hostname,
 			notebook: notebookIdentity,
@@ -2816,17 +2727,11 @@ async function startNotebookSessionOnce(
 			resources: appliedComputeProfile.resources,
 			computeProfile: appliedComputeProfile.name,
 			userHome,
-			sessionIdleTimeoutMs:
-				publicAccess?.config.idleTimeoutMs ??
-				(isPreview
+			...(policy?.sandbox ?? {
+				sessionIdleTimeoutMs: isPreview
 					? Millis.of(previewIdleTimeout(sandbox.sessionLifetime?.idleTimeoutMsByMode[mode]))
-					: (lifetime?.idleTimeoutMs ?? sandbox.sessionLifetime?.idleTimeoutMsByMode[mode])),
-			...(publicAccess
-				? {
-						maxLifetimeMs: Millis.of(publicAccess.config.maxLifetimeMs + PUBLIC_SANDBOX_GRACE_MS),
-						deploymentSecrets: false,
-					}
-				: {}),
+					: (lifetime?.idleTimeoutMs ?? sandbox.sessionLifetime?.idleTimeoutMsByMode[mode]),
+			}),
 			sessionEnv: envResolution!.sessionEnv,
 			gitIdentity: envResolution!.gitIdentity,
 			entryNotebook,
@@ -2909,29 +2814,15 @@ async function startNotebookSessionOnce(
 				await deps.services.previews.reserveAdmission(reaped, nid, sessionId, PREVIEW_MAX_SESSIONS);
 			})
 			.step('capacity', async () => {
-				if (publicAccess) {
-					await publicAdmissions.reserve(
-						{
-							project_id: pid,
-							notebook_id: nid,
-							session_id: sessionId,
-							integrations: false,
-							expires_at:
-								admission!.member.operation_expires_at +
-								publicAccess.config.maxLifetimeMs +
-								PUBLIC_SANDBOX_GRACE_MS,
-						},
-						publicAccess.clientHash,
-						publicAccess.config,
-					);
-				} else {
+				if (policy) await policy.reserve(sessionId, admission!.member.operation_expires_at);
+				else {
 					await enforceSessionCap(deps, mode, pid, user.id, temporaryToRetire?.session_id);
 				}
 				envResolution = startEnvResolution();
-				if (integrated) await envResolution.sessionEnv;
+				if (policy?.integrated) await envResolution.sessionEnv;
 			})
 			.step('warm_sandbox', async () => {
-				if (publicAccess) return;
+				if (policy?.useWarmPool === false) return;
 				warmClaim = await deps.warmPool?.reserve({
 					profile: requestedComputeProfile.name,
 					resources: requestedComputeProfile.resources,
@@ -2971,7 +2862,7 @@ async function startNotebookSessionOnce(
 							notebook_id: nid,
 							origin,
 							project_id: pid,
-							user_id: sessionOwnerId,
+							user_id: user.id,
 							initiator_id: input.initiatorId,
 							sandbox_id: sandboxId,
 							kernel_auth_token: kernelAuthToken,
@@ -2982,18 +2873,11 @@ async function startNotebookSessionOnce(
 							compute_from_snapshot: restoreFilesystemSnapshot !== undefined,
 							ephemeral,
 							restricted_viewer_credentials: restrictedViewerCredentials,
-							idle_timeout_ms:
-								publicAccess?.config.idleTimeoutMs ??
-								(isPreview ? PREVIEW_IDLE_MS : lifetime?.idleTimeoutMs),
 							mode,
-							...(publicAccess
-								? {
-										audience: 'public' as const,
-										public_access_state: publicAccessState ?? undefined,
-									}
-								: {}),
-							// Staged files outlive version pruning, so a public session does not pin a version.
-							source_version_id: publicAccess ? undefined : sourceVersionId,
+							...(binding?.record ?? {
+								idle_timeout_ms: isPreview ? PREVIEW_IDLE_MS : lifetime?.idleTimeoutMs,
+								source_version_id: sourceVersionId,
+							}),
 							editor_sandbox_sharing: mode === 'edit' ? sharing : undefined,
 							authorization_expires_at: earliestDeadline(
 								authorizationExpiresAt,
@@ -3043,7 +2927,7 @@ async function startNotebookSessionOnce(
 				// Revocation lists session records, so one that ran before this record existed missed
 				// it. Rechecking after publishing means either revocation sees this start or it sees
 				// the new access and unwinds.
-				if (publicAccess) await assertPublicAccessCurrent();
+				await binding?.recheckAccess();
 				prefetchWorkspace();
 			})
 			.step('admission', {
@@ -3063,10 +2947,10 @@ async function startNotebookSessionOnce(
 					// Settle every writer before compensation; cap errors retain precedence.
 					const checks = await allSettled({
 						cap: () =>
-							atomicEditorAdmission || publicAccess
+							atomicEditorAdmission || policy
 								? Promise.resolve()
-								: timed('cap_recheck', async () => {
-										await assertCapAfterCreate(
+								: timed('cap_recheck', () =>
+										assertCapAfterCreate(
 											deps,
 											mode,
 											pid,
@@ -3074,8 +2958,8 @@ async function startNotebookSessionOnce(
 											sessionId,
 											temporaryToRetire?.session_id,
 											(source) => observer.tag('cap_source', source),
-										);
-									}),
+										),
+									),
 						preview: () =>
 							timed('preview_admission_commit', async () => {
 								if (previewRecord)
@@ -3146,7 +3030,7 @@ async function startNotebookSessionOnce(
 							sandboxId,
 							kernelAuthToken,
 							appBaseUrl,
-							audience: publicAccess ? ('public' as const) : ('authenticated' as const),
+							audience: policy?.poolNamespace ?? ('authenticated' as const),
 						};
 						const replaceWarmSandbox = async (reason: string) => {
 							const expired = warmClaim!;
@@ -3389,14 +3273,11 @@ async function startNotebookSessionOnce(
 				if (!rechecks.project || rechecks.project.status === 'deleted') {
 					throw new NotFoundError(`Project ${pid} not found`);
 				}
-				if (publicAccess) {
-					if (
-						rechecks.project.security_labels !== undefined ||
-						rechecks.notebook.security_labels !== undefined
-					) {
-						throw new NotFoundError('App link not found');
-					}
-					await assertPublicAccessCurrent();
+				if (binding) {
+					await binding.recheckAccess(
+						rechecks.project.security_labels,
+						rechecks.notebook.security_labels,
+					);
 					return;
 				}
 				await recheckSessionAuthorization(
@@ -3460,7 +3341,7 @@ async function startNotebookSessionOnce(
 		}
 		if (!sandboxMayExist) {
 			await recordSandboxCleanup().catch(() => {});
-			if (publicAccess) await publicAdmissions.release(sessionId).catch(() => {});
+			await policy?.release(sessionId).catch(() => {});
 		}
 		if (previewRecord && !sessionRecordAttempted)
 			await deps.services.previews.releaseAdmission(previewRecord, sessionId).catch(() => {});
@@ -3500,7 +3381,7 @@ async function startNotebookSessionOnce(
 			const failed = await sessions
 				.markFailedWithOutcome(pid, session.session_id, safeError, finalProgress)
 				.catch(() => null);
-			if (MODE_POLICY[mode].sharedApp && !publicAccess && failed?.transitioned) {
+			if (MODE_POLICY[mode].sharedApp && !policy && failed?.transitioned) {
 				scheduleProjectAlert(
 					deps,
 					pid,

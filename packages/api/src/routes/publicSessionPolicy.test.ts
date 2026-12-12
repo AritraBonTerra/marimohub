@@ -1,0 +1,165 @@
+import { assert, expect, it, vi } from 'vitest';
+import {
+	createIntegrationId,
+	createSessionId,
+	paths,
+	publicAppSessionOwner,
+	publicAppVisitActor,
+	PublicAdmissionStore,
+} from '@marimo-hub/core';
+import {
+	createPublicTestApi,
+	makePublicConfig,
+	setupProjectAndNotebook,
+	publishLink,
+} from '../testing/publicApps';
+import { readPublicAccess } from '../publicAccess';
+import { publicSessionPolicy } from './publicSessionPolicy';
+
+async function fixture() {
+	const {
+		bucket,
+		project: { id: pid },
+		notebook: { id: nid },
+	} = await setupProjectAndNotebook();
+	const config = makePublicConfig({ allowProjectIntegrations: true });
+	const client = createPublicTestApi({ bucket, deps: { publicApps: config } });
+	const { deps } = client;
+	const slug = 'demo';
+	await publishLink(client, pid, nid, { slug });
+	const link = await deps.services.deepLinks.resolvePublic(slug);
+	const grantId = link.access.grant_id!;
+	const current = await readPublicAccess(deps, pid, nid, grantId);
+	assert(current);
+	const access = {
+		config,
+		clientHash: 'visitor',
+		visitId: 'visit',
+		slug,
+		grantId,
+		registrationId: link.registration_id,
+		publication: current.publication,
+	};
+	return { client, deps, pid, nid, access, state: current.state };
+}
+
+it.each([false, true])('isolates every public launch (integrated: %s)', async (integrated) => {
+	const { deps, pid, nid, access, state } = await fixture();
+	const { config, publication, clientHash, visitId } = access;
+	const approved = integrated
+		? [{ id: createIntegrationId(), kind: 'postgres', name: 'reports', revision: 'rev' }]
+		: [];
+	publication.approved_integrations = approved;
+	const policy = publicSessionPolicy(deps, pid, nid, access);
+	const ownerId = publicAppSessionOwner(nid);
+	expect(policy).toStrictEqual({
+		mode: 'app',
+		poolNamespace: 'public',
+		ownerId,
+		actorId: publicAppVisitActor(visitId),
+		poolPolicy: config.poolPolicy,
+		clientHash,
+		visitId,
+		integrated,
+		authorization: {
+			role: 'app-user',
+			ephemeral: false,
+			profileOverrideEligible: false,
+			restrictedViewerCredentials: true,
+		},
+		grants: { role: 'app-user', appReadOnly: true, attach: true, stop: false, surface: false },
+		sandbox: {
+			deploymentSecrets: false,
+			maxLifetimeMs: config.maxLifetimeMs + 120000,
+			sessionIdleTimeoutMs: config.idleTimeoutMs,
+		},
+		restoreFilesystemSnapshot: false,
+		useWarmPool: false,
+		useWif: false,
+		appJobs: 'off',
+		workspace: {
+			entryNotebook: publication.entry_notebook,
+			workspacePrefix: paths
+				.project(pid)
+				.notebook(nid)
+				.publicPublicationRecord(publication.publication_id).filesPrefix,
+			workspaceArchive: undefined,
+			pullSourceGit: {},
+		},
+		poolVersionId: publication.version_id,
+		integrations: {
+			principal: { userId: ownerId, email: '' },
+			restricted: !integrated,
+			scope: 'project-only',
+			approved,
+			federatedCredentials: undefined,
+		},
+		assertUnlabeled: expect.any(Function),
+		reserve: expect.any(Function),
+		release: expect.any(Function),
+		bind: expect.any(Function),
+	});
+	expect(() => policy.assertUnlabeled(undefined, {})).toThrow('App link not found');
+	const before = Date.now();
+	const binding = await policy.bind();
+	expect(Date.parse(binding.authorizationExpiresAt) - config.maxLifetimeMs).toBeGreaterThanOrEqual(
+		before,
+	);
+	expect(Date.parse(binding.authorizationExpiresAt) - config.maxLifetimeMs).toBeLessThanOrEqual(
+		Date.now(),
+	);
+	expect(binding.record).toStrictEqual({
+		audience: 'public',
+		public_access_state: integrated ? `integrated:${state}` : state,
+		idle_timeout_ms: config.idleTimeoutMs,
+		source_version_id: undefined,
+	});
+	const id = createSessionId();
+	using reserve = vi.spyOn(PublicAdmissionStore.prototype, 'reserve').mockResolvedValue(undefined);
+	await policy.reserve(id, 1000);
+	expect(reserve).toHaveBeenCalledWith(
+		{
+			project_id: pid,
+			notebook_id: nid,
+			session_id: id,
+			integrations: false,
+			expires_at: 1000 + config.maxLifetimeMs + 120000,
+		},
+		clientHash,
+		config,
+	);
+	if (integrated) await expect(binding.recheckAccess()).rejects.toThrow('Public access');
+	else await expect(binding.recheckAccess()).resolves.toBeUndefined();
+});
+
+it('rechecks the exact registration, grant, publication and admission state', async () => {
+	const { client, deps, pid, nid, access } = await fixture();
+	for (const change of [
+		{ registrationId: 'other' },
+		{ grantId: 'other' },
+		{ publication: { ...access.publication, publication_id: 'other' } },
+	]) {
+		const binding = await publicSessionPolicy(deps, pid, nid, { ...access, ...change }).bind();
+		await expect(binding.recheckAccess()).rejects.toThrow();
+	}
+	const binding = await publicSessionPolicy(deps, pid, nid, access).bind();
+	await publishLink(client, pid, nid, { slug: 'another' });
+	await expect(binding.recheckAccess()).rejects.toThrow('Public access');
+});
+
+it.each(['cold start', 'reuse'])('rechecks the live link twice during %s', async (path) => {
+	const { client, deps, access } = await fixture();
+	const visit = () =>
+		client.app.request('/api/public/v1/visits', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ slug: access.slug }),
+		});
+	if (path === 'reuse') expect((await visit()).status).toBe(200);
+	using resolve = vi.spyOn(deps.services.deepLinks, 'resolvePublic');
+	using create = vi.spyOn(deps.compute, 'create');
+	expect((await visit()).status).toBe(200);
+	expect(create).toHaveBeenCalledTimes(path === 'reuse' ? 0 : 1);
+	// Initial lookup, then either side of the kernel probe or after record creation and startup.
+	expect(resolve).toHaveBeenCalledTimes(3);
+});

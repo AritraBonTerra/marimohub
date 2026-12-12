@@ -23,7 +23,7 @@ import {
 	sessionAudience,
 	SubdomainExposure,
 } from '@marimo-hub/core';
-import type { NotebookId, ProjectId } from '@marimo-hub/core';
+
 import {
 	ACTOR,
 	localResourceSecurity,
@@ -33,12 +33,7 @@ import {
 	uid,
 } from '@marimo-hub/core/testing';
 import type { ApiDeps } from '../context';
-import {
-	createInitializedBucket,
-	createTestApi as createApiFixture,
-	expectError,
-	expectOk,
-} from '../testing';
+import { createInitializedBucket, expectError, expectOk } from '../testing';
 import type { TestApiOptions } from '../testing';
 import { PublicAppInfoSchema, PublicAppVisitSchema, PUBLIC_VISIT_TOKEN_HEADER } from './publicApps';
 import {
@@ -46,59 +41,15 @@ import {
 	MAX_CONCURRENT_WAITERS,
 	publicAppLimits,
 } from './publicAppLimits';
-import { makePublicConfig } from '../testing/publicApps';
-function createTestApi(options: TestApiOptions = {}) {
-	const compute = options.compute ?? makeFakeCompute();
-	return createApiFixture({
-		...options,
-		compute: Object.assign(compute, {
-			capabilities: { multiPort: false, ...compute.capabilities, publicAppIsolation: true },
-		}),
-	});
-}
+import {
+	makePublicConfig,
+	createPublicTestApi as createTestApi,
+	setupProjectAndNotebook,
+	publishLink,
+} from '../testing/publicApps';
 import { makeFakeSnapshotCompute } from '../testing/snapshotCompute';
 import { retirePublicApps } from '../shared';
 import { sweepAppPools } from '../appPools';
-
-async function setupProjectAndNotebook() {
-	const bucket = await createInitializedBucket();
-	const services = createServices(bucket);
-	const project = await services.projects.createProject(
-		{ name: 'Public Demo', description: '' },
-		ACTOR,
-	);
-	const notebook = await services.notebooks.createNotebook(
-		project.id,
-		{ title: 'Sales Dashboard', description: '', code: 'import marimo' },
-		ACTOR,
-	);
-	const { version_id } = await services.publicPublications.preview(project.id, notebook.id);
-	await services.publicPublications.publish(
-		project.id,
-		notebook.id,
-		{ version_id, files: [], approved_integrations: [], expected_publication_id: null },
-		ACTOR,
-	);
-	return { bucket, services, project, notebook };
-}
-
-async function publishLink(
-	client: ReturnType<typeof createTestApi>,
-	pid: ProjectId,
-	nid: NotebookId,
-	{ slug }: { slug: string },
-) {
-	const base = `/projects/${pid}/notebooks/${nid}/deep-links`;
-	const link = await expectOk(await client.request('POST', base, { slug }), 'deep-links.register');
-	await expectOk(
-		await client.request('PATCH', `${base}/${slug}`, {
-			registration_id: link.registration_id,
-			expected_grant_id: null,
-			access: { mode: 'public' },
-		}),
-	);
-	return link;
-}
 
 async function openVisit(client: ReturnType<typeof createTestApi>, slug: string) {
 	return expectOk(

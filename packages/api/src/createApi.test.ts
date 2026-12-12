@@ -21,8 +21,8 @@ import {
 	expectOk,
 	expectPage,
 } from './testing';
-
 import { makePublicConfig } from './testing/publicApps';
+
 it('rejects public apps with proxy exposure or unsupported compute', async () => {
 	const bucket = await createInitializedBucket();
 	const { sandbox } = createTestApi({ bucket }).deps;
@@ -38,6 +38,7 @@ it('rejects public apps with proxy exposure or unsupported compute', async () =>
 	).toThrow(/subdomain exposure/);
 	expect(() => createTestApi({ bucket, deps: { publicApps } })).toThrow(/public app isolation/);
 });
+
 afterEach(() => {
 	vi.restoreAllMocks();
 });
