@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { Copy } from 'lucide-react';
-import { useLocation } from 'react-router-dom';
+import { useMatch } from 'react-router-dom';
 import { toast } from 'sonner';
 import { isPublicAppNotFound, usePublicAppQuery } from '@/api/publicApps';
 import type { PublicAppInfo } from '@/api/publicApps';
@@ -15,24 +15,9 @@ import { useTheme } from '@/context/ThemeContext';
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { useNotebookFrameLocation } from '@/hooks/useNotebookFrameLocation';
 import { usePublicAppVisit } from '@/hooks/usePublicAppVisit';
-import { appBasePath } from '@/lib/basePath';
-
-function extractAppLinkSlug(pathname: string): string {
-	const base = appBasePath();
-	const relative =
-		base !== '/' && pathname.startsWith(base) ? pathname.slice(base.length) : pathname;
-	const match = /^\/app\/(.+)$/.exec(relative);
-	if (!match) return '';
-	try {
-		return decodeURIComponent(match[1]);
-	} catch {
-		return match[1];
-	}
-}
 
 export function PublicAppLinkPage() {
-	const location = useLocation();
-	const slug = extractAppLinkSlug(location.pathname);
+	const slug = useMatch('/app/*')?.params['*'] ?? '';
 	const query = usePublicAppQuery(slug, slug.length > 0);
 
 	if (query.isPending) {

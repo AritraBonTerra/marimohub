@@ -43,6 +43,8 @@ import {
 	assertAdmissionRank,
 	previewAvailable,
 	AppPoolService,
+	PublicAdmissionStore,
+	PUBLIC_SANDBOX_GRACE_MS,
 	AppAssignmentExpiredError,
 	isPublicDeepLink,
 	publicAppSessionOwner,
@@ -1519,10 +1521,8 @@ export type SessionCreateResult = z.infer<typeof SessionCreateResponseSchema>;
 
 const EDITOR_STOP_WAIT_MS = 10_000;
 
-/** Lets the hub retire a public sandbox before the provider stops it. */
-const PUBLIC_SANDBOX_GRACE_MS = Millis.minutes(2);
-
 export interface PublicSessionAccess {
+	clientHash: string;
 	slug: string;
 	registrationId: string;
 	grantId: string;
@@ -2291,7 +2291,9 @@ async function startNotebookSessionOnce(
 		await assertSessionControl(project, target, user, deps, notebook.meta.security_labels ?? null);
 		replacementTarget = target;
 	}
+	const publicAdmissions = new PublicAdmissionStore(deps.bucket);
 	const admissionInput = {
+		clientHash: publicAccess?.clientHash,
 		projectId: pid,
 		notebookId: nid,
 		userId: poolActorId,
@@ -2365,6 +2367,18 @@ async function startNotebookSessionOnce(
 			if (reusableCandidate.public_access_state !== publicAccessState) {
 				await appPool.invalidate(pid, nid, reusableCandidate.session_id);
 				throw new ConflictError('The app session ended. Retry shortly.');
+			}
+			if (admission?.newGeneration) {
+				try {
+					await publicAdmissions.join(
+						{ project_id: pid, notebook_id: nid, session_id: reusableCandidate.session_id },
+						publicAccess.clientHash,
+						publicAccess.config,
+					);
+				} catch (error) {
+					await appPool.discardVisit(pid, nid, admission.newGeneration);
+					throw error;
+				}
 			}
 		}
 		const [reusableTightened, reusableGrants] = await Promise.all([
@@ -2894,10 +2908,20 @@ async function startNotebookSessionOnce(
 			})
 			.step('capacity', async () => {
 				if (publicAccess) {
-					const activePublic = await sessions.listActivePublicApps();
-					if (activePublic.length >= publicAccess.config.maxConcurrentSessions) {
-						throw new ResourceExhaustedError('Public app capacity reached');
-					}
+					await publicAdmissions.reserve(
+						{
+							project_id: pid,
+							notebook_id: nid,
+							session_id: sessionId,
+							integrations: publicAccess.allowProjectIntegrations,
+							expires_at:
+								admission!.member.operation_expires_at +
+								publicAccess.config.maxLifetimeMs +
+								PUBLIC_SANDBOX_GRACE_MS,
+						},
+						publicAccess.clientHash,
+						publicAccess.config,
+					);
 				} else {
 					await enforceSessionCap(deps, mode, pid, user.id, temporaryToRetire?.session_id);
 				}
@@ -3039,19 +3063,9 @@ async function startNotebookSessionOnce(
 					// Settle every writer before compensation; cap errors retain precedence.
 					const checks = await allSettled({
 						cap: () =>
-							atomicEditorAdmission
+							atomicEditorAdmission || publicAccess
 								? Promise.resolve()
 								: timed('cap_recheck', async () => {
-										if (publicAccess) {
-											const activePublic = await sessions.listActivePublicApps();
-											assertAdmissionRank(
-												activePublic,
-												sessionId,
-												publicAccess.config.maxConcurrentSessions,
-												'Public app capacity reached',
-											);
-											return;
-										}
 										await assertCapAfterCreate(
 											deps,
 											mode,
@@ -3444,7 +3458,10 @@ async function startNotebookSessionOnce(
 						)
 			).catch(() => {});
 		}
-		if (!sandboxMayExist) await recordSandboxCleanup().catch(() => {});
+		if (!sandboxMayExist) {
+			await recordSandboxCleanup().catch(() => {});
+			if (publicAccess) await publicAdmissions.release(sessionId).catch(() => {});
+		}
 		if (previewRecord && !sessionRecordAttempted)
 			await deps.services.previews.releaseAdmission(previewRecord, sessionId).catch(() => {});
 

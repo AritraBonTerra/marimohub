@@ -13,10 +13,13 @@ import {
 	DEFAULT_APP_POOL_POLICY,
 	Millis,
 	ProxyExposure,
+	PublicAdmissionStore,
 	PublicPublicationManifestSchema,
 	PublicPublicationHeadSchema,
 	NotebookMetaSchema,
 	SessionId,
+	createSessionId,
+	createNotebookId,
 	sessionAppPoolNamespace,
 	sessionAudience,
 	SubdomainExposure,
@@ -56,8 +59,13 @@ function makePublicConfig(overrides: Partial<PublicAppsConfig> = {}): PublicApps
 		signingSecret: PUBLIC_SECRET,
 		allowProjectIntegrations: false,
 		maxConcurrentSessions: 5,
+		maxSessionsPerClient: 4,
+		maxSessionsPerClientPerNotebook: 2,
+		coldStartsPerClientPerMinute: 4,
+		maxConcurrentStarts: 32,
 		poolPolicy: {
 			...DEFAULT_APP_POOL_POLICY,
+			initialLeaseMs: 60_000,
 			maxSessionsPerVersion: 2,
 			maxVisitsPerSession: 5,
 			idleMs: Millis.of(300_000),
@@ -765,7 +773,7 @@ describe('Public app links', () => {
 			});
 			expect(res.status).toBe(404);
 		}
-		expect(publicAppLimits(publicApps).startPerSlug.tracked()).toBe(0);
+		expect(publicAppLimits(publicApps).known.size).toBe(0);
 	});
 
 	it('retires a dead public sandbox in its own pool', async () => {
@@ -967,6 +975,263 @@ describe('Public access changes', () => {
 			changedPublication,
 		};
 	}
+
+	it('charges shared viewers once and refuses a second notebook for a saturated client', async () => {
+		const t = await setup({
+			links: [{ slug: 'one' }],
+			deps: { publicApps: makePublicConfig({ maxSessionsPerClient: 1 }) },
+		});
+		const pid = t.project.id;
+		const other = await t.services.notebooks.createNotebook(
+			pid,
+			{ title: 'Second', description: '', code: 'import marimo' },
+			ACTOR,
+		);
+		const { version_id } = await t.services.publicPublications.preview(pid, other.id);
+		await t.services.publicPublications.publish(pid, other.id, { version_id, files: [] }, ACTOR);
+		await publishLink(t.client, pid, other.id, { slug: 'other' });
+		const scan = vi.spyOn(t.client.deps.services.sessions, 'listActivePublicApps');
+		for (let i = 0; i < 5; i++) await openVisit(t.client, 'one');
+		const start = (ip: string) =>
+			t.client.app.request('/api/public/v1/visits', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': ip },
+				body: JSON.stringify({ slug: 'other' }),
+			});
+		expect((await start('')).status).toBe(429);
+		expect((await start('192.0.2.1')).status).toBe(200);
+		expect((await start('')).status).toBe(429);
+		expect(scan).not.toHaveBeenCalled();
+		expect(await t.live()).toHaveLength(2);
+	});
+
+	it('isolates known links from discovery exhaustion and client eviction before reads', async () => {
+		const t = await setup();
+		const url = '/api/public/v1/apps/one';
+		expect((await t.client.app.request(url)).status).toBe(200);
+		const limits = publicAppLimits(t.client.deps.publicApps!);
+		while (limits.discovery.consume('lookup')) {}
+		for (let i = 0; i < 4100; i++) limits.perClient.consume(String(i), 'start');
+		const resolve = vi.spyOn(t.client.deps.services.deepLinks, 'resolvePublic');
+		expect((await t.client.app.request('/api/public/v1/apps/unknown')).status).toBe(429);
+		expect(
+			(
+				await t.client.app.request('/api/public/v1/visits', {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ slug: 'unknown' }),
+				})
+			).status,
+		).toBe(429);
+		expect(resolve).not.toHaveBeenCalled();
+		expect((await t.client.app.request(url)).status).toBe(200);
+	});
+
+	it('bounds concurrent probe work and releases the gate after completion', async () => {
+		const gate = Promise.withResolvers<void>();
+		const probe = vi.fn<NonNullable<ApiDeps['kernelProbe']>>(async () => {
+			await gate.promise;
+			return 'alive';
+		});
+		const t = await setup({
+			links: [{ slug: 'one' }],
+			deps: { kernelProbe: probe, publicApps: makePublicConfig({ maxConcurrentStarts: 1 }) },
+		});
+		await openVisit(t.client, 'one');
+		const pending = openVisit(t.client, 'one');
+		await vi.waitFor(() => expect(probe).toHaveBeenCalledOnce());
+		const res = await t.client.app.request('/api/public/v1/visits', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ slug: 'one' }),
+		});
+		expect(res.status).toBe(429);
+		expect(probe).toHaveBeenCalledOnce();
+		gate.resolve();
+		await pending;
+		await openVisit(t.client, 'one');
+	});
+
+	it('expires unconfirmed visits while a running poll or heartbeat confirms a full lease', async () => {
+		const publicApps = makePublicConfig();
+		publicApps.poolPolicy.heartbeatBatchMs = 0;
+		const t = await setup({ links: [{ slug: 'one' }], deps: { publicApps } });
+		const now = Date.now;
+		const a = await openVisit(t.client, 'one');
+		const b = await openVisit(t.client, 'one');
+		const c = await openVisit(t.client, 'one');
+		expect(await t.heartbeat(b.visit_token)).toBe(200);
+
+		expect(
+			(
+				await t.client.app.request('/api/public/v1/visits/current', {
+					headers: { [PUBLIC_VISIT_TOKEN_HEADER]: c.visit_token },
+				})
+			).status,
+		).toBe(200);
+		vi.spyOn(Date, 'now').mockImplementation(() => now() + 61_000);
+		expect(await t.heartbeat(a.visit_token)).toBe(404);
+		expect(await t.heartbeat(b.visit_token)).toBe(200);
+
+		expect(await t.heartbeat(c.visit_token)).toBe(200);
+	});
+
+	it('replaces both aging replicas for viewers behind the same NAT', async () => {
+		const publicApps = makePublicConfig({ maxLifetimeMs: Millis.minutes(30) });
+		publicApps.poolPolicy.admissionWindowMs = Millis.minutes(25);
+		publicApps.poolPolicy.maxVisitsPerSession = 1;
+		const t = await setup({ links: [{ slug: 'one' }], deps: { publicApps } });
+		for (let i = 0; i < 2; i++) await openVisit(t.client, 'one');
+		expect(await t.live()).toHaveLength(2);
+		vi.spyOn(Date, 'now').mockReturnValue(Date.now() + Millis.minutes(25));
+		for (let i = 0; i < 2; i++) expect((await openVisit(t.client, 'one')).status).toBe('running');
+		expect(await t.live()).toHaveLength(4);
+	});
+
+	it.each(['join', 'reserve', 'sweep'])(
+		'adopts a rollback sandbox with an existing admission record on %s',
+		async (action) => {
+			const t = await setup({
+				deps: {
+					publicApps: makePublicConfig({
+						allowProjectIntegrations: true,
+						maxConcurrentSessions: 1,
+					}),
+				},
+			});
+			await openVisit(t.client, 'one');
+			const [session] = await t.live();
+			const key = paths.publicAppAdmissions;
+			await t.bucket.put(key, JSON.stringify({ schema_version: 1, leases: [], starts: [] }));
+			if (action === 'join') await openVisit(t.client, 'one');
+			if (action === 'sweep') await sweepAppPools(t.client.deps);
+			if (action === 'reserve') {
+				const list = vi.spyOn(t.bucket, 'list');
+				const response = await t.client.app.request('/api/public/v1/visits', {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ slug: 'two' }),
+				});
+				expect(response.status).toBe(429);
+				expect(
+					list.mock.calls.some(([options]) => options?.prefix === paths.publicAppPoolsPrefix),
+				).toBe(false);
+			}
+			expect(JSON.parse(await (await t.bucket.get(key))!.text())).toMatchObject({
+				leases: [{ session_id: session.session_id }],
+			});
+			expect(await t.live()).toHaveLength(1);
+		},
+	);
+
+	it('sweeps missing sessions but holds terminal leases until sandbox reclamation', async () => {
+		const t = await setup();
+		await openVisit(t.client, 'one');
+		const [session] = await t.live();
+		const path = paths.session(t.project.id, session.session_id);
+		const terminal = {
+			...(await t.services.sessions.getSession(t.project.id, session.session_id)),
+			status: 'terminated',
+		};
+		expect(terminal.sandbox_id).toBeDefined();
+		await t.bucket.put(path, JSON.stringify(terminal));
+		const key = paths.publicAppAdmissions;
+		const read = async () => JSON.parse(await (await t.bucket.get(key))!.text());
+		const record = await read();
+		record.leases.push({ ...record.leases[0], session_id: createSessionId() });
+		await t.bucket.put(key, JSON.stringify(record));
+		const store = new PublicAdmissionStore(t.bucket);
+		await store.reap(t.client.deps.publicApps!.maxLifetimeMs);
+		expect((await read()).leases).toMatchObject([{ session_id: session.session_id }]);
+		await t.bucket.put(
+			path,
+			JSON.stringify({ ...terminal, sandbox_reclaimed_at: new Date().toISOString() }),
+		);
+		await store.reap(t.client.deps.publicApps!.maxLifetimeMs);
+		expect((await read()).leases).toEqual([]);
+	});
+
+	it('skips a corrupt unrelated public pool on first admission', async () => {
+		const t = await setup();
+		await t.bucket.put(paths.publicAppPool(t.project.id, createNotebookId(), 'default'), '{}');
+		await openVisit(t.client, 'one');
+		expect(await t.live()).toHaveLength(1);
+		expect(await t.bucket.get(paths.publicAppAdmissions)).not.toBeNull();
+	});
+
+	it('accepts old tokens and four-minute pool leases without an admission record and adopts the live sandbox', async () => {
+		const t = await setup({ links: [{ slug: 'one' }] });
+		const { visit_token } = await openVisit(t.client, 'one');
+		const store = new AppPoolStore(t.bucket, undefined, 'public');
+		const now = Date.now();
+		await store.mutate(t.project.id, t.notebook.id, (pool) => {
+			delete pool.assignments[0].client_hash;
+			pool.assignments[0].visits[0].expires_at = now + 240_000;
+			return { pool, value: undefined };
+		});
+		await t.bucket.delete(paths.publicAppAdmissions);
+		vi.spyOn(Date, 'now').mockReturnValue(now + 90_000);
+		expect(
+			(
+				await t.client.app.request('/api/public/v1/visits/current', {
+					headers: { [PUBLIC_VISIT_TOKEN_HEADER]: visit_token },
+				})
+			).status,
+		).toBe(200);
+		expect(await t.heartbeat(visit_token)).toBe(200);
+		await openVisit(t.client, 'one');
+		expect(await t.live()).toHaveLength(1);
+		expect(JSON.parse(await (await t.bucket.get(paths.publicAppAdmissions))!.text())).toMatchObject(
+			{ leases: [{ session_id: (await t.live())[0].session_id }] },
+		);
+	});
+
+	it.each(['current', 'heartbeat'])(
+		'returns a retryable 503 on %s session read failure',
+		async (route) => {
+			const t = await setup();
+			const { visit_token } = await openVisit(t.client, 'one');
+			vi.spyOn(t.client.deps.services.sessions, 'getSession').mockRejectedValueOnce(
+				new Error('storage unavailable'),
+			);
+			const res = await t.client.app.request(`/api/public/v1/visits/${route}`, {
+				method: route === 'current' ? 'GET' : 'POST',
+				headers: { [PUBLIC_VISIT_TOKEN_HEADER]: visit_token },
+			});
+			expect(res.status).toBe(503);
+			expect(await res.json()).toMatchObject({ error: { code: 'SERVICE_UNAVAILABLE' } });
+			expect(await t.heartbeat(visit_token)).toBe(200);
+		},
+	);
+
+	it('skips transient access failures, separates gauges and retires without probing direct connections', async () => {
+		const gauge = vi.fn();
+		const t = await setup({ deps: { metrics: { gauge, increment: vi.fn() } } });
+		await openVisit(t.client, 'one');
+		vi.spyOn(t.client.deps.services.projects, 'getProject').mockRejectedValueOnce(
+			new Error('storage unavailable'),
+		);
+		await sweepAppPools(t.client.deps);
+		expect(t.destroyed.size).toBe(0);
+		gauge.mockClear();
+		await sweepAppPools(t.client.deps);
+		expect(gauge.mock.calls.filter(([name]) => name === 'app_pool.visits')).toEqual([
+			['app_pool.visits', 0],
+		]);
+		expect(gauge).toHaveBeenCalledWith('public_app_pool.visits', 1);
+		vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 361_000);
+		const { instance, calls } = makeFakeSandbox({
+			execResult: { success: true, stdout: '1', stderr: '' },
+		});
+		const attach = t.compute.connectExisting;
+		vi.spyOn(t.client.deps.compute, 'connectExisting').mockImplementation((id) => ({
+			...attach(id),
+			exec: instance.exec,
+		}));
+		await sweepAppPools(t.client.deps);
+		expect(t.destroyed.size).toBe(1);
+		expect(calls.exec.some((cmd) => cmd.includes('/api/status/connections'))).toBe(false);
+	});
 
 	it('rejects a reused sandbox when a republish lands during the kernel probe', async () => {
 		const probe = vi.fn<NonNullable<ApiDeps['kernelProbe']>>();

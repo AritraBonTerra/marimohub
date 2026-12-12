@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, onTestFinished, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -7,11 +7,11 @@ import { ThemeProvider } from '@/context/ThemeContext';
 import { publicAppKeys } from '@/api/publicApps';
 import { PublicAppLinkPage } from './PublicAppPage';
 
-function renderPublicRoute(initialEntry: string) {
+function renderPublicRoute(initialEntry: string, basename = '/') {
 	const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 	render(
 		<QueryClientProvider client={client}>
-			<MemoryRouter initialEntries={[initialEntry]}>
+			<MemoryRouter basename={basename} initialEntries={[initialEntry]}>
 				<ThemeProvider>
 					<AuthProvider>
 						<PublicAppLinkPage />
@@ -24,7 +24,11 @@ function renderPublicRoute(initialEntry: string) {
 }
 
 describe('PublicAppLinkPage', () => {
-	it('renders the isolated public app iframe without sign-in when the link is public', async () => {
+	it.each(['/', '/app/'])('resolves once and renders a public app under %s', async (base) => {
+		const tag = document.createElement('base');
+		tag.href = base;
+		document.head.append(tag);
+		onTestFinished(() => tag.remove());
 		const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
 			const url = String(input);
 			if (url.includes('/api/v1/theme')) {
@@ -67,11 +71,16 @@ describe('PublicAppLinkPage', () => {
 		});
 		vi.stubGlobal('fetch', fetchMock);
 
-		renderPublicRoute('/app/team/sales');
+		renderPublicRoute(`${base}app/team/sales`, base);
 
 		await waitFor(() => {
 			expect(screen.getByTitle('Public Sales App').tagName).toBe('IFRAME');
 		});
+		expect(
+			fetchMock.mock.calls
+				.filter(([url]) => String(url).includes('/api/public/v1/apps/'))
+				.map(([url]) => String(url)),
+		).toEqual([`${base}api/public/v1/apps/team/sales`]);
 		expect(screen.getByRole('button', { name: 'Sign in' })).toBeTruthy();
 		expect(screen.queryByText('Back to apps')).toBeNull();
 		expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/api/v1/capabilities'))).toBe(

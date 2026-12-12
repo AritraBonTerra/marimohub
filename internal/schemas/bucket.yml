@@ -2362,6 +2362,37 @@ paths:
       responses:
         '204':
           description: Stored.
+  /_system/public-app-admissions.json:
+    summary: Public sandbox capacity leases and recent cold starts across all projects.
+    parameters: []
+    x-mutability: cas
+    x-owner: PublicAdmissionStore
+    get:
+      operationId: read_system_public_app_admissions_json
+      summary: Read PublicAppAdmissions
+      tags:
+        - session
+      responses:
+        '200':
+          description: The stored object.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublicAppAdmissions'
+    put:
+      operationId: write_system_public_app_admissions_json
+      summary: Write PublicAppAdmissions
+      tags:
+        - session
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PublicAppAdmissions'
+      responses:
+        '204':
+          description: Stored.
   /_system/public-app-pools/{pid}/{nid}.json:
     summary: Isolated public app sandbox reservations, visit assignments, and visit
       leases.
@@ -9276,6 +9307,8 @@ components:
             properties:
               visit_id:
                 type: string
+              client_hash:
+                type: string
               user_id:
                 type: string
               session_id:
@@ -9305,6 +9338,56 @@ components:
         - schema_version
         - members
         - assignments
+    PublicAppAdmissions:
+      type: object
+      properties:
+        schema_version:
+          type: number
+          const: 1
+        leases:
+          type: array
+          items:
+            type: object
+            properties:
+              session_id:
+                type: string
+              project_id:
+                type: string
+              notebook_id:
+                type: string
+              integrations:
+                type: boolean
+              expires_at:
+                type: number
+              owner:
+                type: string
+              clients:
+                type: array
+                items:
+                  type: string
+            required:
+              - session_id
+              - project_id
+              - notebook_id
+              - integrations
+              - expires_at
+              - clients
+        starts:
+          type: array
+          items:
+            type: object
+            properties:
+              client:
+                type: string
+              at:
+                type: number
+            required:
+              - client
+              - at
+      required:
+        - schema_version
+        - leases
+        - starts
     PublicAppPool:
       type: object
       properties:
@@ -9363,6 +9446,8 @@ components:
             type: object
             properties:
               visit_id:
+                type: string
+              client_hash:
                 type: string
               user_id:
                 type: string
@@ -9451,6 +9536,8 @@ components:
             type: object
             properties:
               visit_id:
+                type: string
+              client_hash:
                 type: string
               user_id:
                 type: string

@@ -227,7 +227,8 @@ Key isolation guarantees:
   `MARIMOHUB_COMPUTE_MODAL_SECRETS`. Other compute backends rely on the hub to
   enforce the lifetime. New visitors do not join a sandbox in its last 5 minutes
   (or the last half of a lifetime under 10 minutes); they get another sandbox
-  when capacity allows.
+  when capacity allows. The per-version limit excludes these aging sandboxes,
+  but both the original and its replacement count toward the deployment cap.
 - **Stopping a public sandbox.** Project editors can stop a public
   sandbox from the project page. Visitors can reopen the app while its link is
   public. Members cannot attach to a public sandbox, keep it alive, or restart it.
@@ -243,18 +244,27 @@ Key isolation guarantees:
   `MARIMOHUB_PUBLIC_APPS_MAX_VISITS_PER_SESSION`,
   `MARIMOHUB_PUBLIC_APPS_MAX_LIFETIME_SECONDS`, and
   `MARIMOHUB_PUBLIC_APPS_IDLE_TIMEOUT_SECONDS`).
-- **Rate limits.** Each client gets a budget on every public endpoint: 120
-  resolves, 30 visit starts, 240 status polls, 120 heartbeats, and 120 leaves.
-  Each budget allows that many requests at once and refills at that rate per
-  minute. Over budget, the hub answers 429 with `Retry-After`. These sit on
-  top of deployment-wide limits of 600 resolves and 120 starts per link each
-  minute. At most 16 status polls wait for a starting sandbox at once; further
-  polls return the current state immediately. The hub identifies a client by the
-  last `X-Forwarded-For` hop, which assumes exactly one trusted proxy in front of
-  it, such as Cloud Run. Behind a CDN or another load balancer, the last hop is
-  that proxy, so all of its visitors share one budget. Requests without the
-  header share a single budget. Limits are held in memory per hub instance and
-  track up to 4,096 clients.
+- **Shared audiences.** A client can hold four sandboxes across the deployment,
+  including up to two per notebook, and reserve four new sandboxes per minute.
+  Viewers sharing a network and sandbox count once. The starter holds its slot
+  until teardown. Other clients release theirs when their visits expire.
+  A new visit has 60 seconds to heartbeat or poll a running app, which renews
+  the lease for four minutes. The browser schedules its first heartbeat five
+  seconds after the app opens, then every 30 seconds after success. Failed
+  heartbeats retry after 2, 4, 8, then 16 seconds, up to 30 seconds. A busy
+  start (429 or 503) gets two retries after 2 and 4 seconds. Both schedules
+  respect longer `Retry-After` delays. Direct kernel connections cannot extend idle time.
+  See [configuration](configuration.md) for the limits.
+- **Rate limits.** Each hub allows 120 resolves, 120 starts, 3,600 status polls,
+  240 heartbeats and 120 leaves per client per minute, with a burst of the same
+  size. The last trusted `X-Forwarded-For` hop identifies a client by IPv4 address
+  or IPv6 /64. This assumes one trusted proxy. Another proxy can group visitors
+  under its address. Missing addresses share one budget. The hub tracks 4,096
+  clients. Separate per-minute budgets allow 600 lookups for unfamiliar links
+  and 1,200 for previously resolved links, including visit starts. At most 32
+  starts run concurrently per hub. Excess requests receive 429 with
+  `Retry-After`. Up to 16 status polls wait for startup at once. Further polls
+  return immediately.
 
 ## Link between apps
 

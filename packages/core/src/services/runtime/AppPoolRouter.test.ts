@@ -51,7 +51,7 @@ describe('pure app routing', () => {
 		expect(APP_RECONNECT_GRACE_MS).toBeLessThan(APP_USER_LEASE_MS);
 	});
 
-	it('starts a fresh member instead of admitting a visit near the end of a fixed lifetime', () => {
+	it('allows a replacement when the last available member reaches its admission window', () => {
 		const expiring = member({ created_at: now - 1_000 });
 		const pool = emptyAppPool();
 		pool.members = [expiring];
@@ -72,8 +72,7 @@ describe('pure app routing', () => {
 			kind: 'reuse',
 			member: { session_id: expiring.session_id },
 		});
-		// Past its window the member keeps its visitors but is not counted against the cap.
-		expect(route(1_000)).toMatchObject({ kind: 'reserve', member: { state: 'starting' } });
+		expect(route(1_000)).toMatchObject({ kind: 'reserve' });
 	});
 
 	it('packs the fullest ready member before an emptier older member', () => {

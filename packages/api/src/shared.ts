@@ -676,12 +676,11 @@ export async function retireLiveSessions(
 }
 
 async function retireSessions(deps: ApiDeps, records: Session[]): Promise<boolean> {
-	const { sessions } = deps.services;
 	// Per-session, so one failure cannot strand the sessions behind it.
 	const stopped = await mapWithConcurrency(records, BUCKET_SCAN_CONCURRENCY, async (s) => {
 		try {
 			if (sessionAudience(s) === 'public')
-				return await retirePublicSession(sessions, sessionRetirer(deps), s);
+				return await retirePublicSession(deps, sessionRetirer(deps), s);
 			if (sessionPersistsEdits(s) && s.stop && ['retained', 'uncertain'].includes(s.stop.outcome)) {
 				// A retained stop can still be terminating. Supersede its receipt by
 				// CAS so teardown can retry without capturing deleted content.

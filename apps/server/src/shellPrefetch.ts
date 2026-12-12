@@ -7,7 +7,6 @@ const path = location.pathname.startsWith(base.pathname) ? location.pathname.sli
 const parts = path.split('/');
 const isAppLink = parts[0] === 'app' && parts.slice(1).join('/').length > 0;
 const urls = isAppLink ? ['api/v1/me', 'api/v1/theme'] : ['api/v1/me', 'api/v1/capabilities', 'api/v1/theme'];
-if (isAppLink) urls.push('api/public/v1/apps/' + parts.slice(1).join('/'));
 const id = /^[a-zA-Z0-9_-]+$/;
 if ((!path || path === 'index.html') && !location.search) urls.push('api/v1/projects?status=active&limit=1');
 if (parts[0] === 'projects' && id.test(parts[1] || '')) {

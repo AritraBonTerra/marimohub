@@ -2,6 +2,7 @@ import { BoundedLruMap, weakMemo } from '@marimo-hub/core/cache';
 import {
 	AppPoolService,
 	AppPoolStore,
+	PublicAdmissionStore,
 	BUCKET_SCAN_CONCURRENCY,
 	DEFAULT_APP_POOL_POLICY,
 	mapWithConcurrency,
@@ -31,6 +32,15 @@ import { previewAppPoolPolicy } from './previewPolicy';
 const inertPools = weakMemo((_bucket: Bucket) => ({
 	etags: new BoundedLruMap<string, string>(10_000),
 }));
+
+const inertPublicPools = weakMemo((_bucket: Bucket) => ({
+	etags: new BoundedLruMap<string, string>(10_000),
+}));
+
+function missingOnly(error: unknown) {
+	if (error instanceof NotFoundError) return null;
+	throw error;
+}
 
 export async function sweepAppPools(
 	deps: Pick<
@@ -251,13 +261,16 @@ export async function sweepAppPools(
  * public sessions save nothing, so a second teardown only destroys again.
  */
 export async function retirePublicSession(
-	sessions: ApiDeps['services']['sessions'],
+	deps: Pick<ApiDeps, 'services' | 'bucket'>,
 	retirer: SessionRetirer,
 	{ project_id: pid, session_id: sid, started_at }: Session,
 ): Promise<boolean> {
+	const { sessions } = deps.services;
+	const admissions = new PublicAdmissionStore(deps.bucket);
 	const { session } = await sessions.beginTerminating(pid, sid);
 	if (session.sandbox_reclaimed_at) {
 		if (session.status === 'terminating') await sessions.markTerminated(pid, sid);
+		await admissions.release(sid);
 		return true;
 	}
 	// A start that never reached running may still create its sandbox, so destroying it now
@@ -271,7 +284,9 @@ export async function retirePublicSession(
 	}
 	await retirer.retire(session, { captureBeforeDestroy: false });
 	const after = await sessions.getSession(pid, sid);
-	return !after.sandbox_id || !!after.sandbox_reclaimed_at;
+	if (after.sandbox_id && !after.sandbox_reclaimed_at) return false;
+	await admissions.release(sid);
+	return true;
 }
 
 /**
@@ -327,7 +342,20 @@ async function sweepPublicAppPools(
 	sweepSessions: ApiDeps['services']['sessions'],
 	retirer: SessionRetirer,
 ): Promise<void> {
-	const { sessions, deepLinks, projects, notebooks } = deps.services;
+	const inert = inertPublicPools(deps.bucket);
+	const next = new BoundedLruMap<string, string>(10_000);
+	const admissions = new PublicAdmissionStore(deps.bucket);
+	let visits = 0;
+	let complete = true;
+	const metrics: Metrics = {
+		increment: (name, value, tags) => deps.metrics?.increment(name, value, tags),
+		histogram: (name, value, tags) => deps.metrics?.histogram?.(name, value, tags),
+		gauge: (name, value, tags) => {
+			if (name === 'app_pool.visits') visits += value;
+			else deps.metrics?.gauge(name, value, tags);
+		},
+	};
+	const { deepLinks, projects, notebooks } = deps.services;
 	const publicPolicy = deps.publicApps?.poolPolicy ?? DEFAULT_APP_POOL_POLICY;
 	let cursor: string | undefined;
 	do {
@@ -343,8 +371,21 @@ async function sweepPublicAppPools(
 			const namespace: AppPoolNamespace = isIntegrations ? 'public-integrations' : 'public';
 			try {
 				const store = new AppPoolStore(deps.bucket, deps.metrics, namespace);
-				const snapshot = await store.read(pid, nid);
-				if (!snapshot) return;
+				if (object.etag && inert.etags.get(object.key) === object.etag) {
+					next.set(object.key, object.etag);
+					return;
+				}
+				const known = await store.readWithEtag(pid, nid);
+				if (!known) return;
+				const snapshot = known.value;
+				if (
+					snapshot.deleted_at !== undefined &&
+					snapshot.members.length === 0 &&
+					snapshot.assignments.length === 0
+				) {
+					next.set(object.key, known.etag);
+					return;
+				}
 				if (
 					snapshot.members.length === 0 &&
 					snapshot.assignments.length === 0 &&
@@ -367,8 +408,8 @@ async function sweepPublicAppPools(
 						if (!deps.publicApps) return null;
 						if (isIntegrations && !deps.publicApps.allowProjectIntegrations) return null;
 						const [project, meta] = await Promise.all([
-							projects.getProject(pid, { consistency: 'validated' }).catch(() => null),
-							notebooks.getNotebookMeta(pid, nid).catch(() => null),
+							projects.getProject(pid, { consistency: 'validated' }).catch(missingOnly),
+							notebooks.getNotebookMeta(pid, nid).catch(missingOnly),
 						]);
 						if (!project || project.status === 'deleted' || project.security_labels !== undefined)
 							return null;
@@ -387,38 +428,13 @@ async function sweepPublicAppPools(
 					deps.bucket,
 					sweepSessions,
 					publicPolicy,
-					deps.metrics,
+					metrics,
 					undefined,
 					namespace,
 				);
 				await pool.reconcile(pid, nid, {
-					probe: async (member) => {
-						const session = await sessions
-							.getSession(pid, member.session_id)
-							.catch((error: unknown) => {
-								if (error instanceof NotFoundError) return null;
-								throw error;
-							});
-						if (!session) return 0;
-						if (
-							session.authorization_expires_at &&
-							Date.parse(session.authorization_expires_at) <= Date.now()
-						) {
-							return 0;
-						}
-						const connections = await kernelActiveConnections(
-							sessionSandbox(deps.compute, session, deps.metrics, 'app_pool'),
-							localKernelBasePath(session),
-						).catch((error: unknown) => {
-							if (error instanceof NotFoundError) return null;
-							throw error;
-						});
-						const idleTimeout = pool.policy.idleMs;
-						return connections === null &&
-							Date.now() - Date.parse(session.last_heartbeat) > idleTimeout
-							? 0
-							: connections;
-					},
+					// Direct connections carry no hub lease and cannot extend public idle time.
+					probe: async () => 0,
 					retire: async (member, session) => {
 						if (!session) {
 							const options = { owner: { projectId: pid, userId: member.user_id } };
@@ -431,12 +447,14 @@ async function sweepPublicAppPools(
 							} catch (error) {
 								if (!(error instanceof NotFoundError)) throw error;
 							}
+							await admissions.release(member.session_id);
 							return true;
 						}
-						return retirePublicSession(sessions, retirer, session);
+						return retirePublicSession(deps, retirer, session);
 					},
 				});
 			} catch (error) {
+				complete = false;
 				logOperationalError(
 					'public_app_pool_sweep_failed',
 					{ operation: 'public_app_pool.sweep', project_id: pid, notebook_id: nid, namespace },
@@ -446,4 +464,9 @@ async function sweepPublicAppPools(
 		});
 		cursor = page.truncated ? page.cursor : undefined;
 	} while (cursor);
+	if (complete) {
+		inert.etags = next;
+		if (deps.publicApps) deps.metrics?.gauge('public_app_pool.visits', visits);
+	}
+	if (deps.publicApps) await admissions.reap(deps.publicApps.maxLifetimeMs);
 }

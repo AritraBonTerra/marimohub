@@ -41,6 +41,7 @@ import { isTerminal, sessionAppPoolNamespace, sessionMode } from './sessionState
 import type { AppPoolNamespace } from './sessionState';
 
 interface AppPoolRequest {
+	clientHash?: string;
 	projectId: ProjectId;
 	notebookId: NotebookId;
 	userId: UserId;
@@ -100,7 +101,7 @@ export class AppPoolService {
 			pool: AppPool;
 			decision: T | { kind: 'busy' };
 		},
-	): Promise<T & { session?: Session }> {
+	): Promise<T & { session?: Session; newGeneration?: string }> {
 		const { known, ...observations } = await this.observePool(input.projectId, input.notebookId);
 		const reconciled = structuredClone(known?.value ?? emptyAppPool());
 		this.reconcileMembers(reconciled, observations);
@@ -201,7 +202,7 @@ export class AppPoolService {
 			decision: decision.kind,
 		});
 		if (decision.kind === 'busy') throw new ResourceExhaustedError('App is busy. Retry shortly.');
-		return { ...decision, session: await sessionRead };
+		return { ...decision, newGeneration, session: await sessionRead };
 	}
 
 	private async assertCommittedVersion(
@@ -255,7 +256,10 @@ export class AppPoolService {
 				member.state = member.source_version_id === pool.latest_version_id ? 'ready' : 'draining';
 				for (const assignment of pool.assignments.filter((item) => item.session_id === sessionId)) {
 					for (const visit of assignment.visits)
-						visit.expires_at = Math.min(visit.expires_at, this.now() + this.policy.userLeaseMs);
+						visit.expires_at =
+							this.policy.initialLeaseMs !== undefined && assignment.user_id === member.user_id
+								? this.now() + this.policy.initialLeaseMs
+								: Math.min(visit.expires_at, this.now() + this.policy.userLeaseMs);
 				}
 			}
 			return { pool, value: valid };
@@ -310,6 +314,7 @@ export class AppPoolService {
 		userId: UserId,
 		sessionId: SessionId,
 		visit?: AppVisit,
+		leaseMs = this.policy.userLeaseMs,
 	): Promise<boolean> {
 		const update = (pool: AppPool) => {
 			const now = this.now();
@@ -336,15 +341,9 @@ export class AppPoolService {
 			const currentVisit = assignment.visits.find((item) => item.visit_id === visitId);
 			if (!currentVisit && !legacyVisit) return { pool, value: false };
 			// Skip fresh visits; due renewals are acknowledged only after the batch commits.
-			const persistInterval = Math.min(
-				APP_PRESENCE_PERSIST_INTERVAL_MS,
-				this.policy.userLeaseMs / 2,
-			);
-			if (
-				!currentVisit ||
-				currentVisit.expires_at - now <= this.policy.userLeaseMs - persistInterval
-			)
-				renewAppVisit(assignment, visitId, now + this.policy.userLeaseMs);
+			const persistInterval = Math.min(APP_PRESENCE_PERSIST_INTERVAL_MS, leaseMs / 2);
+			if (!currentVisit || currentVisit.expires_at - now <= leaseMs - persistInterval)
+				renewAppVisit(assignment, visitId, now + leaseMs);
 			delete member.idle_since;
 			return { pool, value: true };
 		};
@@ -366,6 +365,14 @@ export class AppPoolService {
 				throw new UnavailableError('App presence is busy. Retry shortly.', { cause: error });
 			throw error;
 		}
+	}
+
+	async discardVisit(projectId: ProjectId, notebookId: NotebookId, generation: string) {
+		await this.store.mutate(projectId, notebookId, (pool) => {
+			pool.assignments = pool.assignments.filter((a) => a.generation !== generation);
+			expireAppPresence(pool, this.now());
+			return { pool, value: undefined };
+		});
 	}
 
 	async leave(
@@ -477,7 +484,10 @@ export class AppPoolService {
 		// Only an empty pool needs discovery of sessions from legacy writers.
 		const candidates =
 			observedSessions ??
-			(pool.members.length === 0 && pool.assignments.length === 0 && pool.deleted_at === undefined
+			(this.namespace === 'authenticated' &&
+			pool.members.length === 0 &&
+			pool.assignments.length === 0 &&
+			pool.deleted_at === undefined
 				? await this.sessions.listActiveByProject(projectId)
 				: await mapWithConcurrency(pool.members, BUCKET_SCAN_CONCURRENCY, async (member) => {
 						try {
