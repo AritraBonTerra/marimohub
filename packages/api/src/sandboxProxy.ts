@@ -1,3 +1,8 @@
+import {
+	readPublicAccess,
+	matchesPublicState,
+	PublicIntegrationsUnavailableError,
+} from './publicAccess';
 import { appJobsEndpoint } from './jobs/appJobsEndpoint';
 import { deploymentState, withRequestMemo } from './requestMemo';
 /**
@@ -15,6 +20,7 @@ import {
 	openPublicAppVisitToken,
 	publicAppVisitActor,
 	sessionAudience,
+	sessionAppPoolNamespace,
 	sessionMode,
 	sessionResourceNotebookId,
 	NotFoundError,
@@ -26,7 +32,7 @@ import {
 	sessionPersistsEdits,
 	verifyProxyToken,
 } from '@marimo-hub/core';
-import type { AppPoolNamespace, AuthenticatedPrincipal, ProjectId } from '@marimo-hub/core';
+import type { AuthenticatedPrincipal, ProjectId } from '@marimo-hub/core';
 import type { ApiDeps, HonoEnv } from './context';
 import { errorMetadataChain, logEvent } from './log';
 import { SANDBOX_PROXY_PREFIXES } from './proxyRoutes';
@@ -163,7 +169,9 @@ async function authorizePublicProxyRequest(
 	let link;
 	try {
 		link = await deps.services.deepLinks.resolvePublic(claims.slug);
-	} catch {
+	} catch (error) {
+		if (!(error instanceof NotFoundError))
+			return rejectProxy(503, 'SERVICE_UNAVAILABLE', 'Session authorization could not be verified');
 		return rejectProxy(404, 'NOT_FOUND', 'Session not found');
 	}
 	if (
@@ -179,7 +187,9 @@ async function authorizePublicProxyRequest(
 	let session;
 	try {
 		session = await deps.services.sessions.getSession(projectId, sessionId);
-	} catch {
+	} catch (error) {
+		if (!(error instanceof NotFoundError))
+			return rejectProxy(503, 'SERVICE_UNAVAILABLE', 'Session authorization could not be verified');
 		return rejectProxy(404, 'NOT_FOUND', 'Session not found');
 	}
 	if (
@@ -203,13 +213,17 @@ async function authorizePublicProxyRequest(
 	}
 
 	const [project, notebookLabels] = await Promise.all([
-		deps.services.projects.getProject(projectId, { consistency: 'validated' }).catch(() => null),
+		deps.services.projects
+			.getProject(projectId, { consistency: 'validated' })
+			.catch((err: unknown) => (err instanceof NotFoundError ? null : undefined)),
 		deps.services.notebooks
 			.getSecurityLabels(projectId, claims.nid, { consistency: 'validated' })
 			.catch((err: unknown) =>
 				err instanceof NotFoundError ? ('not-found' as const) : ('error' as const),
 			),
 	]);
+	if (project === undefined)
+		return rejectProxy(503, 'SERVICE_UNAVAILABLE', 'Session authorization could not be verified');
 	if (!project || project.status === 'deleted' || project.security_labels !== undefined) {
 		return rejectProxy(404, 'NOT_FOUND', 'Session not found');
 	}
@@ -224,23 +238,25 @@ async function authorizePublicProxyRequest(
 	}
 
 	// Teardown may not have reached a session started under the notebook's earlier public access.
-	const access = await deps.services.deepLinks.publicAccessState(projectId, claims.nid).then(
-		(state) => ({ state }),
-		() => null,
+	const access = await readPublicAccess(deps, projectId, claims.nid, claims.grant).catch(
+		(error: unknown) =>
+			error instanceof NotFoundError || error instanceof PublicIntegrationsUnavailableError
+				? null
+				: undefined,
 	);
-	if (!access) {
+	if (access === undefined)
 		return rejectProxy(503, 'SERVICE_UNAVAILABLE', 'Session authorization could not be verified');
-	}
-	if (session.public_access_state !== access.state) {
+	if (
+		!access ||
+		!matchesPublicState(
+			session,
+			access.state,
+			access.publication.approved_integrations,
+			access.versions,
+		)
+	)
 		return rejectProxy(410, 'GONE', 'Session is no longer running');
-	}
-
-	const allowIntegrations =
-		config.allowProjectIntegrations && link.access.allow_project_integrations === true;
-	if (Boolean(session.allow_project_integrations) !== allowIntegrations) {
-		return rejectProxy(404, 'NOT_FOUND', 'Session not found');
-	}
-	const namespace: AppPoolNamespace = allowIntegrations ? 'public-integrations' : 'public';
+	const namespace = sessionAppPoolNamespace(session);
 	try {
 		const allowed = await new AppPoolService(
 			deps.bucket,

@@ -18,10 +18,10 @@ import type { AppClaim, RunStatus, Session } from '../../schema';
 import type { NotebookService } from '../content/NotebookService';
 import { isTerminalRunStatus } from '../jobs/runState';
 import { RECLAIM_PROVISION_GRACE_MS, SessionRetirer } from './SessionRetirer';
-import { AppPoolStore } from './AppPoolStore';
+import { appPoolReaders } from './AppPoolStore';
 import { SandboxDiagnosticLease } from './SandboxDiagnosticLease';
 import { isTerminal, sessionAppPoolNamespace } from './sessionState';
-import type { AppPoolNamespace } from './sessionState';
+
 import { listAllKeys } from '../catalog/storage';
 import type { SessionService } from './SessionService';
 
@@ -285,15 +285,7 @@ export class ReconciliationService {
 		// an orphan.
 		const active = await this.compute.listActive();
 		const sessions = await this.sessions.listSessions();
-		const readPools: Record<AppPoolNamespace, ReturnType<AppPoolStore['reader']>> = {
-			authenticated: new AppPoolStore(this.bucket, undefined, 'authenticated').reader(),
-			public: new AppPoolStore(this.bucket, undefined, 'public').reader(),
-			'public-integrations': new AppPoolStore(
-				this.bucket,
-				undefined,
-				'public-integrations',
-			).reader(),
-		};
+		const readPools = appPoolReaders(this.bucket);
 		const diagnosticSandboxIds = await this.diagnosticLeases.activeSandboxIds(now);
 
 		const activeIds = new Set<string>(active.map((s) => s.id));
@@ -383,7 +375,7 @@ export class ReconciliationService {
 						continue;
 					}
 					if (session.app_pool && session.status === 'starting') {
-						const pool = await readPools[sessionAppPoolNamespace(session)](
+						const pool = await readPools.get(sessionAppPoolNamespace(session))!(
 							session.project_id,
 							session.notebook_id,
 						);

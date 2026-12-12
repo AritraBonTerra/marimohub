@@ -59,6 +59,7 @@ export interface IntegrationTestOptions {
 }
 
 export interface IntegrationListOptions {
+	projectOnly?: boolean;
 	/** Per-scope directory budget (1–500), including staged, deleted and headless instances.
 	 * Exceeding it throws ResourceExhaustedError before reading instance heads. */
 	maxHeads?: number;
@@ -104,6 +105,7 @@ export interface ProjectIntegrationsService {
 	): Promise<IntegrationReconciliationResult>;
 	listKinds(): KindDescriptor[];
 	secretSources(): IntegrationSecretSources;
+	getEntry(projectId: ProjectId, id: IntegrationId): Promise<IntegrationEntry>;
 	list(projectId: ProjectId, options?: IntegrationListOptions): Promise<IntegrationEntry[]>;
 	get(projectId: ProjectId, id: IntegrationId): Promise<IntegrationDetail>;
 	getInheritedAgentDetail(projectId: ProjectId, id: IntegrationId): Promise<IntegrationDetail>;

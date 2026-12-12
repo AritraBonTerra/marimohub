@@ -953,7 +953,7 @@
 			"method": "POST",
 			"path": "/api/v1/projects/{pid}/notebooks/{nid}/deep-links/{slug}/rename",
 			"summary": "Move an app link to a new slug",
-			"description": "Moves the link to the new slug with the same access and project integrations opt-in, then releases the old slug for reuse. Old URLs stop working. A 409 means the new slug is taken or the link changed since the caller read it. Renaming a public link requires a browser session and the `deep-link.publish` permission; it issues a new public grant, which stops every public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the rename is saved but some sandboxes are still stopping. Repeat the request under the new slug to retry.",
+			"description": "Claims the new slug privately and releases the old slug before restoring public access. Old URLs stop working. A 409 means the new slug is taken or the link changed since the caller read it. Renaming a public link requires a browser session and the `deep-link.publish` permission; it issues a new public grant, which stops every public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the rename is saved but some sandboxes are still stopping. Repeat the request under the new slug to retry.",
 			"parameters": [
 				{
 					"name": "nid",

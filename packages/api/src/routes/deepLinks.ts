@@ -1,3 +1,4 @@
+import { publicationPolicy, readPublicAccess, reviewIntegrations } from '../publicAccess';
 import { ulidString } from '@marimo-hub/core/string-formats';
 import { createRoute, z } from '@hono/zod-openapi';
 import {
@@ -7,6 +8,7 @@ import {
 	NotFoundError,
 	PUBLIC_PUBLICATION_LIMITS,
 	PublicPublicationFileSchema,
+	ApprovedIntegrationSchema,
 	PublicPublicationManifestSchema,
 	publicationVersionSavedAt,
 	TeardownIncompleteError,
@@ -42,20 +44,8 @@ const notebookPath = '/projects/{pid}/notebooks/{nid}/deep-links';
 const RegisterAccessSchema = z.strictObject({ mode: z.literal('inherit') });
 const UpdateAccessBodySchema = z.strictObject({
 	registration_id: ulidString(),
-	access: z
-		.strictObject({
-			mode: z.enum(['inherit', 'public']),
-			allow_project_integrations: z.boolean().optional(),
-		})
-		.superRefine((access, ctx) => {
-			if (access.mode === 'inherit' && access.allow_project_integrations !== undefined) {
-				ctx.addIssue({
-					code: 'custom',
-					path: ['allow_project_integrations'],
-					message: 'allow_project_integrations is only allowed when mode is "public"',
-				});
-			}
-		}),
+	expected_grant_id: ulidString().nullable(),
+	access: z.strictObject({ mode: z.enum(['inherit', 'public']) }),
 });
 
 const PublicationFileSchema = z.strictObject(PublicPublicationFileSchema.shape);
@@ -64,6 +54,8 @@ const PublicationSchema = z.strictObject(
 );
 const PublishPreviewSchema = z
 	.strictObject({
+		integrations: z.array(ApprovedIntegrationSchema),
+		integrations_blocked: z.boolean().optional(),
 		version_id: z.string(),
 		commit: z.string().nullable().describe('The Git commit of the version, for synced notebooks.'),
 		saved_at: z.string(),
@@ -83,6 +75,8 @@ const PublishPreviewSchema = z
 	})
 	.openapi('PublicPublishPreview');
 const PublishBodySchema = z.strictObject({
+	expected_publication_id: ulidString().nullable(),
+	approved_integrations: z.array(ApprovedIntegrationSchema),
 	version_id: z.string().min(1),
 	files: z
 		.array(z.strictObject({ path: z.string().min(1), sha256: z.string().regex(/^[0-9a-f]{64}$/) }))
@@ -141,7 +135,7 @@ const publish = createRoute({
 	tags: ['App links'],
 	summary: 'Publish the reviewed notebook version and files for public app links',
 	description:
-		'Copies the reviewed version and files into a new immutable publication for the notebook’s public links. A 409 means the version or a file changed since the review; the active publication is unchanged. Publishing stops every public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the publication is active but some sandboxes are still stopping. Repeating the same request retries the teardown without publishing again.',
+		'Copies the reviewed version and files into a new immutable publication for the notebook’s public links. A 409 means the publication, version, files or approved integrations changed since the review; the active publication is unchanged. Publishing stops every public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the publication is active but some sandboxes are still stopping. Repeating the same request retries the teardown without publishing again.',
 	security: SESSION_ONLY_SECURITY,
 	request: { params: NotebookIdParam, body: jsonBody(PublishBodySchema) },
 	responses: {
@@ -246,7 +240,7 @@ const updateAccess = createRoute({
 	tags: ['App links'],
 	summary: 'Enable or disable public access for an app link',
 	description:
-		'Enabling public access requires a browser session, the `deep-link.publish` permission, a notebook without security labels, and a publication (`POST …/deep-links/publication`); a 409 means there is none yet. Every change stops the public sandboxes the notebook’s new public access does not cover, which disconnects their visitors on any of its links. A 503 `TEARDOWN_INCOMPLETE` means the change is saved but some sandboxes are still stopping. Repeat the request to retry.',
+		'Enabling public access requires a browser session, the `deep-link.publish` permission, a notebook without security labels, and a publication (`POST …/deep-links/publication`); a 409 means there is no publication or the reviewed grant has changed. Every change stops the public sandboxes the notebook’s new public access does not cover, which disconnects their visitors on any of its links. A 503 `TEARDOWN_INCOMPLETE` means the change is saved but some sandboxes are still stopping. Refresh the link and retry with its current grant ID.',
 	security: SESSION_ONLY_SECURITY,
 	request: {
 		params: NotebookIdParam.extend(SlugParam.shape),
@@ -285,7 +279,7 @@ const rename = createRoute({
 	tags: ['App links'],
 	summary: 'Move an app link to a new slug',
 	description:
-		'Moves the link to the new slug with the same access and project integrations opt-in, then releases the old slug for reuse. Old URLs stop working. A 409 means the new slug is taken or the link changed since the caller read it. Renaming a public link requires a browser session and the `deep-link.publish` permission; it issues a new public grant, which stops every public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the rename is saved but some sandboxes are still stopping. Repeat the request under the new slug to retry.',
+		'Claims the new slug privately and releases the old slug before restoring public access. Old URLs stop working. A 409 means the new slug is taken or the link changed since the caller read it. Renaming a public link requires a browser session and the `deep-link.publish` permission; it issues a new public grant, which stops every public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the rename is saved but some sandboxes are still stopping. Repeat the request under the new slug to retry.',
 	request: {
 		params: NotebookIdParam.extend(SlugParam.shape),
 		body: jsonBody(z.strictObject({ registration_id: ulidString(), new_slug: DeepLinkSlugSchema })),
@@ -381,13 +375,13 @@ app.openapi(
 
 		if (body.access.mode === 'public') {
 			await authorizePublish(c, pid, nid, 'enable public access for an app link');
-			if (body.access.allow_project_integrations && !deps.publicApps?.allowProjectIntegrations) {
-				throw new ValidationError(
-					'Project integrations for public app links are disabled on this deployment',
-				);
-			}
-			// A publication is never deleted while it is active, so this cannot go stale.
-			if (!(await deps.services.publicPublications.current(pid, nid))) {
+			const binding = await deps.services.publicPublications.bindIntegrations(
+				pid,
+				nid,
+				deps.services.deepLinks,
+				publicationPolicy(deps),
+			);
+			if (!binding) {
 				throw new ConflictError(
 					'Publish the notebook for public links before making a link public',
 				);
@@ -398,7 +392,8 @@ app.openapi(
 				body.registration_id,
 				{
 					mode: 'public',
-					allow_project_integrations: body.access.allow_project_integrations,
+					approvedIntegrations: binding.approved.length > 0,
+					expected_grant_id: body.expected_grant_id,
 				},
 				user.id,
 			);
@@ -410,7 +405,7 @@ app.openapi(
 						project_id: pid,
 						notebook_id: nid,
 						slug: link.slug,
-						allow_project_integrations: Boolean(link.access.allow_project_integrations),
+						allow_project_integrations: binding.approved.length > 0,
 					})
 					.catch(() => {});
 			}
@@ -436,7 +431,7 @@ app.openapi(
 			slug,
 			target,
 			body.registration_id,
-			{ mode: 'inherit' },
+			{ mode: 'inherit', expected_grant_id: body.expected_grant_id },
 			user.id,
 		);
 		if (changed) {
@@ -462,12 +457,15 @@ app.openapi(publishPreview, async (c) => {
 	const deps = c.get('deps');
 	const { pid, nid } = c.req.valid('param');
 	await authorizePublish(c, pid, nid, 'review a public publication');
+	const access = await readPublicAccess(deps, pid, nid);
 	const preview = await deps.services.publicPublications.preview(pid, nid);
 	return c.json(
 		{
 			success: true as const,
 			data: {
 				...preview,
+				integrations_blocked: access?.blocked,
+				integrations: await reviewIntegrations(deps, pid),
 				publication: preview.publication && withoutSchemaVersion(preview.publication),
 				limits: {
 					max_files: PUBLIC_PUBLICATION_LIMITS.maxFiles,
@@ -483,6 +481,7 @@ app.openapi(activePublication, async (c) => {
 	const deps = c.get('deps');
 	const { pid, nid } = c.req.valid('param');
 	await authorizePublish(c, pid, nid, 'read a public publication');
+	await readPublicAccess(deps, pid, nid);
 	const publication = await deps.services.publicPublications.current(pid, nid);
 	return c.json(
 		{
@@ -505,6 +504,7 @@ app.openapi(publish, async (c) => {
 		nid,
 		c.req.valid('json'),
 		user.id,
+		() => reviewIntegrations(deps, pid),
 	);
 	if (changed) {
 		await deps.services.events
@@ -528,7 +528,12 @@ app.openapi(publish, async (c) => {
 			error: describeError(err),
 		}),
 	);
-	if (!(await retirePublicApps(deps, pid, nid))) {
+	const retired = await retirePublicApps(deps, pid, nid);
+	await deps.services.deepLinks.syncPublicationHints(
+		{ kind: 'app', project_id: pid, notebook_id: nid },
+		deps.services.publicPublications,
+	);
+	if (!retired) {
 		throw new TeardownIncompleteError(
 			'The publication is active. Some running sessions are still stopping.',
 		);
@@ -558,14 +563,7 @@ app.openapi(
 		const wasPublic = existing.access.mode === 'public';
 		if (wasPublic) {
 			await authorizePublish(c, pid, nid, 'rename a public app link');
-			if (
-				existing.access.allow_project_integrations &&
-				!deps.publicApps?.allowProjectIntegrations
-			) {
-				throw new ValidationError(
-					'Project integrations for public app links are disabled on this deployment',
-				);
-			}
+			await readPublicAccess(deps, pid, nid);
 		}
 		// The service refuses a link that became public after this check.
 		const link = await deps.services.deepLinks.rename(
@@ -591,7 +589,7 @@ app.openapi(
 				})
 				.catch(() => {});
 		}
-		if (!(await retirePublicApps(deps, pid, nid))) {
+		if (link.access.mode === 'public' && !(await retirePublicApps(deps, pid, nid))) {
 			throw new TeardownIncompleteError(
 				'The app link is renamed. Some running sessions are still stopping.',
 			);
@@ -611,12 +609,12 @@ app.openapi({ ...release, path: `${notebookPath}/:slug{[\\s\\S]+}`, hide: true }
 		deps,
 	);
 	await loadAuthorizedNotebookMeta(deps, project, nid, user, 'deep-link.manage');
-	await deps.services.deepLinks.release(
+	const retire = await deps.services.deepLinks.release(
 		slug,
 		{ kind: 'app', project_id: pid, notebook_id: nid },
 		c.req.valid('query').registration_id,
 	);
-	if (!(await retirePublicApps(deps, pid, nid))) {
+	if (retire && !(await retirePublicApps(deps, pid, nid))) {
 		throw new TeardownIncompleteError(
 			'The app link is removed. Some running sessions are still stopping.',
 		);

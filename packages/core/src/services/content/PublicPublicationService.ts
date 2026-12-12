@@ -1,18 +1,25 @@
 import { decodeTime, isValid, ulid } from 'ulidx';
 import type { z } from 'zod';
 import type { Bucket } from '../../ports/bucket';
-import { ConflictError, NotFoundError, ValidationError } from '../../errors';
-import type { NotebookId, ProjectId, UserId, VersionId } from '../../ids';
+import { UnavailableError, ConflictError, NotFoundError, ValidationError } from '../../errors';
+import { isPublicDeepLink } from '../../deepLinks';
+import type { DeepLinkService } from './DeepLinkService';
+import type { IntegrationEntry } from '../../ports/integrations';
+import type { ProjectIntegrationsService } from '../integrations/contracts';
+import { NotebookId, ProjectId } from '../../ids';
+import type { UserId, VersionId } from '../../ids';
 import { workspaceSourcePolicy } from '../../integrations/remoteWorkspace';
 import { paths } from '../../paths';
 import {
 	PUBLIC_PUBLICATION_LIMITS,
+	approvalsCurrent,
 	PublicPublicationHeadSchema,
 	PublicPublicationManifestSchema,
 	localImportClosure,
 	publicPublicationPathProblem,
 } from '../../publicPublication';
 import type {
+	ApprovedIntegration,
 	PublicPublicationFile,
 	PublicPublicationHead,
 	PublicPublicationManifest,
@@ -51,6 +58,8 @@ export interface PublicPublicationPreview {
 }
 
 export interface PublishPublicationInput {
+	expected_publication_id: string | null;
+	approved_integrations: ApprovedIntegration[];
 	version_id: string;
 	files: { path: string; sha256: string }[];
 }
@@ -68,6 +77,42 @@ export async function readPublicPublicationHead(
 	const key = paths.project(projectId).notebook(notebookId).publicPublication;
 	const object = await bucket.get(key);
 	return object ? readStored(PublicPublicationHeadSchema, object, key) : null;
+}
+
+export interface PublicationIntegrations {
+	enabled: boolean;
+	integrations?: ProjectIntegrationsService;
+}
+
+export function isPublicAppIntegration(entry: IntegrationEntry) {
+	return (
+		entry.scope === 'project' &&
+		entry.enabled &&
+		entry.kind !== 'mcp_server' &&
+		entry.kind !== 'otlp_traces'
+	);
+}
+
+export async function reviewProjectIntegrations(
+	{ enabled, integrations }: PublicationIntegrations,
+	pid: ProjectId,
+): Promise<ApprovedIntegration[]> {
+	if (!enabled || !integrations) return [];
+	return snapshotIntegrations(integrations, pid);
+}
+
+async function snapshotIntegrations(
+	integrations: ProjectIntegrationsService | undefined,
+	pid: ProjectId,
+) {
+	if (!integrations) throw new UnavailableError('Cannot verify public app integrations.');
+	return (await integrations.list(pid, { projectOnly: true }))
+		.filter(isPublicAppIntegration)
+		.map(({ id, name, kind, updated_at }) => ({ id, name, kind, revision: updated_at }));
+}
+
+class PublicationChangedError extends ConflictError {
+	readonly name = 'PublicationChangedError';
 }
 
 const drifted = (what: string) =>
@@ -88,7 +133,11 @@ export class PublicPublicationService {
 		notebookId: NotebookId,
 	): Promise<PublicPublicationManifest | null> {
 		const head = await readPublicPublicationHead(this.bucket, projectId, notebookId);
-		return head ? this.manifest(projectId, notebookId, head.publication_id) : null;
+		if (!head) return null;
+		const manifest = await this.manifest(projectId, notebookId, head.publication_id);
+		return head.legacy_approval
+			? { ...manifest, approved_integrations: head.legacy_approval.approved_integrations }
+			: manifest;
 	}
 
 	/**
@@ -123,6 +172,103 @@ export class PublicPublicationService {
 			listed.includes(manifest.entry_notebook) &&
 			listed.every((path) => publicPublicationPathProblem(path) === null);
 		return wellFormed ? manifest : null;
+	}
+
+	async bindProject(projectId: ProjectId, links: DeepLinkService, policy: PublicationIntegrations) {
+		const prefix = `projects/${projectId}/notebooks/`;
+		await mapWithConcurrency(
+			await listAllPrefixes(this.bucket, prefix),
+			COPY_CONCURRENCY,
+			async (key) => {
+				const id = key.slice(prefix.length).replace(/\/$/, '');
+				if (!NotebookId.is(id)) return;
+				try {
+					await this.bindIntegrations(projectId, id, links, policy);
+				} catch (error) {
+					// A concurrent publication already carries an explicit list.
+					if (!(error instanceof PublicationChangedError)) throw error;
+				}
+			},
+		);
+	}
+
+	async migrateIntegrationApproval(
+		key: string,
+		links: DeepLinkService,
+		policy: PublicationIntegrations,
+	) {
+		const match = /^projects\/([^/]+)\/notebooks\/([^/]+)\/public-publication\.json$/.exec(key);
+		if (match && ProjectId.is(match[1]) && NotebookId.is(match[2]))
+			await this.bindIntegrations(match[1], match[2], links, policy);
+	}
+
+	/** Conversion preserves the publication ID and existing visit tokens. */
+	async bindIntegrations(
+		projectId: ProjectId,
+		notebookId: NotebookId,
+		deepLinks: DeepLinkService,
+		policy: PublicationIntegrations,
+	) {
+		const manifest = await this.active(projectId, notebookId);
+		if (!manifest) return null;
+		if (manifest.approved_integrations)
+			return {
+				manifest,
+				approved: manifest.approved_integrations,
+				blocked: !policy.enabled && manifest.approved_integrations.length > 0,
+				legacy: undefined,
+			};
+		const key = paths.project(projectId).notebook(notebookId).publicPublication;
+		return withCasRetry(this.bucket, async (cas) => {
+			const object = await this.bucket.get(key);
+			if (!object) return null;
+			const head = await readStored(PublicPublicationHeadSchema, object, key);
+			if (head.publication_id !== manifest.publication_id)
+				throw new PublicationChangedError('The publication changed during conversion.');
+			if (!head.legacy_approval) {
+				const links = (
+					await deepLinks.list({ kind: 'app', project_id: projectId, notebook_id: notebookId })
+				).filter(isPublicDeepLink);
+				const included = links.filter((link) => link.access.allow_project_integrations);
+				head.legacy_approval = {
+					approved_integrations:
+						included.length > 0 ? await snapshotIntegrations(policy.integrations, projectId) : [],
+					included_grants: included.map((link) => link.access.grant_id),
+					excluded_grants: links
+						.filter((link) => !link.access.allow_project_integrations)
+						.map((link) => link.access.grant_id),
+				};
+				await cas.put(key, JSON.stringify(head), { onlyIfEtagMatches: object.etag });
+			}
+			const approved = head.legacy_approval.approved_integrations;
+			return {
+				manifest,
+				approved,
+				legacy: head.legacy_approval,
+				blocked: !policy.enabled && approved.length > 0,
+			};
+		});
+	}
+
+	async transferLegacyGrant(
+		projectId: ProjectId,
+		notebookId: NotebookId,
+		from: string,
+		to: string,
+	) {
+		const key = paths.project(projectId).notebook(notebookId).publicPublication;
+		await withCasRetry(this.bucket, async (cas) => {
+			const object = await this.bucket.get(key);
+			if (!object) return;
+			const head = await readStored(PublicPublicationHeadSchema, object, key);
+			const grants = [
+				head.legacy_approval?.excluded_grants,
+				head.legacy_approval?.included_grants,
+			].find((ids) => ids?.includes(from));
+			if (!grants) return;
+			grants.splice(grants.indexOf(from), 1, to);
+			await cas.put(key, JSON.stringify(head), { onlyIfEtagMatches: object.etag });
+		});
 	}
 
 	private async manifest(
@@ -197,6 +343,7 @@ export class PublicPublicationService {
 		notebookId: NotebookId,
 		input: PublishPublicationInput,
 		actor: UserId,
+		liveIntegrations?: () => Promise<ApprovedIntegration[]>,
 	): Promise<{ publication: PublicPublicationManifest; changed: boolean }> {
 		const committed = await this.committed(projectId, notebookId);
 		if (committed.versionId !== input.version_id) throw drifted('The notebook');
@@ -249,7 +396,10 @@ export class PublicPublicationService {
 			);
 		const files = read.map(({ file }) => file);
 		// An equivalent active publication makes this a retry of its teardown, not a new publish.
+		const approved = input.approved_integrations;
 		const equivalent = (manifest: PublicPublicationManifest) =>
+			manifest.approved_integrations?.length === approved.length &&
+			approvalsCurrent(approved, manifest.approved_integrations) &&
 			manifest.version_id === committed.versionId &&
 			manifest.files.length === files.length &&
 			files.every((file) =>
@@ -258,16 +408,25 @@ export class PublicPublicationService {
 				),
 			);
 		const assertVersion = async () => {
+			if (
+				approved.length > 0 &&
+				(!liveIntegrations || !approvalsCurrent(approved, await liveIntegrations()))
+			)
+				throw drifted('Project integrations');
 			if ((await this.committed(projectId, notebookId, false)).versionId !== input.version_id)
 				throw drifted('The notebook');
 		};
-		const active = await this.current(projectId, notebookId);
+		const initial = await readPublicPublicationHead(this.bucket, projectId, notebookId);
+		const active = initial && (await this.manifest(projectId, notebookId, initial.publication_id));
 		if (active && equivalent(active)) {
 			await assertVersion();
 			return { publication: active, changed: false };
 		}
 
 		const nb = paths.project(projectId).notebook(notebookId);
+		if ((initial?.publication_id ?? null) !== input.expected_publication_id)
+			throw drifted('The publication');
+		await assertVersion();
 		const publicationId = ulid(this.now());
 		const record = nb.publicPublicationRecord(publicationId);
 		let committing = false;
@@ -294,6 +453,7 @@ export class PublicPublicationService {
 				...(committed.commit ? { commit: committed.commit } : {}),
 				entry_notebook: committed.entry.path,
 				files,
+				approved_integrations: approved,
 				published_by: actor,
 				published_at: new Date(this.now()).toISOString(),
 			};
@@ -318,6 +478,8 @@ export class PublicPublicationService {
 					const current = await this.manifest(projectId, notebookId, head.publication_id);
 					if (equivalent(current)) return current;
 				}
+				if ((head?.publication_id ?? null) !== input.expected_publication_id)
+					throw drifted('The publication');
 				const next: PublicPublicationHead = {
 					schema_version: 1,
 					publication_id: publicationId,

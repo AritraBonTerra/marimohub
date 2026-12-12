@@ -1,3 +1,4 @@
+import { readPublicAccess, matchesPoolAccess, publicationPolicy } from './publicAccess';
 import type { PromiseMemo } from '@marimo-hub/core/async';
 import { weakMemo } from '@marimo-hub/core/cache';
 import { sessionResponseSchemas } from '@marimo-hub/core/session-response';
@@ -716,6 +717,20 @@ async function retireSessions(deps: ApiDeps, records: Session[]): Promise<boolea
 	return stopped.every(Boolean);
 }
 
+async function livePublicNotebooks(deps: ApiDeps, pid: ProjectId) {
+	const sessions = await listUnstoppedPublicApps(deps, pid);
+	return [...new Set(sessions.map((s) => s.notebook_id))];
+}
+
+function bindPublicApp(deps: ApiDeps, pid: ProjectId, nid: NotebookId) {
+	return deps.services.publicPublications.bindIntegrations(
+		pid,
+		nid,
+		deps.services.deepLinks,
+		publicationPolicy(deps),
+	);
+}
+
 /**
  * Retire the public sandboxes of a notebook (or whole project) that its current
  * public access does not cover, without disrupting authenticated member sessions.
@@ -725,19 +740,17 @@ export async function retirePublicApps(
 	deps: ApiDeps,
 	pid: ProjectId,
 	nid?: NotebookId,
+	integrationId?: string,
 ): Promise<boolean> {
 	const notebookIds = nid
 		? [nid]
-		: await listUnstoppedPublicApps(deps, pid).then(
-				(sessions) => [...new Set(sessions.map((s) => s.notebook_id))],
-				(err: unknown) => {
-					logPublicRetireFailure(pid, null, err);
-					return null;
-				},
-			);
+		: await livePublicNotebooks(deps, pid).catch((err: unknown) => {
+				logPublicRetireFailure(pid, null, err);
+				return null;
+			});
 	if (!notebookIds) return false;
 	const stopped = await mapWithConcurrency(notebookIds, BUCKET_SCAN_CONCURRENCY, (notebookId) =>
-		retireNotebookPublicApps(deps, pid, notebookId).catch((err: unknown) => {
+		retireNotebookPublicApps(deps, pid, notebookId, integrationId).catch((err: unknown) => {
 			logPublicRetireFailure(pid, notebookId, err);
 			return false;
 		}),
@@ -749,8 +762,13 @@ async function retireNotebookPublicApps(
 	deps: ApiDeps,
 	pid: ProjectId,
 	nid: NotebookId,
+	integrationId?: string,
 ): Promise<boolean> {
-	const readState = () => deps.services.deepLinks.publicAccessState(pid, nid);
+	if (integrationId) {
+		const binding = await bindPublicApp(deps, pid, nid);
+		if (!binding?.approved.some((entry) => entry.id === integrationId)) return true;
+	}
+	const readState = async () => readPublicAccess(deps, pid, nid);
 	const fences = await Promise.allSettled(
 		PUBLIC_APP_POOL_NAMESPACES.map((namespace) =>
 			fenceSupersededPublicApps(deps, namespace, pid, nid, readState, { reservations: true }),
@@ -762,7 +780,7 @@ async function retireNotebookPublicApps(
 	const stopped = await retireSessions(
 		deps,
 		sessions.filter(
-			(s) => (s.status !== 'running' && s.status !== 'starting') || s.public_access_state !== state,
+			(s) => (s.status !== 'running' && s.status !== 'starting') || !matchesPoolAccess(s, state),
 		),
 	);
 	const failed = fences.find((fence) => fence.status === 'rejected');

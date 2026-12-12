@@ -2,7 +2,7 @@ import { buildNotebookEntry } from './notebookMeta';
 import { jobIndexEntry } from '../jobs/JobsService';
 import { SYSTEM_ACTOR, UserId as UserIdValue } from '../../ids';
 import { ResumableUploads } from './ResumableUploads';
-import { ALL_APP_POOL_NAMESPACES, AppPoolStore } from '../runtime/AppPoolStore';
+import { appPoolStores } from '../runtime/AppPoolStore';
 import { EventService } from '../catalog/EventService';
 import { nextIsoTimestamp } from '../../utcDate';
 import type { Bucket } from '../../ports/bucket';
@@ -470,9 +470,7 @@ export class NotebookMoveService {
 			source_record: context.source,
 		}));
 		return this.runLeased(key, executor, async (save) => {
-			const poolStores = ALL_APP_POOL_NAMESPACES.map(
-				(namespace) => new AppPoolStore(this.bucket, undefined, namespace),
-			);
+			const poolStores = appPoolStores(this.bucket);
 			const uploads = new ResumableUploads(
 				this.bucket,
 				`${paths.project(source).notebook(nid).base}/uploads/`,
@@ -626,9 +624,7 @@ export class NotebookMoveService {
 				for (const runtime of move.runtimes) await this.unfence(destination, move.id, runtime);
 				const cleanup = moveCleanupBucket(this.bucket, save, 'source');
 				await this.owners.deepLinks.moveNotebook(source, destination, nid, cleanup);
-				const cleanupPools = ALL_APP_POOL_NAMESPACES.map(
-					(namespace) => new AppPoolStore(cleanup, undefined, namespace),
-				);
+				const cleanupPools = appPoolStores(cleanup);
 				for (const notebookId of notebookIds) {
 					for (const pools of cleanupPools)
 						await pools.finishNotebookMove(source, destination, notebookId);
@@ -717,9 +713,7 @@ export class NotebookMoveService {
 				await this.stampCatalog(source, nid, move.id, null, move.actor);
 				await this.assertCancellable(move, save);
 				const cleanup = moveCleanupBucket(this.bucket, save, 'cancellation');
-				const poolStores = ALL_APP_POOL_NAMESPACES.map(
-					(namespace) => new AppPoolStore(cleanup, undefined, namespace),
-				);
+				const poolStores = appPoolStores(cleanup);
 				for (const notebookId of [nid, ...move.runtimes]) {
 					// Keep ownership evidence outside the subtree: a dispatched storage write can
 					// arrive after this cancellation has removed every destination object.

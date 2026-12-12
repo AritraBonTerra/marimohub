@@ -2,7 +2,7 @@ import type { BackgroundWork } from '../../ports/backgroundWork';
 import type { Metrics } from '../../ports/metrics';
 import { NotFoundError } from '../../errors';
 import { logOperationalError } from '../../operationalLog';
-import { AppPoolStore } from './AppPoolStore';
+import { appPoolReaders } from './AppPoolStore';
 import { expireAppPresence, appOccupancy } from './AppPoolRouter';
 import { THUMBNAIL_MAINTENANCE_BUDGET_MS } from './captureThumbnail';
 import type { Bucket } from '../../ports/bucket';
@@ -143,15 +143,7 @@ export class SessionLifecycleService {
 		} catch {}
 
 		await this.sessions.reconcileSessionIndexes(sessions);
-		const poolReaders = {
-			authenticated: new AppPoolStore(this.bucket, undefined, 'authenticated').reader(),
-			public: new AppPoolStore(this.bucket, undefined, 'public').reader(),
-			'public-integrations': new AppPoolStore(
-				this.bucket,
-				undefined,
-				'public-integrations',
-			).reader(),
-		};
+		const poolReaders = appPoolReaders(this.bucket);
 		// Candidates: `running` sessions, plus any terminal record still holding a
 		// sandbox_id that has not been confirmed destroyed. The `expired` ones are
 		// the stale-heartbeat reaper's leak (record flipped, sandbox never touched);
@@ -215,7 +207,7 @@ export class SessionLifecycleService {
 
 				const pool =
 					sessionMode(s) === 'app'
-						? await poolReaders[sessionAppPoolNamespace(s)](s.project_id, s.notebook_id)
+						? await poolReaders.get(sessionAppPoolNamespace(s))!(s.project_id, s.notebook_id)
 						: null;
 				if (pool) expireAppPresence(pool, now);
 				const poolMember = pool?.members.find((member) => member.session_id === s.session_id);

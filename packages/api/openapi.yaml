@@ -3431,6 +3431,27 @@ components:
     PublicPublishPreview:
       type: object
       properties:
+        integrations:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+              name:
+                type: string
+              kind:
+                type: string
+              revision:
+                type: string
+            required:
+              - id
+              - name
+              - kind
+              - revision
+            additionalProperties: false
+        integrations_blocked:
+          type: boolean
         version_id:
           type: string
         commit:
@@ -3532,6 +3553,25 @@ components:
                   - sha256
                 additionalProperties: false
               maxItems: 1000
+            approved_integrations:
+              type: array
+              items:
+                type: object
+                properties:
+                  id:
+                    type: string
+                  name:
+                    type: string
+                  kind:
+                    type: string
+                  revision:
+                    type: string
+                required:
+                  - id
+                  - name
+                  - kind
+                  - revision
+                additionalProperties: false
             published_by:
               type: string
             published_at:
@@ -3562,6 +3602,7 @@ components:
             - max_total_bytes
           additionalProperties: false
       required:
+        - integrations
         - version_id
         - commit
         - saved_at
@@ -16557,11 +16598,12 @@ paths:
       summary: Enable or disable public access for an app link
       description: Enabling public access requires a browser session, the
         `deep-link.publish` permission, a notebook without security labels, and
-        a publication (`POST …/deep-links/publication`); a 409 means there is
-        none yet. Every change stops the public sandboxes the notebook’s new
-        public access does not cover, which disconnects their visitors on any of
-        its links. A 503 `TEARDOWN_INCOMPLETE` means the change is saved but
-        some sandboxes are still stopping. Repeat the request to retry.
+        a publication (`POST …/deep-links/publication`); a 409 means there is no
+        publication or the reviewed grant has changed. Every change stops the
+        public sandboxes the notebook’s new public access does not cover, which
+        disconnects their visitors on any of its links. A 503
+        `TEARDOWN_INCOMPLETE` means the change is saved but some sandboxes are
+        still stopping. Refresh the link and retry with its current grant ID.
       security: *a6
       parameters:
         - schema:
@@ -16596,6 +16638,11 @@ paths:
                 registration_id:
                   type: string
                   format: ulid
+                expected_grant_id:
+                  type:
+                    - string
+                    - 'null'
+                  format: ulid
                 access:
                   type: object
                   properties:
@@ -16604,13 +16651,12 @@ paths:
                       enum:
                         - inherit
                         - public
-                    allow_project_integrations:
-                      type: boolean
                   required:
                     - mode
                   additionalProperties: false
               required:
                 - registration_id
+                - expected_grant_id
                 - access
               additionalProperties: false
       responses:
@@ -16807,14 +16853,14 @@ paths:
       tags:
         - App links
       summary: Move an app link to a new slug
-      description: Moves the link to the new slug with the same access and project
-        integrations opt-in, then releases the old slug for reuse. Old URLs stop
-        working. A 409 means the new slug is taken or the link changed since the
-        caller read it. Renaming a public link requires a browser session and
-        the `deep-link.publish` permission; it issues a new public grant, which
-        stops every public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE`
-        means the rename is saved but some sandboxes are still stopping. Repeat
-        the request under the new slug to retry.
+      description: Claims the new slug privately and releases the old slug before
+        restoring public access. Old URLs stop working. A 409 means the new slug
+        is taken or the link changed since the caller read it. Renaming a public
+        link requires a browser session and the `deep-link.publish` permission;
+        it issues a new public grant, which stops every public sandbox of the
+        notebook. A 503 `TEARDOWN_INCOMPLETE` means the rename is saved but some
+        sandboxes are still stopping. Repeat the request under the new slug to
+        retry.
       parameters:
         - schema:
             type: string
@@ -17323,6 +17369,25 @@ paths:
                             - sha256
                           additionalProperties: false
                         maxItems: 1000
+                      approved_integrations:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            id:
+                              type: string
+                            name:
+                              type: string
+                            kind:
+                              type: string
+                            revision:
+                              type: string
+                          required:
+                            - id
+                            - name
+                            - kind
+                            - revision
+                          additionalProperties: false
                       published_by:
                         type: string
                       published_at:
@@ -17405,12 +17470,12 @@ paths:
         - App links
       summary: Publish the reviewed notebook version and files for public app links
       description: Copies the reviewed version and files into a new immutable
-        publication for the notebook’s public links. A 409 means the version or
-        a file changed since the review; the active publication is unchanged.
-        Publishing stops every public sandbox of the notebook. A 503
-        `TEARDOWN_INCOMPLETE` means the publication is active but some sandboxes
-        are still stopping. Repeating the same request retries the teardown
-        without publishing again.
+        publication for the notebook’s public links. A 409 means the
+        publication, version, files or approved integrations changed since the
+        review; the active publication is unchanged. Publishing stops every
+        public sandbox of the notebook. A 503 `TEARDOWN_INCOMPLETE` means the
+        publication is active but some sandboxes are still stopping. Repeating
+        the same request retries the teardown without publishing again.
       security: *a6
       parameters:
         - schema:
@@ -17434,6 +17499,30 @@ paths:
             schema:
               type: object
               properties:
+                expected_publication_id:
+                  type:
+                    - string
+                    - 'null'
+                  format: ulid
+                approved_integrations:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                      name:
+                        type: string
+                      kind:
+                        type: string
+                      revision:
+                        type: string
+                    required:
+                      - id
+                      - name
+                      - kind
+                      - revision
+                    additionalProperties: false
                 version_id:
                   type: string
                   minLength: 1
@@ -17457,6 +17546,8 @@ paths:
                   description: The extra workspace files to publish, exactly as reviewed. The
                     entry notebook and `pyproject.toml` are always published.
               required:
+                - expected_publication_id
+                - approved_integrations
                 - version_id
               additionalProperties: false
       responses:
@@ -17504,6 +17595,25 @@ paths:
                             - sha256
                           additionalProperties: false
                         maxItems: 1000
+                      approved_integrations:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            id:
+                              type: string
+                            name:
+                              type: string
+                            kind:
+                              type: string
+                            revision:
+                              type: string
+                          required:
+                            - id
+                            - name
+                            - kind
+                            - revision
+                          additionalProperties: false
                       published_by:
                         type: string
                       published_at:

@@ -1,3 +1,5 @@
+import type { LaunchPublication } from '../publicAccess';
+import { readPublicAccess, sessionAccessState, matchesPublicState } from '../publicAccess';
 import { Millis } from '@marimo-hub/core/duration';
 import { supportsSandboxPublishRequest } from './publishRequestSupport';
 import { sha256Hex } from '@marimo-hub/core/sha256';
@@ -25,7 +27,6 @@ import type {
 	Project,
 	ProjectId,
 	MarimoConfigContributor,
-	PublicPublicationManifest,
 	Session,
 	SessionAdmissionRecord,
 	SessionMode,
@@ -1527,9 +1528,8 @@ export interface PublicSessionAccess {
 	registrationId: string;
 	grantId: string;
 	/** The only source a public launch reads: its staged files, never the live workspace. */
-	publication: PublicPublicationManifest;
+	publication: LaunchPublication;
 	visitId: string;
-	allowProjectIntegrations: boolean;
 	config: PublicAppsConfig;
 }
 
@@ -1838,11 +1838,7 @@ async function startNotebookSessionOnce(
 	const { deps, user, pid, nid, body, request, publicAccess } = input;
 	const { sessions, projects, notebooks } = deps.services;
 	const mode: SessionMode = publicAccess ? 'app' : (body?.mode ?? 'edit');
-	const publicPoolNamespace: AppPoolNamespace = publicAccess
-		? publicAccess.allowProjectIntegrations
-			? 'public-integrations'
-			: 'public'
-		: 'authenticated';
+	const publicPoolNamespace: AppPoolNamespace = publicAccess ? 'public' : 'authenticated';
 	const sessionOwnerId: UserId = publicAccess ? publicAppSessionOwner(nid) : user.id;
 	const poolActorId: UserId = publicAccess ? publicAppVisitActor(publicAccess.visitId) : user.id;
 	const lifetime = input.lifetime;
@@ -1939,9 +1935,11 @@ async function startNotebookSessionOnce(
 		: undefined;
 	if (previewRecord && !previewAvailable(previewRecord))
 		throw new NotFoundError('Preview not found');
-	const publicAccessState = publicAccess
+	const integrated = (publicAccess?.publication.approved_integrations.length ?? 0) > 0;
+	const admissionState = publicAccess
 		? await deps.services.deepLinks.publicAccessState(pid, nid)
 		: null;
+	const publicAccessState = sessionAccessState(admissionState, integrated);
 	const assertPublicAccessCurrent = async () => {
 		if (!publicAccess) return;
 		const liveLink = await deps.services.deepLinks.resolvePublic(publicAccess.slug);
@@ -1949,22 +1947,19 @@ async function startNotebookSessionOnce(
 			!isPublicDeepLink(liveLink) ||
 			liveLink.registration_id !== publicAccess.registrationId ||
 			liveLink.access.grant_id !== publicAccess.grantId ||
-			(publicAccess.config.allowProjectIntegrations &&
-				liveLink.access.allow_project_integrations === true) !==
-				publicAccess.allowProjectIntegrations ||
 			liveLink.target.project_id !== pid ||
 			liveLink.target.notebook_id !== nid
 		) {
 			throw new NotFoundError('App link not found');
 		}
-		const [state, publication] = await Promise.all([
-			deps.services.deepLinks.publicAccessState(pid, nid),
-			deps.services.publicPublications.active(pid, nid),
-		]);
+		const live = await readPublicAccess(deps, pid, nid, publicAccess.grantId);
 		// The state read at admission may already name a newer publication than this launch serves.
 		if (
-			state !== publicAccessState ||
-			publication?.publication_id !== publicAccess.publication.publication_id
+			!live ||
+			live.state !== admissionState ||
+			live.publication.approved_integrations.length !==
+				publicAccess.publication.approved_integrations.length ||
+			live.publication.publication_id !== publicAccess.publication.publication_id
 		) {
 			throw new ConflictError('Public access to this app changed. Retry shortly.');
 		}
@@ -2294,6 +2289,7 @@ async function startNotebookSessionOnce(
 	const publicAdmissions = new PublicAdmissionStore(deps.bucket);
 	const admissionInput = {
 		clientHash: publicAccess?.clientHash,
+		integrated,
 		projectId: pid,
 		notebookId: nid,
 		userId: poolActorId,
@@ -2364,7 +2360,14 @@ async function startNotebookSessionOnce(
 		}
 		if (publicAccess) {
 			await assertPublicAccessCurrent();
-			if (reusableCandidate.public_access_state !== publicAccessState) {
+			if (
+				reusableCandidate.public_access_state !== publicAccessState ||
+				!matchesPublicState(
+					reusableCandidate,
+					admissionState,
+					publicAccess.publication.approved_integrations,
+				)
+			) {
 				await appPool.invalidate(pid, nid, reusableCandidate.session_id);
 				throw new ConflictError('The app session ended. Retry shortly.');
 			}
@@ -2682,10 +2685,9 @@ async function startNotebookSessionOnce(
 				project,
 				workload: sessionWorkload,
 				principal: { userId: sessionOwnerId, email: publicAccess ? '' : user.email },
-				restricted: publicAccess
-					? !publicAccess.allowProjectIntegrations
-					: restrictedViewerCredentials,
+				restricted: publicAccess ? !integrated : restrictedViewerCredentials,
 				scope: publicAccess ? 'project-only' : 'all',
+				approved: publicAccess?.publication.approved_integrations,
 				federatedCredentials: publicAccess ? undefined : federatedCredentials,
 				onRendered: (render) => {
 					observer.tag('integrations_rendered_count', render.attachments.length);
@@ -2913,7 +2915,7 @@ async function startNotebookSessionOnce(
 							project_id: pid,
 							notebook_id: nid,
 							session_id: sessionId,
-							integrations: publicAccess.allowProjectIntegrations,
+							integrations: false,
 							expires_at:
 								admission!.member.operation_expires_at +
 								publicAccess.config.maxLifetimeMs +
@@ -2926,6 +2928,7 @@ async function startNotebookSessionOnce(
 					await enforceSessionCap(deps, mode, pid, user.id, temporaryToRetire?.session_id);
 				}
 				envResolution = startEnvResolution();
+				if (integrated) await envResolution.sessionEnv;
 			})
 			.step('warm_sandbox', async () => {
 				if (publicAccess) return;
@@ -2986,9 +2989,6 @@ async function startNotebookSessionOnce(
 							...(publicAccess
 								? {
 										audience: 'public' as const,
-										...(publicAccess.allowProjectIntegrations
-											? { allow_project_integrations: true }
-											: {}),
 										public_access_state: publicAccessState ?? undefined,
 									}
 								: {}),

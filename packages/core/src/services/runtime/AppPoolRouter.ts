@@ -40,6 +40,7 @@ export const AppPoolMemberSchema = z.object({
 	operation_expires_at: z.number(),
 	idle_since: z.number().optional(),
 	legacy: z.boolean().optional(),
+	integrated: z.boolean().optional(),
 	replaces_session_id: z.string().refine(SessionId.is).optional(),
 });
 
@@ -206,7 +207,10 @@ export function routeApp(
 	const eligible = next.members.filter((member) =>
 		isEligibleAppMember(member, input.versionId, input.now, policy.admissionWindowMs),
 	);
-	const available = eligible
+	const sameKind = eligible.filter(
+		(member) => !!member.integrated === !!input.reservation.integrated,
+	);
+	const available = sameKind
 		.filter(
 			(member) =>
 				policy.maxVisitsPerSession === undefined || occupancy(member) < policy.maxVisitsPerSession,
@@ -221,7 +225,7 @@ export function routeApp(
 	let member = available[0];
 	const kind = member ? 'reuse' : 'reserve';
 	if (!member) {
-		if (!hasSessionCapacity(policy, eligible)) {
+		if (!hasSessionCapacity(policy, sameKind)) {
 			return { pool: next, decision: { kind: 'busy' } };
 		}
 		member = structuredClone(input.reservation);

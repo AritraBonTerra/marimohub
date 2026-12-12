@@ -1853,7 +1853,7 @@ export const CONFIG_SPEC: ConfigGroup[] = [
 						id: 'MARIMOHUB_PUBLIC_APPS_ALLOW_INTEGRATIONS',
 						name: 'Public app project integrations opt-in',
 						description:
-							'Allow project managers to opt individual public app links into injecting that project’s own integrations (`off` | `on`). WIF, org integrations, AI proxy, and MCP remain disabled.',
+							'Allow project managers to approve specific project integration revisions when publishing public apps (`off` | `on`). Turning this off blocks links with approvals but preserves their revisions, including snapshots taken while off. WIF, org integrations, AI proxy, and MCP remain disabled.',
 						default: 'off',
 					},
 					{
@@ -1881,7 +1881,7 @@ export const CONFIG_SPEC: ConfigGroup[] = [
 						id: 'MARIMOHUB_PUBLIC_APPS_MAX_SESSIONS_PER_CLIENT_PER_NOTEBOOK',
 						name: 'Public sandboxes per client per notebook',
 						description:
-							'Distinct sandboxes per client on one notebook across both pools. Draining sandboxes and those past their admission window are excluded from this limit so viewers behind a shared IP can start replacements. Both still count toward the overall client and deployment caps.',
+							'Distinct sandboxes per client on one notebook across both integration scopes. Draining sandboxes, those past their admission window and those in the retiring legacy integrations pool count only toward the overall client and deployment caps.',
 						default: '2',
 					},
 					{
@@ -1909,7 +1909,7 @@ export const CONFIG_SPEC: ConfigGroup[] = [
 						id: 'MARIMOHUB_PUBLIC_APPS_MAX_SESSIONS_PER_VERSION',
 						name: 'Max public app sessions per version',
 						description:
-							'Maximum public sandboxes accepting new visits per notebook version (must be >= 1). Sandboxes past their admission window still count toward the deployment cap.',
+							'Maximum public sandboxes accepting new visits per notebook version (must be >= 1). Credential-free sandboxes and sandboxes with integrations have separate limits. Sandboxes past their admission window still count toward the deployment cap.',
 						default: '2',
 					},
 					{

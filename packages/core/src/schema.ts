@@ -1150,7 +1150,7 @@ export const SessionSchema = z.looseObject({
 	mode: z.enum(SESSION_MODES).optional(),
 	/** Absent = `authenticated`; `public` sessions live in dedicated public app pools. */
 	audience: z.enum(['authenticated', 'public']).optional(),
-	/** Only set on `audience: 'public'` sessions opted into project-scoped integrations. */
+	/** Legacy public sessions in the separate integrations pool. New sessions share the public pool. */
 	allow_project_integrations: z.boolean().optional(),
 	/**
 	 * Only set on `audience: 'public'` sessions: the notebook's `publicAccessState` when the

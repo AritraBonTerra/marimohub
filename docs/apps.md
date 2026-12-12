@@ -142,7 +142,7 @@ uses the same notebook pool and visit assignments.
 </figure>
 
 Select the pencil icon to rename a link. The link keeps its access, including
-public access and the project integrations opt-in, and its old name is released.
+public access, and its old name is released.
 Old URLs stop working; share the new one. Renaming a public link counts as a
 public access change (see below), so its visitors must reopen the app.
 
@@ -159,7 +159,7 @@ individual app links publicly accessible without sign-in.
 
 1. Set `MARIMOHUB_PUBLIC_APP_LINKS=on` (default `off`).
 2. Optionally set `MARIMOHUB_PUBLIC_APPS_ALLOW_INTEGRATIONS=on` (default `off`)
-   to allow managers to opt individual public links into **project-scoped**
+   to allow managers to approve **project-scoped**
    integrations (such as read-only database connections or custom environment
    variables). Visitors of such a link can make the notebook's approved queries
    run with the project's integration credentials. Use read-only credentials.
@@ -186,14 +186,21 @@ for synced notebooks, and its file count. When the notebook has a newer version,
 one publication. Publishing again replaces it and stops the notebook's public
 sandboxes, so current visitors are disconnected and reopen the app to get the
 new version. Making the last link private keeps the publication.
-When the deployment allows project integrations, the review also offers
-**Include this project’s integrations** for the notebook's public links. It
-starts checked only if every public link already includes them, and publishing
-applies the choice to each public link.
+Select each project integration the app needs. The review keeps approved
+integrations selected at their current revisions and leaves new ones unchecked.
+Editing, disabling, or removing an approved integration blocks links that use it
+until a manager reviews and publishes again. Turning off the integrations gate
+blocks those links while the gate is closed. Reopening it restores access if
+the approved revisions are still current. Older opted-in links keep a snapshot
+of eligible project integrations taken at conversion, even if the gate is closed.
+Later additions require a new publication. External secret values can rotate
+independently of the reviewed configuration.
 
 Scripts can use the same flow from an interactive browser session:
 `GET …/deep-links/publish-preview`, then `POST …/deep-links/publication` with
-the reviewed `version_id` and `files`. `GET …/deep-links/publication` returns the
+the reviewed `version_id`, `files`, `approved_integrations` and
+`expected_publication_id` (null for a first publication). Access changes
+require the current `expected_grant_id` (null for a private link). `GET …/deep-links/publication` returns the
 active publication. `POST …/deep-links/{slug}/rename` with the link's
 `registration_id` and a `new_slug` renames a link.
 
@@ -201,10 +208,9 @@ Key isolation guarantees:
 
 - **Dedicated public pools.** Public visits never share a sandbox with
   authenticated app pools. By default, public apps run credential-free (no
-  integrations, no WIF, no AI proxy, no MCP). When a manager explicitly enables
-  project-scoped integrations on a link, that link uses a separate public pool
-  from credential-free links and still omits org-wide integrations, WIF, AI
-  proxy, and MCP.
+  integrations, no WIF, no AI proxy, no MCP). Public links share a notebook pool.
+  A sandbox with approved integrations never serves a credential-free link.
+  Organization integrations, WIF, AI proxy, and MCP stay disabled.
 - **Security labels and moves fail closed.** Notebooks or projects with security
   labels cannot be made public. Applying a security label makes public links
   private and retires active public sandboxes. A notebook cannot move to another
@@ -244,8 +250,12 @@ Key isolation guarantees:
   `MARIMOHUB_PUBLIC_APPS_MAX_VISITS_PER_SESSION`,
   `MARIMOHUB_PUBLIC_APPS_MAX_LIFETIME_SECONDS`, and
   `MARIMOHUB_PUBLIC_APPS_IDLE_TIMEOUT_SECONDS`).
+  The per-version limit applies separately to credential-free sandboxes and
+  sandboxes with integrations.
 - **Shared audiences.** A client can hold four sandboxes across the deployment,
   including up to two per notebook, and reserve four new sandboxes per minute.
+  Sandboxes in the retiring legacy integrations pool count toward the overall
+  client and deployment limits but are exempt from the per-notebook client limit.
   Viewers sharing a network and sandbox count once. The starter holds its slot
   until teardown. Other clients release theirs when their visits expire.
   A new visit has 60 seconds to heartbeat or poll a running app, which renews

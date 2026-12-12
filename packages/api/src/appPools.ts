@@ -1,3 +1,4 @@
+import { readPublicAccess, matchesPoolAccess } from './publicAccess';
 import { BoundedLruMap, weakMemo } from '@marimo-hub/core/cache';
 import {
 	AppPoolService,
@@ -21,6 +22,7 @@ import {
 	RECLAIM_PROVISION_GRACE_MS,
 	SessionRetirer,
 	sessionAudience,
+	sessionAppPoolNamespace,
 	sessionSandbox,
 	sessionMode,
 } from '@marimo-hub/core';
@@ -42,14 +44,21 @@ function missingOnly(error: unknown) {
 	throw error;
 }
 
-export async function sweepAppPools(
-	deps: Pick<
-		ApiDeps,
-		'bucket' | 'services' | 'compute' | 'policy' | 'metrics' | 'backgroundWork' | 'publicApps'
-	> & {
-		sandbox: Pick<ApiDeps['sandbox'], 'persistWorkspace' | 'workdir' | 'sessionLifetime'>;
-	},
-): Promise<void> {
+type PoolSweepDeps = Pick<
+	ApiDeps,
+	| 'bucket'
+	| 'services'
+	| 'compute'
+	| 'policy'
+	| 'metrics'
+	| 'backgroundWork'
+	| 'publicApps'
+	| 'integrations'
+> & {
+	sandbox: Pick<ApiDeps['sandbox'], 'persistWorkspace' | 'workdir' | 'sessionLifetime'>;
+};
+
+export async function sweepAppPools(deps: PoolSweepDeps): Promise<void> {
 	const { sessions } = deps.services;
 	const inert = inertPools(deps.bucket);
 	const cached = inert.etags;
@@ -299,7 +308,7 @@ export async function fenceSupersededPublicApps(
 	namespace: AppPoolNamespace,
 	pid: ProjectId,
 	nid: NotebookId,
-	readState: () => Promise<string | null>,
+	readState: () => ReturnType<typeof readPublicAccess>,
 	{ reservations }: { reservations: boolean },
 ): Promise<boolean> {
 	const store = new AppPoolStore(deps.bucket, deps.metrics, namespace);
@@ -321,7 +330,7 @@ export async function fenceSupersededPublicApps(
 	const superseded = new Set(
 		members
 			.filter(({ session }) =>
-				session ? session.public_access_state !== state : reservations || state === null,
+				session ? !matchesPoolAccess(session, state) : reservations || state === null,
 			)
 			.map(({ id }) => id),
 	);
@@ -330,12 +339,7 @@ export async function fenceSupersededPublicApps(
 }
 
 async function sweepPublicAppPools(
-	deps: Pick<
-		ApiDeps,
-		'bucket' | 'services' | 'compute' | 'policy' | 'metrics' | 'backgroundWork' | 'publicApps'
-	> & {
-		sandbox: Pick<ApiDeps['sandbox'], 'persistWorkspace' | 'workdir' | 'sessionLifetime'>;
-	},
+	deps: PoolSweepDeps,
 	readSessions: (
 		pid: ProjectId,
 	) => ReturnType<ApiDeps['services']['sessions']['listActiveByProject']>,
@@ -355,7 +359,7 @@ async function sweepPublicAppPools(
 			else deps.metrics?.gauge(name, value, tags);
 		},
 	};
-	const { deepLinks, projects, notebooks } = deps.services;
+	const { projects, notebooks } = deps.services;
 	const publicPolicy = deps.publicApps?.poolPolicy ?? DEFAULT_APP_POOL_POLICY;
 	let cursor: string | undefined;
 	do {
@@ -393,7 +397,7 @@ async function sweepPublicAppPools(
 						(session) =>
 							session.notebook_id === nid &&
 							sessionAudience(session) === 'public' &&
-							Boolean(session.allow_project_integrations) === isIntegrations,
+							sessionAppPoolNamespace(session) === namespace,
 					)
 				) {
 					return;
@@ -406,7 +410,7 @@ async function sweepPublicAppPools(
 					nid,
 					async () => {
 						if (!deps.publicApps) return null;
-						if (isIntegrations && !deps.publicApps.allowProjectIntegrations) return null;
+
 						const [project, meta] = await Promise.all([
 							projects.getProject(pid, { consistency: 'validated' }).catch(missingOnly),
 							notebooks.getNotebookMeta(pid, nid).catch(missingOnly),
@@ -420,7 +424,7 @@ async function sweepPublicAppPools(
 							meta.security_labels !== undefined
 						)
 							return null;
-						return deepLinks.publicAccessState(pid, nid);
+						return readPublicAccess(deps, pid, nid);
 					},
 					{ reservations: false },
 				);

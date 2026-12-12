@@ -15,6 +15,7 @@ import {
 	sessionCredentialSubject,
 } from '@marimo-hub/core';
 import type {
+	ApprovedIntegration,
 	AuthenticatedPrincipal,
 	Project,
 	ProjectId,
@@ -203,6 +204,7 @@ export async function resolveGitHubTokenVars(
 
 export interface IntegrationRenderOptions extends IntegrationWorkloadContext {
 	project?: Project;
+	approved?: readonly ApprovedIntegration[];
 	projectId: ProjectId;
 	restricted: boolean;
 	/** Defaults to `'all'`. Public apps use `'project-only'` so org integrations and WIF stay excluded. */
@@ -223,7 +225,10 @@ export async function resolveIntegrationRender(
 	deps: Pick<ApiDeps, 'integrations'> & Partial<Pick<ApiDeps, 'wif'>>,
 	options: IntegrationRenderOptions,
 ): Promise<SessionRender | undefined> {
-	if (!(deps.integrations && !options.restricted)) return;
+	if (!(deps.integrations && !options.restricted)) {
+		if (options.approved?.length) throw new UnavailableError('Approved integrations unavailable.');
+		return;
+	}
 	try {
 		const resolveFederatedCredentials =
 			options.scope === 'project-only'
@@ -236,10 +241,25 @@ export async function resolveIntegrationRender(
 			workload: options.workload,
 			principal: options.principal,
 			...(options.scope ? { scope: options.scope } : {}),
+			...(options.approved && {
+				allowedIds: options.approved.map((entry) => entry.id),
+				approvedRevisions: new Map(options.approved.map((entry) => [entry.id, entry.revision])),
+			}),
 			...(options.workload.kind === 'session' &&
 				options.personalOAuth && { personalOAuth: options.personalOAuth }),
 			...(resolveFederatedCredentials ? { resolveFederatedCredentials } : {}),
 		});
+		if (
+			options.approved &&
+			(!render ||
+				render.attachments.length !== options.approved.length ||
+				!options.approved.every((entry) =>
+					render.attachments.some(
+						(pin) => pin.id === entry.id && pin.kind === entry.kind && pin.name === entry.name,
+					),
+				))
+		)
+			throw new UnavailableError('Approved integrations unavailable.');
 		if (render) options.onRendered?.(render);
 		return render;
 	} catch (err) {

@@ -341,6 +341,15 @@ These features require explicit integration configuration:
 
 Disabling an integration affects future launches or requests. External writes and script side effects remain.
 Existing sessions and HTML exports can retain previous integration content.
+Public apps receive only the project integrations approved at publication.
+For older opted-in links, the hub records eligible project integrations and
+their revisions once at conversion, even when integration access is off.
+Disabling access blocks affected links without changing approvals. Restoring
+access requires the recorded revisions to remain current.
+A revision pins the hub configuration. External secret references can rotate
+independently, so a new sandbox can resolve a different value without a hub
+revision or automatic retirement of existing sandboxes.
+
 See [Changes and removal](./integrations.md#changes-and-removal) for cleanup behavior.
 
 ## Request safety

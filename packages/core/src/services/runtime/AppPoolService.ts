@@ -41,6 +41,7 @@ import { isTerminal, sessionAppPoolNamespace, sessionMode } from './sessionState
 import type { AppPoolNamespace } from './sessionState';
 
 interface AppPoolRequest {
+	integrated?: boolean;
 	clientHash?: string;
 	projectId: ProjectId;
 	notebookId: NotebookId;
@@ -123,6 +124,7 @@ export class AppPoolService {
 			sandbox_id: createSandboxId(),
 			user_id: input.userId,
 			source_version_id: input.versionId,
+			...(input.integrated && { integrated: true }),
 			state: 'starting',
 			created_at: now,
 			operation_token: crypto.randomUUID(),

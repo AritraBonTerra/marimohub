@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, screen, waitFor } from '@testing-library/react';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { toast } from 'sonner';
 import { onlineManager } from '@tanstack/react-query';
 import { deepLinkKeys } from '@/api/deepLinks';
@@ -481,6 +481,7 @@ describe('AppLinksDialog publication review', () => {
 		size_bytes: 4,
 		preselected,
 	});
+	const integration = { id: 'integration', name: 'analytics', kind: 'postgres', revision: 'rev1' };
 	const previewFor = (helpersHash: string) => ({
 		version_id: 'ver_2',
 		commit: null,
@@ -493,10 +494,12 @@ describe('AppLinksDialog publication review', () => {
 			file('other.csv', hash('o'), false),
 		],
 		publication: null,
+		integrations: [integration],
 		limits: { max_files: 50, max_file_bytes: 1, max_total_bytes: 1 },
 	});
 	const published = {
 		publication_id: '01ARZ3NDEKTSV4RRFFQ69G5FAX',
+		approved_integrations: [integration],
 		notebook_id: 'nb-1',
 		version_id: 'ver_1',
 		commit: 'abcdef1234567890',
@@ -511,15 +514,16 @@ describe('AppLinksDialog publication review', () => {
 		publication = null as typeof published | null,
 		links = [saved] as { slug: string; registration_id: string; access?: object }[],
 		drift = false,
+		integrations = [integration],
+		blocked = false,
+		allowIntegrations = true,
 		publicationFails = false,
 		labeled = false,
 		notebookFails = false,
 		teardownIncomplete = false,
-		patchTeardownOnce = false,
 		files = undefined as ReturnType<typeof file>[] | undefined,
 	} = {}) {
 		const state = { publication, links };
-		const order: string[] = [];
 		let publicationLookups = 0;
 		const failing = { notebook: notebookFails };
 		const posts: unknown[] = [];
@@ -535,7 +539,6 @@ describe('AppLinksDialog publication review', () => {
 				);
 				const method = init?.method ?? 'GET';
 				if (pathname.endsWith('/deep-links/publication') && method === 'POST') {
-					order.push('publish');
 					posts.push(JSON.parse(String(init?.body)));
 					if (drifting) {
 						drifting = false;
@@ -563,22 +566,19 @@ describe('AppLinksDialog publication review', () => {
 					return ok({
 						...previewFor(hash(++previews === 1 ? 'a' : 'b')),
 						...(files ? { files } : {}),
+						integrations,
+						integrations_blocked: blocked,
 						publication: state.publication,
 					});
 				if (method === 'PATCH') {
-					order.push('patch');
 					patches.push({ path: pathname, ...(JSON.parse(String(init?.body)) as object) });
-					if (patchTeardownOnce && patches.length === 1)
-						return jsonError(
-							'TEARDOWN_INCOMPLETE',
-							'The change is saved. Some running sessions are still stopping.',
-							503,
-						);
 					return ok({ ...saved, access: { mode: 'public' } });
 				}
 				if (pathname.endsWith('/deep-links')) return ok(state.links);
 				if (pathname.endsWith('/capabilities'))
-					return ok({ public_app_links: { available: true, allow_project_integrations: true } });
+					return ok({
+						public_app_links: { available: true, allow_project_integrations: allowIntegrations },
+					});
 				if (pathname.endsWith('/notebooks/nb-1') && failing.notebook)
 					return jsonError('SERVICE_UNAVAILABLE', 'Unavailable', 503);
 				if (pathname.endsWith('/notebooks/nb-1'))
@@ -601,7 +601,6 @@ describe('AppLinksDialog publication review', () => {
 			publicationLookups: () => publicationLookups,
 			failing,
 			state,
-			order,
 		};
 	}
 
@@ -624,6 +623,8 @@ describe('AppLinksDialog publication review', () => {
 			expect(t.posts).toEqual([
 				{
 					version_id: 'ver_2',
+					expected_publication_id: null,
+					approved_integrations: [],
 					files: [
 						{ path: 'data.csv', sha256: hash('d') },
 						{ path: 'helpers.py', sha256: hash('a') },
@@ -649,12 +650,12 @@ describe('AppLinksDialog publication review', () => {
 		await user.click(screen.getByRole('button', { name: 'Make public' }));
 		const data = await screen.findByRole('checkbox', { name: 'data/' });
 		// Folders come first and only the one holding a preselected file starts expanded.
-		expect(screen.getAllByRole('checkbox').map((box) => box.getAttribute('aria-label'))).toEqual([
-			'data/',
-			'lib/',
-			'lib/util.py',
-			'helpers.py',
-		]);
+		expect(
+			within(screen.getByRole('group', { name: 'Workspace files' }))
+				.getAllByRole('checkbox')
+				.map((box) => box.getAttribute('aria-label'))
+				.filter(Boolean),
+		).toEqual(['data/', 'lib/', 'lib/util.py', 'helpers.py']);
 		expect(screen.getByRole('button', { name: 'data' })).toHaveAttribute('aria-expanded', 'false');
 		expect(screen.getByRole('checkbox', { name: 'lib/' })).toBeChecked();
 		expect(screen.getByText('2 of 5 selected')).toBeInTheDocument();
@@ -680,6 +681,8 @@ describe('AppLinksDialog publication review', () => {
 			expect(t.posts).toEqual([
 				{
 					version_id: 'ver_2',
+					expected_publication_id: null,
+					approved_integrations: [],
 					files: [
 						{ path: 'helpers.py', sha256: hash('a') },
 						{ path: 'data/raw/b.csv', sha256: hash('2') },
@@ -690,133 +693,30 @@ describe('AppLinksDialog publication review', () => {
 		);
 	});
 
-	it.each([
-		['opts every public link in', true],
-		['opts every public link out', false],
-	])('republishing %s, changing only links that differ', async (_, include) => {
-		const user = setupUser();
-		const t = setup({
-			publication: { ...published, version_id: 'ver_2' },
-			links: [
-				{ ...saved, access: { mode: 'public', allow_project_integrations: true } },
-				{
-					slug: 'plain',
-					registration_id: '01ARZ3NDEKTSV4RRFFQ69G5FAW',
-					access: { mode: 'public' },
-				},
-				{ slug: 'private', registration_id: '01ARZ3NDEKTSV4RRFFQ69G5FAY' },
-			],
-		});
-		await user.click(await screen.findByRole('button', { name: 'Review and republish' }));
-		const optIn = await screen.findByRole('checkbox', {
-			name: /Include this project’s integrations/,
-		});
-		expect(optIn).not.toBeChecked();
-		if (include) {
-			await user.click(optIn);
-			expect(screen.getByText(/approved queries run with the project’s integration/)).toBeVisible();
-		}
-		await user.click(screen.getByRole('button', { name: 'Publish' }));
-		await waitFor(() => expect(t.posts).toHaveLength(1));
-		await waitFor(() =>
-			expect(t.patches).toEqual([
-				include
-					? {
-							path: '/api/v1/projects/proj-1/notebooks/nb-1/deep-links/plain',
-							registration_id: '01ARZ3NDEKTSV4RRFFQ69G5FAW',
-							access: { mode: 'public', allow_project_integrations: true },
-						}
-					: {
-							path: '/api/v1/projects/proj-1/notebooks/nb-1/deep-links/sales',
-							registration_id: saved.registration_id,
-							access: { mode: 'public', allow_project_integrations: false },
-						},
-			]),
-		);
-	});
-
-	it('updates every public link even when one reports sessions still stopping', async () => {
-		const user = setupUser();
-		const t = setup({
-			publication: { ...published, version_id: 'ver_2' },
-			links: [
-				{ ...saved, access: { mode: 'public', allow_project_integrations: true } },
-				{
-					slug: 'second',
-					registration_id: '01ARZ3NDEKTSV4RRFFQ69G5FAW',
-					access: { mode: 'public', allow_project_integrations: true },
-				},
-			],
-			patchTeardownOnce: true,
-		});
-		await user.click(await screen.findByRole('button', { name: 'Review and republish' }));
-		await user.click(
-			await screen.findByRole('checkbox', { name: /Include this project’s integrations/ }),
-		);
-		await user.click(screen.getByRole('button', { name: 'Publish' }));
-		await waitFor(() =>
-			expect(t.patches.map((patch) => (patch as { path: string }).path)).toEqual([
-				'/api/v1/projects/proj-1/notebooks/nb-1/deep-links/sales',
-				'/api/v1/projects/proj-1/notebooks/nb-1/deep-links/second',
-			]),
-		);
-	});
-
-	it('does not make public again a link another manager made private during the review', async () => {
-		const user = setupUser();
-		const second = {
-			slug: 'second',
-			registration_id: '01ARZ3NDEKTSV4RRFFQ69G5FAW',
-			access: { mode: 'public', allow_project_integrations: true },
-		};
-		const t = setup({
-			publication: { ...published, version_id: 'ver_2' },
-			links: [{ ...saved, access: { mode: 'public', allow_project_integrations: true } }, second],
-		});
-		await user.click(await screen.findByRole('button', { name: 'Review and republish' }));
-		await user.click(
-			await screen.findByRole('checkbox', { name: /Include this project’s integrations/ }),
-		);
-		t.state.links = [
-			{ ...saved, access: { mode: 'public', allow_project_integrations: true } },
-			{ ...second, access: { mode: 'inherit' } },
-		];
-		await user.click(screen.getByRole('button', { name: 'Publish' }));
-		await waitFor(() => expect(t.patches).toHaveLength(1));
-		expect((t.patches[0] as { path: string }).path).toBe(
-			'/api/v1/projects/proj-1/notebooks/nb-1/deep-links/sales',
-		);
-	});
-
-	it('removes integrations before the new version goes live', async () => {
-		const user = setupUser();
-		const t = setup({
-			publication: { ...published, version_id: 'ver_2' },
-			links: [{ ...saved, access: { mode: 'public', allow_project_integrations: true } }],
-		});
-		await user.click(await screen.findByRole('button', { name: 'Review and republish' }));
-		await user.click(
-			await screen.findByRole('checkbox', { name: /Include this project’s integrations/ }),
-		);
-		await user.click(screen.getByRole('button', { name: 'Publish' }));
-		await waitFor(() => expect(t.order).toEqual(['patch', 'publish']));
-	});
-
-	it('starts the republish opt-in checked when every public link already opts in', async () => {
-		const user = setupUser();
-		const t = setup({
-			publication: { ...published, version_id: 'ver_2' },
-			links: [{ ...saved, access: { mode: 'public', allow_project_integrations: true } }],
-		});
-		await user.click(await screen.findByRole('button', { name: 'Review and republish' }));
-		expect(
-			await screen.findByRole('checkbox', { name: /Include this project’s integrations/ }),
-		).toBeChecked();
-		await user.click(screen.getByRole('button', { name: 'Publish' }));
-		await waitFor(() => expect(t.posts).toHaveLength(1));
-		await waitFor(() => expect(screen.queryByRole('dialog', { name: /Review/ })).toBeNull());
-		expect(t.patches).toEqual([]);
-	});
+	it.each([true, false])(
+		'publishes approvals with the reviewed files without changing grants (include %s)',
+		async (include) => {
+			const user = setupUser();
+			const t = setup({
+				publication: { ...published, version_id: 'ver_2' },
+				links: [{ ...saved, access: { mode: 'public' } }],
+			});
+			await user.click(await screen.findByRole('button', { name: 'Review and republish' }));
+			const optIn = await screen.findByRole('checkbox', {
+				name: /analytics \(postgres\)/,
+			});
+			expect(optIn).toBeChecked();
+			if (!include) await user.click(optIn);
+			t.state.links = [{ ...saved, access: { mode: 'inherit' } }];
+			await user.click(screen.getByRole('button', { name: 'Publish' }));
+			await waitFor(() => expect(t.posts).toHaveLength(1));
+			expect(t.posts[0]).toMatchObject({
+				expected_publication_id: published.publication_id,
+				approved_integrations: include ? [integration] : [],
+			});
+			expect(t.patches).toEqual([]);
+		},
+	);
 
 	it('publishes exactly the checked files before making the first link public', async () => {
 		const user = setupUser();
@@ -836,21 +736,22 @@ describe('AppLinksDialog publication review', () => {
 		expect(t.posts).toEqual([
 			{
 				version_id: 'ver_2',
+				expected_publication_id: null,
+				approved_integrations: [],
 				files: [
 					{ path: 'data.csv', sha256: hash('d') },
 					{ path: 'helpers.py', sha256: hash('a') },
 				],
 			},
 		]);
-		await user.click(screen.getByRole('checkbox', { name: /Include this project’s integrations/ }));
-		expect(screen.getByText(/approved queries run with the project’s integration/)).toBeVisible();
 		await user.click(screen.getByRole('button', { name: 'Make public' }));
 		await waitFor(() =>
 			expect(t.patches).toEqual([
 				{
 					path: '/api/v1/projects/proj-1/notebooks/nb-1/deep-links/sales',
 					registration_id: saved.registration_id,
-					access: { mode: 'public', allow_project_integrations: true },
+					expected_grant_id: null,
+					access: { mode: 'public' },
 				},
 			]),
 		);
@@ -952,6 +853,37 @@ describe('AppLinksDialog publication review', () => {
 		expect(screen.queryByRole('button', { name: 'Publish latest' })).not.toBeInTheDocument();
 	});
 
+	it('keeps the live revision of an approved subset and leaves new integrations unchecked', async () => {
+		const user = setupUser();
+		const rotated = { ...integration, revision: 'rev2' };
+		const extra = { ...integration, id: 'other', name: 'other' };
+		const t = setup({ publication: published, integrations: [rotated, extra], blocked: true });
+		await user.click(await screen.findByRole('button', { name: 'Publish latest' }));
+		expect(await screen.findByRole('checkbox', { name: /analytics/ })).toBeChecked();
+		expect(screen.getByRole('checkbox', { name: /other \(postgres\)/ })).not.toBeChecked();
+		expect(screen.getByText(/Changed or removed: analytics/)).toBeVisible();
+		await user.click(screen.getByRole('button', { name: 'Publish' }));
+		await waitFor(() => expect(t.posts[0]).toMatchObject({ approved_integrations: [rotated] }));
+	});
+
+	it('requires explicit removal of approvals when the deployment gate is closed', async () => {
+		const user = setupUser();
+		const t = setup({
+			publication: published,
+			allowIntegrations: false,
+			integrations: [],
+			blocked: true,
+		});
+		await user.click(await screen.findByRole('button', { name: 'Publish latest' }));
+		const remove = await screen.findByRole('checkbox', {
+			name: /Remove all integration approvals/,
+		});
+		const publish = screen.getByRole('button', { name: 'Publish' });
+		expect(publish).toBeDisabled();
+		await user.click(remove);
+		await user.click(publish);
+		await waitFor(() => expect(t.posts[0]).toMatchObject({ approved_integrations: [] }));
+	});
 	it('offers to publish a newer version and warns about integrations and visitors', async () => {
 		const user = setupUser();
 		setup({
@@ -985,6 +917,8 @@ describe('AppLinksDialog publication review', () => {
 		await waitFor(() => expect(t.posts).toHaveLength(2));
 		expect(t.previews()).toBe(2);
 		expect(t.posts[1]).toEqual({
+			expected_publication_id: published.publication_id,
+			approved_integrations: [integration],
 			version_id: 'ver_2',
 			files: [{ path: 'helpers.py', sha256: hash('b') }],
 		});
