@@ -11,7 +11,7 @@ import type { Bucket } from '../../ports/bucket';
 import { readStored, SessionSchema } from '../../schema';
 import { withCasRetry } from '../catalog/cas';
 import { AppPoolStore, PUBLIC_APP_POOL_NAMESPACES } from './AppPoolStore';
-import { appPresenceExpiresAt } from './AppPoolRouter';
+import { appPresenceExpiresAt, isEligibleAppMember } from './AppPoolRouter';
 import type { AppPool, AppPoolMember } from './AppPoolRouter';
 
 const LeaseSchema = z.object({
@@ -77,7 +77,14 @@ export class PublicAdmissionStore {
 							targets.map(async ({ project_id, notebook_id }) => ({
 								project_id,
 								notebook_id,
-								pool: await read(project_id, notebook_id),
+								pool: await read(project_id, notebook_id).catch((error: unknown) => {
+									logOperationalError(
+										'public_pool_inventory_incomplete',
+										{ operation: 'public_app_pool.adopt', namespace, project_id, notebook_id },
+										error,
+									);
+									return null;
+								}),
 							})),
 						),
 						incomplete: false,
@@ -294,11 +301,7 @@ export class PublicAdmissionStore {
 			total++;
 			if (!local) continue;
 			const member = pool?.members.find((m) => m.session_id === lease.session_id);
-			if (
-				member &&
-				(member.state === 'draining' || (window !== undefined && now >= member.created_at + window))
-			)
-				continue;
+			if (member && !isEligibleAppMember(member, pool?.latest_version_id, now, window)) continue;
 			notebook++;
 		}
 		if (total >= limits.maxSessionsPerClient || notebook >= limits.maxSessionsPerClientPerNotebook)

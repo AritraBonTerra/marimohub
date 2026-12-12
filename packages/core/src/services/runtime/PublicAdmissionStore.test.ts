@@ -1,6 +1,14 @@
 import { describe, it, expect, vi } from 'vitest';
 import { MemoryBucket } from '../../testing/MemoryBucket';
-import { createSessionId, createNotebookId, createProjectId } from '../../ids';
+import { AppPoolStore } from './AppPoolStore';
+import {
+	createSandboxId,
+	createVersionId,
+	UserId,
+	createSessionId,
+	createNotebookId,
+	createProjectId,
+} from '../../ids';
 import { paths } from '../../paths';
 import { ResourceExhaustedError, PreconditionFailedError, UnavailableError } from '../../errors';
 import { PublicAdmissionStore, PublicAdmissionsSchema } from './PublicAdmissionStore';
@@ -72,6 +80,65 @@ describe('PublicAdmissionStore', () => {
 		await store.reserve(other, 'b', policy);
 		await expect(store.join(other, 'a', policy)).rejects.toThrow(ResourceExhaustedError);
 		await expect(store.reserve(lease(), 'a', policy)).rejects.toThrow(ResourceExhaustedError);
+	});
+
+	it.each([
+		['aged', { state: 'ready', created_at: 0 }, 3],
+		['draining', { state: 'draining' }, 4],
+		['retiring', { state: 'retiring' }, 4],
+		['expired start', { state: 'starting', operation_expires_at: 0 }, 4],
+		['old version start', { state: 'starting', source_version_id: createVersionId() }, 4],
+	] as const)(
+		'permits replacements up to the client limit for two replicas (%s)',
+		async (_, overrides, maxSessionsPerClient) => {
+			const bucket = new MemoryBucket();
+			const now = 1_500_000;
+			const store = new PublicAdmissionStore(bucket, () => now);
+			const policy = {
+				...limits,
+				maxSessionsPerClient,
+				poolPolicy: { admissionWindowMs: now },
+			};
+			const first = lease();
+			const reserve = () =>
+				store.reserve({ ...first, session_id: createSessionId() }, 'nat', policy);
+			await store.reserve(first, 'nat', policy);
+			await reserve();
+			const { leases } = await read(bucket);
+			const version = createVersionId();
+			const pools = new AppPoolStore(bucket, undefined, 'public');
+			await pools.mutate(first.project_id, first.notebook_id, (pool) => {
+				pool.latest_version_id = version;
+				pool.members = leases.map(({ session_id }) => ({
+					session_id,
+					sandbox_id: createSandboxId(),
+					user_id: UserId.parse('starter'),
+					source_version_id: version,
+					created_at: now,
+					operation_token: 'start',
+					operation_expires_at: now + 60_000,
+					...overrides,
+				}));
+				return { pool, value: undefined };
+			});
+			await reserve();
+			if (maxSessionsPerClient === 3)
+				await expect(reserve()).rejects.toThrow(ResourceExhaustedError);
+			else await reserve();
+		},
+	);
+
+	it('isolates a corrupt integrations pool from plain admissions in the same batch', async () => {
+		const bucket = new MemoryBucket();
+		const store = new PublicAdmissionStore(bucket, () => 0);
+		await store.reserve(lease(), 'bootstrap', limits);
+		const plain = lease();
+		const other = lease();
+		await bucket.put(paths.publicAppPool(plain.project_id, plain.notebook_id, 'integrations'), '{');
+		await Promise.all([store.reserve(plain, 'a', limits), store.reserve(other, 'b', limits)]);
+		expect((await read(bucket)).leases.map((l) => l.session_id)).toEqual(
+			expect.arrayContaining([plain.session_id, other.session_id]),
+		);
 	});
 
 	it('batches 32 remote joins across request stores and skips unchanged joins', async () => {

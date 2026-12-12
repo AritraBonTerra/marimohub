@@ -1874,7 +1874,7 @@ export const CONFIG_SPEC: ConfigGroup[] = [
 						id: 'MARIMOHUB_PUBLIC_APPS_MAX_SESSIONS_PER_CLIENT',
 						name: 'Public sandboxes per client',
 						description:
-							'Distinct public sandboxes per client across the deployment. Four allows two full two-sandbox apps behind one NAT while leaving six of ten slots for other clients.',
+							'Distinct public sandboxes per client across the deployment. Four lets one fully used two-sandbox app behind a NAT start both replacements while the old pair drains. Two full apps use all four slots, so replacements must wait for reclamation. Set this to 6 for an office using two full apps behind one NAT to allow one pair to rotate at a time.',
 						default: '4',
 					},
 					{

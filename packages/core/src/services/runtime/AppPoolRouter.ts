@@ -154,13 +154,18 @@ function observeVersion(pool: AppPool, versionId: VersionId): void {
 	}
 }
 
-function currentVersionMembers(pool: AppPool, versionId: VersionId, now: number): AppPoolMember[] {
-	return pool.members.filter(
-		(member) =>
-			!member.legacy &&
-			member.source_version_id === versionId &&
-			member.state !== 'draining' &&
-			isReusableMember(member, now),
+export function isEligibleAppMember(
+	member: AppPoolMember,
+	versionId: VersionId | undefined,
+	now: number,
+	admissionWindowMs?: number,
+): boolean {
+	return (
+		!member.legacy &&
+		member.source_version_id === versionId &&
+		member.state !== 'draining' &&
+		isReusableMember(member, now) &&
+		(admissionWindowMs === undefined || now < member.created_at + admissionWindowMs)
 	);
 }
 
@@ -198,11 +203,8 @@ export function routeApp(
 	}
 	const counts = appOccupancyBySession(next);
 	const occupancy = (member: AppPoolMember) => counts.get(member.session_id) ?? 0;
-	const current = currentVersionMembers(next, input.versionId, input.now);
-	const eligible = current.filter(
-		(member) =>
-			policy.admissionWindowMs === undefined ||
-			input.now < member.created_at + policy.admissionWindowMs,
+	const eligible = next.members.filter((member) =>
+		isEligibleAppMember(member, input.versionId, input.now, policy.admissionWindowMs),
 	);
 	const available = eligible
 		.filter(
@@ -258,7 +260,9 @@ export function reserveAppReplacement(
 	const next = structuredClone(pool);
 	expireAppPresence(next, input.now);
 	observeVersion(next, input.versionId);
-	const current = currentVersionMembers(next, input.versionId, input.now);
+	const current = next.members.filter((member) =>
+		isEligibleAppMember(member, input.versionId, input.now),
+	);
 	const previous = current.find((member) => member.replaces_session_id === input.replacesSessionId);
 	if (previous) return { pool: next, decision: { kind: 'reuse', member: previous } };
 	const retained = current.filter((member) => member.session_id !== input.replacesSessionId);
