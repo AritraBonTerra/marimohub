@@ -213,6 +213,57 @@ describe('AppLinksDialog', () => {
 		const [url] = fetch.mock.calls.find(([, init]) => init?.method === 'DELETE')!;
 		expect(String(url)).toContain(`/deep-links/sales?registration_id=${saved.registration_id}`);
 	});
+	it('removes a public link only after confirmation', async () => {
+		const user = setupUser();
+		const deletes: string[] = [];
+		let links: object[] = [{ ...saved, access: { mode: 'public' } }];
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				if (init?.method === 'DELETE') {
+					deletes.push(String(input));
+					links = [];
+					return ok(null);
+				}
+				return ok(String(input).includes('/deep-links') ? links : []);
+			}),
+		);
+		renderWithClient(
+			<AppLinksDialog projectId="proj-1" notebookId="nb-1" canManage onClose={() => {}} />,
+		);
+		await user.click(await screen.findByRole('button', { name: 'Remove sales' }));
+		const confirm = await screen.findByRole('dialog', { name: 'Remove public link?' });
+		expect(confirm).toHaveTextContent(`${window.location.origin}/app/sales`);
+		await user.click(within(confirm).getByRole('button', { name: 'Cancel' }));
+		expect(deletes).toEqual([]);
+
+		await user.click(screen.getByRole('button', { name: 'Remove sales' }));
+		await user.click(await screen.findByRole('button', { name: 'Remove link' }));
+		expect(await screen.findByText('No app links yet.')).toBeInTheDocument();
+		expect(deletes).toHaveLength(1);
+		expect(deletes[0]).toContain(`/deep-links/sales?registration_id=${saved.registration_id}`);
+		await waitFor(() =>
+			expect(document.activeElement?.closest('[role="dialog"]')).toBe(
+				screen.getByRole('dialog', { name: 'App links' }),
+			),
+		);
+	});
+
+	it('explains an invalid name when creating and renaming', async () => {
+		const user = setupUser();
+		setup();
+		const create = screen.getByRole('textbox', { name: 'App slug' });
+		await user.type(create, 'sales_q1');
+		expect(create).toHaveAccessibleDescription('Use only letters, digits, hyphens, and /.');
+		await user.clear(create);
+		expect(create).toBeValid();
+
+		await user.click(await screen.findByRole('button', { name: 'Rename sales' }));
+		const rename = screen.getByRole('textbox', { name: 'New slug for sales' });
+		await user.type(rename, '/');
+		expect(rename).toHaveAccessibleDescription(/Start and end each part/);
+	});
+
 	it('shows a list failure and reloads aliases when retried', async () => {
 		const user = setupUser();
 		setup(true, false, { list: true });
@@ -264,9 +315,10 @@ describe('AppLinksDialog', () => {
 			<AppLinksDialog projectId="proj-1" notebookId="nb-1" canManage onClose={() => {}} />,
 			{ toaster: true },
 		);
-		if (action === 'remove')
+		if (action === 'remove') {
 			await user.click(await screen.findByRole('button', { name: 'Remove sales' }));
-		else {
+			await user.click(await screen.findByRole('button', { name: 'Remove link' }));
+		} else {
 			await user.click(await screen.findByRole('button', { name: 'Make private' }));
 			await user.click(await screen.findByRole('button', { name: 'Make private' }));
 		}
@@ -920,6 +972,63 @@ describe('AppLinksDialog publication review', () => {
 		expect(await screen.findByRole('checkbox', { name: 'data.csv' })).toBeChecked();
 		expect(screen.getByRole('checkbox', { name: 'helpers.py' })).toBeChecked();
 		expect(screen.getByRole('checkbox', { name: 'other.csv' })).not.toBeChecked();
+	});
+
+	it('shows what a republish changes and follows the selection', async () => {
+		const user = setupUser();
+		setup({
+			publication: {
+				...published,
+				files: [
+					{ path: 'notebook.py', sha256: hash('0'), size_bytes: 4 },
+					{ path: 'pyproject.toml', sha256: hash('f'), size_bytes: 4 },
+					{ path: 'data.csv', sha256: hash('d'), size_bytes: 4 },
+					{ path: 'gone.csv', sha256: hash('9'), size_bytes: 4 },
+				],
+			},
+			links: [{ ...saved, access: { mode: 'public' } }],
+		});
+		await user.click(await screen.findByRole('button', { name: 'Publish latest' }));
+		const data = await screen.findByRole('checkbox', { name: 'data.csv' });
+		const removed = () => screen.getByRole('list', { name: 'No longer published' });
+		expect(
+			screen.getByText('Since the last publish: 1 new, 1 changed, 1 removed.'),
+		).toBeInTheDocument();
+		expect(screen.getByText('4 files, 16 B')).toBeInTheDocument();
+		expect(screen.getByRole('checkbox', { name: 'helpers.py' })).toHaveAccessibleDescription(
+			'New 4 B',
+		);
+		expect(data).toHaveAccessibleDescription('4 B');
+		expect(screen.getByRole('checkbox', { name: 'other.csv' })).toHaveAccessibleDescription('4 B');
+		expect(removed()).toHaveTextContent('gone.csvNo longer available');
+
+		await user.click(data);
+		expect(
+			screen.getByText('Since the last publish: 1 new, 1 changed, 2 removed.'),
+		).toBeInTheDocument();
+		expect(removed()).toHaveTextContent('data.csvUnchecked');
+		expect(screen.getByText('3 files, 12 B')).toBeInTheDocument();
+	});
+
+	it('makes no comparison before the first publish', async () => {
+		const user = setupUser();
+		setup();
+		await screen.findByText(/Not published yet/);
+		await user.click(screen.getByRole('button', { name: 'Make public' }));
+		expect(await screen.findByRole('checkbox', { name: 'helpers.py' })).toHaveAccessibleDescription(
+			'4 B',
+		);
+		expect(screen.queryByText(/the last publish/)).not.toBeInTheDocument();
+	});
+
+	it('does not claim visitors exist while no link is public', async () => {
+		const user = setupUser();
+		setup({ publication: published });
+		expect(await screen.findByText(/No link is public right now/)).toBeInTheDocument();
+		expect(screen.queryByText(/Public links serve the version/)).not.toBeInTheDocument();
+		await user.click(screen.getByRole('button', { name: 'Publish latest' }));
+		await screen.findByRole('checkbox', { name: 'helpers.py' });
+		expect(screen.queryByText(/disconnects current visitors/)).not.toBeInTheDocument();
 	});
 
 	it('offers a republish review when the published version is current', async () => {

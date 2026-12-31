@@ -1,5 +1,8 @@
-import { useMemo, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, Folder } from 'lucide-react';
+import { Chip } from '@/components/ui/Chip';
+import { formatBytes } from '@/lib/formatBytes';
+import type { FileDetail } from './publicApps/publicationChanges';
 
 type FileNode = { kind: 'file'; name: string; path: string };
 type FolderNode = {
@@ -58,16 +61,67 @@ function ancestors(path: string): string[] {
 	return segments.slice(1).map((_, depth) => segments.slice(0, depth + 1).join('/'));
 }
 
+export function FileDetails({ id, detail }: { id?: string; detail: FileDetail | undefined }) {
+	if (!detail) return null;
+	return (
+		<span id={id} className="ml-auto flex shrink-0 items-center gap-2 text-xs">
+			{detail.status === 'new' && (
+				<Chip className="border-transparent bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+					New
+				</Chip>
+			)}
+			{detail.status === 'changed' && (
+				<Chip className="border-transparent bg-amber-500/15 text-amber-700 dark:text-amber-300">
+					Changed
+				</Chip>
+			)}
+			{/* Keeps the status and size apart in the accessible description. */ ' '}
+			<span className="text-muted-foreground tabular-nums">{formatBytes(detail.size_bytes)}</span>
+		</span>
+	);
+}
+
+function FileRow({
+	node,
+	checked,
+	detail,
+	onToggle,
+}: {
+	node: FileNode;
+	checked: boolean;
+	detail: FileDetail | undefined;
+	onToggle: (paths: readonly string[], checked: boolean) => void;
+}) {
+	const detailId = useId();
+	return (
+		<li>
+			<label className="flex cursor-pointer items-center gap-2">
+				<input
+					type="checkbox"
+					aria-label={node.path}
+					aria-describedby={detail && detailId}
+					checked={checked}
+					onChange={(event) => onToggle([node.path], event.target.checked)}
+				/>
+				<span className="min-w-0 wrap-anywhere">{node.name}</span>
+				<FileDetails id={detailId} detail={detail} />
+			</label>
+		</li>
+	);
+}
+
 /**
  * Workspace files as a collapsible tree. A folder's checkbox selects or clears every file below
  * it. Only folders holding a selected file start expanded, so large workspaces stay short.
  */
 export function PublishFileTree({
 	paths,
+	details,
 	chosen,
 	onToggle,
 }: {
 	paths: readonly string[];
+	details: ReadonlyMap<string, FileDetail>;
 	chosen: ReadonlySet<string>;
 	onToggle: (paths: readonly string[], checked: boolean) => void;
 }) {
@@ -86,17 +140,13 @@ export function PublishFileTree({
 		nodes.map((node) => {
 			if (node.kind === 'file')
 				return (
-					<li key={node.path}>
-						<label className="flex cursor-pointer items-center gap-2 break-all">
-							<input
-								type="checkbox"
-								aria-label={node.path}
-								checked={chosen.has(node.path)}
-								onChange={(event) => onToggle([node.path], event.target.checked)}
-							/>
-							{node.name}
-						</label>
-					</li>
+					<FileRow
+						key={node.path}
+						node={node}
+						checked={chosen.has(node.path)}
+						detail={details.get(node.path)}
+						onToggle={onToggle}
+					/>
 				);
 			const selected = node.files.filter((path) => chosen.has(path)).length;
 			const all = selected === node.files.length;
@@ -137,5 +187,7 @@ export function PublishFileTree({
 			);
 		});
 
-	return <ul className="mt-1 flex max-h-60 flex-col gap-1 overflow-y-auto">{renderNodes(tree)}</ul>;
+	return (
+		<ul className="mt-1 flex max-h-60 flex-col gap-1 overflow-y-auto pr-1">{renderNodes(tree)}</ul>
+	);
 }

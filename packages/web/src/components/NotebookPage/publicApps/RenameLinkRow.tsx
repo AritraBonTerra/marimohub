@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useRenameDeepLink } from '@/api/deepLinks';
 import type { useDeepLinksQuery } from '@/api/deepLinks';
 import { ChangeError } from './ChangeError';
+import { slugProblem } from './slugProblem';
 import { DeepLinkSlugSchema } from '@marimo-hub/core/deep-link-slug';
 import { toast } from 'sonner';
 import { ApiRequestError } from '@/api/client';
@@ -108,12 +109,13 @@ export function RenameLinkRow({
 					rename.reset();
 				}}
 				maxLength={63}
+				error={slugProblem(renamedSlug)}
 				autoFocus
 				isDisabled={rename.isPending}
 			/>
 			<p className="text-xs text-muted-foreground">{SLUG_HELP}</p>
 			{renameValid && (
-				<p className="break-all text-xs text-muted-foreground">{urlFor(renamedSlug)}</p>
+				<p className="wrap-anywhere text-xs text-muted-foreground">{urlFor(renamedSlug)}</p>
 			)}
 			<p className="text-xs text-muted-foreground">
 				The link keeps its access. Old URLs stop working, and the old name becomes available to

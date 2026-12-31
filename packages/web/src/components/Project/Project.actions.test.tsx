@@ -57,6 +57,7 @@ describe('Project — Notebook Actions: configuration', () => {
 			'Duplicate',
 			'Move to project…',
 			'Run as app',
+			'App links',
 			'Browse files',
 			'View static outputs',
 			'Version history',
@@ -88,6 +89,21 @@ describe('Project — Notebook Actions: configuration', () => {
 			else expect(screen.queryByRole('menuitem', { name: 'Previews' })).not.toBeInTheDocument();
 		},
 	);
+
+	it.each([
+		['viewer', false],
+		['manager', true],
+	] as const)('opens App links for a %s without starting a session', async (role, manages) => {
+		const user = setupUser();
+		const calls = makeFetch({ role });
+		await renderProject();
+
+		await chooseNotebookAction(user, 'App links');
+
+		const dialog = await screen.findByRole('dialog', { name: 'App links' });
+		expect(within(dialog).queryByRole('textbox', { name: 'App slug' }) !== null).toBe(manages);
+		expect(calls.filter(({ method }) => method !== 'GET')).toEqual([]);
+	});
 
 	it('opens the persisted workspace browser from the notebook menu', async () => {
 		const user = setupUser();

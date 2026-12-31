@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useId, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { ApiRequestError } from '@/api/client';
 import { fetchPublication, usePublishNotebook, usePublishPreviewQuery } from '@/api/deepLinks';
@@ -6,14 +6,16 @@ import { ChangeError } from './ChangeError';
 import { IntegrationsReviewSection, ReviewStatus } from './IntegrationsReviewSection';
 import { Button } from '@/components/ui/Button';
 import { Callout } from '@/components/ui/Callout';
-import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
+import { DialogModal } from '@/components/ui/Dialog';
+import { formatBytes } from '@/lib/formatBytes';
 import { formatAbsolute } from '@/lib/time';
-import { PublishFileTree } from '../PublishFileTree';
+import { FileDetails, PublishFileTree } from '../PublishFileTree';
+import { publicationChanges } from './publicationChanges';
 
 interface ReviewProps {
 	projectId: string;
 	notebookId: string;
-	republishing: boolean;
+	disconnectsVisitors: boolean;
 	integrationsOptIn: boolean;
 	onClose: () => void;
 	onPublished: () => void;
@@ -30,10 +32,21 @@ function selectedRevisions(
 	return result;
 }
 
+function changeSummary(counts: { new: number; changed: number; removed: number }) {
+	const parts = [
+		counts.new && `${counts.new} new`,
+		counts.changed && `${counts.changed} changed`,
+		counts.removed && `${counts.removed} removed`,
+	].filter(Boolean);
+	return parts.length > 0
+		? `Since the last publish: ${parts.join(', ')}.`
+		: 'No file changes since the last publish.';
+}
+
 export function PublishReviewDialog({
 	projectId,
 	notebookId,
-	republishing,
+	disconnectsVisitors,
 	integrationsOptIn,
 	onClose,
 	onPublished,
@@ -80,9 +93,11 @@ export function PublishReviewDialog({
 				file.preselected || published.has(file.path) ? [file.path] : [],
 			),
 		);
+	const changes = review && publicationChanges(review, chosen);
 	const conflict =
 		publish.error instanceof ApiRequestError && publish.error.status === 409 ? publish.error : null;
 
+	const removedHeading = useId();
 	const description = useRef<HTMLSpanElement>(null);
 	const reload = () => {
 		description.current?.focus();
@@ -137,119 +152,176 @@ export function PublishReviewDialog({
 		submit(request);
 	};
 
+	const confirmDisabled = !review || !!conflict || (gateClosed && selected.size > 0);
+	const handleClose = () => {
+		if (!publishing) onClose();
+	};
+
 	return (
-		<ConfirmDialog
+		<DialogModal
 			isOpen
-			onClose={onClose}
+			onClose={handleClose}
 			title="Review public publication"
-			variant="primary"
-			confirmLabel="Publish"
-			pendingLabel="Publishing…"
-			isPending={publishing}
-			confirmDisabled={!review || !!conflict || (gateClosed && selected.size > 0)}
-			description={
-				<span ref={description} tabIndex={-1}>
-					Public links serve only this version and the files below. Nothing else in the workspace
-					reaches visitors.
-				</span>
-			}
-			onConfirm={() => {
-				if (!review) return;
-				submit({
-					version_id: review.version_id,
-					expected_publication_id: review.publication?.publication_id ?? null,
-					approved_integrations: chosenIntegrations,
-					files: review.files.flatMap(({ path, sha256 }) =>
-						chosen.has(path) ? [{ path, sha256 }] : [],
-					),
-				});
-			}}
+			width="lg"
+			contentClassName="flex flex-col overflow-hidden p-0"
 		>
-			{!review && <ReviewStatus error={preview.error} retry={reload} />}
-			{review && (
-				<div className="flex flex-col gap-3 text-sm">
-					<p className="text-muted-foreground">
-						Version saved {formatAbsolute(review.saved_at)}
-						{review.commit && <> at commit {review.commit.slice(0, 7)}</>}
+			<form
+				aria-busy={publishing}
+				className="flex min-h-0 flex-col"
+				onSubmit={(event) => {
+					event.preventDefault();
+					if (confirmDisabled) return;
+					submit({
+						version_id: review.version_id,
+						expected_publication_id: review.publication?.publication_id ?? null,
+						approved_integrations: chosenIntegrations,
+						files: review.files.flatMap(({ path, sha256 }) =>
+							chosen.has(path) ? [{ path, sha256 }] : [],
+						),
+					});
+				}}
+			>
+				<div className="flex min-h-0 flex-col gap-4 overflow-y-auto overscroll-contain p-5">
+					<p className="text-sm leading-relaxed text-muted-foreground">
+						<span ref={description} tabIndex={-1}>
+							Public links serve only this version and the files below. Nothing else in the
+							workspace reaches visitors.
+						</span>
 					</p>
-					<div>
-						<p className="font-medium">Always included</p>
-						<ul className="mt-1 ml-5 list-disc text-muted-foreground">
-							<li>{review.entry_notebook.path}</li>
-							{review.pyproject && <li>{review.pyproject.path}</li>}
-						</ul>
-					</div>
-					<fieldset>
-						<legend className="font-medium">Workspace files</legend>
-						{review.files.length > 0 && (
-							<div className="mt-1 flex items-center gap-2">
-								<span className="text-muted-foreground">
-									{chosen.size} of {review.files.length} selected
-								</span>
-								<Button
-									variant="ghost"
-									size="sm"
-									isDisabled={chosen.size === review.files.length}
-									onPress={() => setSelection(new Set(review.files.map((file) => file.path)))}
-								>
-									Select all
-								</Button>
-								<Button
-									variant="ghost"
-									size="sm"
-									isDisabled={chosen.size === 0}
-									onPress={() => setSelection(new Set())}
-								>
-									Clear
-								</Button>
-							</div>
-						)}
-						{review.files.length === 0 ? (
-							<p className="mt-1 text-muted-foreground">No other workspace files.</p>
-						) : (
-							<PublishFileTree
-								key={review.version_id}
-								paths={filePaths}
-								chosen={chosen}
-								onToggle={toggle}
-							/>
-						)}
-						<p className="mt-1 text-xs text-muted-foreground">
-							Modules the notebook imports start checked. Check data files the app reads. Hidden
-							files such as .env and .git are never published.
-						</p>
-					</fieldset>
-					<IntegrationsReviewSection
-						review={review}
-						integrationsOptIn={integrationsOptIn}
-						selected={selected}
-						setSelectedIds={(ids) =>
-							setRevisions(ids && selectedRevisions(review.integrations, (id) => ids.has(id)))
-						}
-						publishing={publishing}
-					/>
-					{republishing && (
+					{disconnectsVisitors && (
 						<Callout variant="info">
 							Publishing disconnects current visitors of this notebook’s public links; they reopen
 							the app to get the new version. A sandbox URL a visitor copied keeps working until its
 							sandbox stops.
 						</Callout>
 					)}
+					{!review && <ReviewStatus error={preview.error} retry={reload} />}
+					{review && changes && (
+						<div className="flex flex-col gap-3 text-sm">
+							<div>
+								<p className="text-muted-foreground">
+									Version saved {formatAbsolute(review.saved_at)}
+									{review.commit && <> at commit {review.commit.slice(0, 7)}</>}
+								</p>
+								{review.publication && <p>{changeSummary(changes.counts)}</p>}
+							</div>
+							<div>
+								<p className="font-medium">Always included</p>
+								<ul className="mt-1 flex flex-col gap-1 pr-1 text-muted-foreground">
+									{[review.entry_notebook, review.pyproject].map(
+										(file) =>
+											file && (
+												<li key={file.path} className="flex items-center gap-2">
+													<span className="min-w-0 wrap-anywhere">{file.path}</span>
+													<FileDetails detail={changes.details.get(file.path)} />
+												</li>
+											),
+									)}
+								</ul>
+							</div>
+							<fieldset>
+								<legend className="font-medium">Workspace files</legend>
+								{review.files.length > 0 && (
+									<div className="mt-1 flex items-center gap-2">
+										<span className="text-muted-foreground">
+											{chosen.size} of {review.files.length} selected
+										</span>
+										<Button
+											variant="ghost"
+											size="sm"
+											isDisabled={chosen.size === review.files.length}
+											onPress={() => setSelection(new Set(review.files.map((file) => file.path)))}
+										>
+											Select all
+										</Button>
+										<Button
+											variant="ghost"
+											size="sm"
+											isDisabled={chosen.size === 0}
+											onPress={() => setSelection(new Set())}
+										>
+											Clear
+										</Button>
+									</div>
+								)}
+								{review.files.length === 0 ? (
+									<p className="mt-1 text-muted-foreground">No other workspace files.</p>
+								) : (
+									<PublishFileTree
+										key={review.version_id}
+										paths={filePaths}
+										details={changes.details}
+										chosen={chosen}
+										onToggle={toggle}
+									/>
+								)}
+								<p className="mt-1 text-xs text-muted-foreground">
+									Modules the notebook imports start checked. Check data files the app reads. Hidden
+									files such as .env and .git are never published.
+								</p>
+							</fieldset>
+							{changes.removed.length > 0 && (
+								<div>
+									<p className="font-medium" id={removedHeading}>
+										No longer published
+									</p>
+									<ul
+										aria-labelledby={removedHeading}
+										className="mt-1 flex max-h-40 flex-col gap-1 overflow-y-auto pr-1"
+									>
+										{changes.removed.map(({ path, unchecked }) => (
+											<li key={path} className="flex items-center gap-2">
+												<span className="min-w-0 wrap-anywhere">{path}</span>
+												<span className="ml-auto shrink-0 text-xs text-muted-foreground">
+													{unchecked ? 'Unchecked' : 'No longer available'}
+												</span>
+											</li>
+										))}
+									</ul>
+								</div>
+							)}
+							<IntegrationsReviewSection
+								review={review}
+								integrationsOptIn={integrationsOptIn}
+								selected={selected}
+								setSelectedIds={(ids) =>
+									setRevisions(ids && selectedRevisions(review.integrations, (id) => ids.has(id)))
+								}
+								publishing={publishing}
+							/>
+						</div>
+					)}
 				</div>
-			)}
-			{publish.isError &&
-				(conflict ? (
-					<div role="alert" className="text-sm text-destructive">
-						{conflict.message}{' '}
-						{conflict.code !== 'PUBLICATION_DAMAGED' && (
-							<Button variant="ghost" onPress={reload}>
-								Reload review
-							</Button>
+				<div className="flex shrink-0 flex-col gap-3 border-t px-5 py-3.5">
+					{publish.isError &&
+						(conflict ? (
+							<div role="alert" className="text-sm text-destructive">
+								{conflict.message}{' '}
+								{conflict.code !== 'PUBLICATION_DAMAGED' && (
+									<Button variant="ghost" onPress={reload}>
+										Reload review
+									</Button>
+								)}
+							</div>
+						) : (
+							<ChangeError error={publish.error} onRetry={() => void retryPublish()} />
+						))}
+					<div className="flex flex-wrap items-center justify-end gap-2">
+						{changes && (
+							<span className="mr-auto text-sm text-muted-foreground">
+								{changes.totalFiles} {changes.totalFiles === 1 ? 'file' : 'files'},{' '}
+								{formatBytes(changes.totalBytes)}
+							</span>
 						)}
+						<Button type="button" variant="ghost" onPress={handleClose} isDisabled={publishing}>
+							Cancel
+						</Button>
+						<Button type="submit" variant="primary" isDisabled={publishing || confirmDisabled}>
+							<span aria-live="polite">{publishing ? 'Publishing…' : 'Publish'}</span>
+						</Button>
 					</div>
-				) : (
-					<ChangeError error={publish.error} onRetry={() => void retryPublish()} />
-				))}
-		</ConfirmDialog>
+				</div>
+			</form>
+		</DialogModal>
 	);
 }

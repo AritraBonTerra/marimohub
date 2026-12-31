@@ -9,6 +9,7 @@ import {
 	usePublicLinks,
 } from './publicApps/PublicLinksPanel';
 import { RenameLinkRow, useRenameLink, SLUG_HELP } from './publicApps/RenameLinkRow';
+import { slugProblem } from './publicApps/slugProblem';
 import { ChangeError } from './publicApps/ChangeError';
 import { DeepLinkSlugSchema } from '@marimo-hub/core/deep-link-slug';
 import { toast } from 'sonner';
@@ -56,8 +57,8 @@ export function AppLinksDialog({
 		release.reset();
 		rename.reset();
 	};
-	const removeLink = (link: { slug: string; registration_id: string }) =>
-		release.mutate(link, { onSuccess: () => toast.success('App link removed') });
+	const removeLink = (link: { slug: string; registration_id: string }, onSettled?: () => void) =>
+		release.mutate(link, { onSuccess: () => toast.success('App link removed'), onSettled });
 	const pending =
 		register.isPending || release.isPending || rename.isPending || updateAccess.isPending;
 
@@ -92,7 +93,7 @@ export function AppLinksDialog({
 							<div className="min-w-0 flex-1">
 								<a
 									href={pathFor(link.slug)}
-									className="block break-all text-sm text-primary underline"
+									className="block wrap-anywhere text-sm text-primary underline"
 								>
 									{urlFor(link.slug)}
 								</a>
@@ -138,7 +139,8 @@ export function AppLinksDialog({
 									isDisabled={pending}
 									onPress={() => {
 										resetChanges();
-										removeLink(link);
+										if (link.access?.mode === 'public') access.setPendingRemoval(link);
+										else removeLink(link);
 									}}
 								>
 									<Trash2 className="size-4" />
@@ -153,6 +155,8 @@ export function AppLinksDialog({
 					pending={pending}
 					currentLinks={currentLinks}
 					urlFor={urlFor}
+					removing={release.isPending}
+					onRemove={removeLink}
 				/>
 				{release.isError && (
 					<ChangeError error={release.error} onRetry={() => removeLink(release.variables)} />
@@ -184,12 +188,13 @@ export function AppLinksDialog({
 								register.reset();
 							}}
 							placeholder="team/overview"
+							error={slugProblem(canonicalSlug)}
 							maxLength={63}
 							isDisabled={pending}
 						/>
 						<p className="text-xs text-muted-foreground">{SLUG_HELP}</p>
 						{valid && (
-							<p className="break-all text-xs text-muted-foreground">{urlFor(canonicalSlug)}</p>
+							<p className="wrap-anywhere text-xs text-muted-foreground">{urlFor(canonicalSlug)}</p>
 						)}
 						{register.isError && (
 							<p role="alert" className="text-sm text-destructive">
