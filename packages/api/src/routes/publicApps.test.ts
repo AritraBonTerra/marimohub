@@ -1394,6 +1394,82 @@ describe('Public access changes', () => {
 		},
 	);
 
+	describe.each(['notebook', 'project'] as const)('clearing %s labels', (scope) => {
+		async function labeled() {
+			const t = await setup({
+				deps: {
+					resourceSecurity: localResourceSecurity(
+						['public', 'internal', 'restricted'],
+						makeSubjectContext({ classification: 'restricted', compartments: ['finance'] }),
+					),
+					policy: { superAdmins: [`${ACTOR}@example.com`] },
+				},
+			});
+			const path =
+				scope === 'notebook'
+					? `${t.base}/security-labels`
+					: `/projects/${t.project.id}/security-labels`;
+			const downgrade =
+				scope === 'notebook' ? 'downgradeNotebookPublicLinks' : 'downgradeProjectPublicLinks';
+			const visit = async () => (await t.client.app.request('/api/public/v1/apps/one')).status;
+			const labels = async () =>
+				scope === 'notebook'
+					? (await t.services.notebooks.getNotebookMeta(t.project.id, t.notebook.id))
+							.security_labels
+					: (await t.services.projects.getProject(t.project.id)).security_labels;
+			/** Label the resource while its public grant survives, as a storage failure can leave it. */
+			const applyLabels = async () => {
+				vi.spyOn(t.client.deps.services.deepLinks, downgrade).mockRejectedValueOnce(
+					new Error('storage unavailable'),
+				);
+				const response = await t.client.request('PUT', path, {
+					classification: 'restricted',
+					compartments: ['finance'],
+				});
+				expect(response.status).toBe(500);
+				expect((await t.services.deepLinks.resolve('one')).access.mode).toBe('public');
+				expect(await visit()).toBe(404);
+			};
+			return { t, path, downgrade, visit, labels, applyLabels } as const;
+		}
+
+		it('does not restore a public grant that outlived them', async () => {
+			const { t, path, visit, labels, applyLabels } = await labeled();
+			await applyLabels();
+			expect((await t.client.request('DELETE', path)).status).toBe(200);
+			expect(await labels()).toBeUndefined();
+			expect((await t.services.deepLinks.resolve('one')).access).toEqual({ mode: 'inherit' });
+			expect(await visit()).toBe(404);
+		});
+
+		it('keeps them when the grant cannot be removed', async () => {
+			const { t, path, downgrade, visit, labels, applyLabels } = await labeled();
+			await applyLabels();
+			vi.spyOn(t.client.deps.services.deepLinks, downgrade).mockRejectedValueOnce(
+				new Error('storage unavailable'),
+			);
+			expect((await t.client.request('DELETE', path)).status).toBe(500);
+			expect(await labels()).toBeDefined();
+			expect(await visit()).toBe(404);
+		});
+
+		it('changes nothing for a stale If-Match', async () => {
+			const { t, path, labels, applyLabels } = await labeled();
+			await applyLabels();
+			const response = await t.client.request('DELETE', path, undefined, { 'If-Match': '"stale"' });
+			expect(response.status).toBe(412);
+			expect(await labels()).toBeDefined();
+			expect((await t.services.deepLinks.resolve('one')).access.mode).toBe('public');
+		});
+
+		it('leaves public links alone when there were none', async () => {
+			const { t, path, visit } = await labeled();
+			expect((await t.client.request('DELETE', path)).status).toBe(200);
+			expect((await t.services.deepLinks.resolve('one')).access.mode).toBe('public');
+			expect(await visit()).toBe(200);
+		});
+	});
+
 	it('a session starting during the change never becomes usable', async () => {
 		const t = await setup();
 		const gate = Promise.withResolvers<void>();
@@ -2213,7 +2289,7 @@ describe('Publication integration approval', () => {
 		expect(await pool()).toBe(before);
 	});
 
-	it('retires public sandboxes when the label check fails after a rename', async () => {
+	it('makes the new link private when the label check fails after a rename', async () => {
 		const t = await setup();
 		await openVisit(t.client, 'demo');
 		const { services } = t.client.deps;
@@ -2231,8 +2307,38 @@ describe('Publication integration approval', () => {
 			registration_id,
 		});
 		expect(response.status).toBe(500);
+		expect((await services.deepLinks.resolve('renamed')).access).toEqual({ mode: 'inherit' });
 		expect(await services.sessions.listActivePublicApps()).toHaveLength(0);
 	});
+
+	it.each([
+		{ slug: 'late', before: 'private', after: 'inherit' },
+		{ slug: 'demo', before: 'public', after: 'public' },
+	])(
+		'leaves a $before link as it was when the label check fails during enable',
+		async ({ slug, after }) => {
+			const t = await setup();
+			const { services } = t.client.deps;
+			if (slug === 'late')
+				await expectOk(await t.client.request('POST', t.base, { slug }), 'deep-links.register');
+			const link = await services.deepLinks.resolve(slug);
+			const setAccess = services.deepLinks.setAccess.bind(services.deepLinks);
+			vi.spyOn(services.deepLinks, 'setAccess').mockImplementationOnce(async (...args) => {
+				const result = await setAccess(...args);
+				vi.spyOn(services.notebooks, 'getNotebookMeta').mockRejectedValueOnce(
+					new Error('storage unavailable'),
+				);
+				return result;
+			});
+			const response = await t.client.request('PATCH', `${t.base}/${slug}`, {
+				registration_id: link.registration_id,
+				expected_grant_id: link.access.grant_id ?? null,
+				access: { mode: 'public' },
+			});
+			expect(response.status).toBe(500);
+			expect((await services.deepLinks.resolve(slug)).access.mode).toBe(after);
+		},
+	);
 
 	it.each(['enable', 'rename'])(
 		'revokes a public grant when labels are applied during %s',

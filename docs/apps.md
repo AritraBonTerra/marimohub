@@ -245,7 +245,12 @@ Key isolation guarantees:
   hub refuses to start with `MARIMOHUB_PUBLIC_APP_LINKS=on` and
   `MARIMOHUB_SANDBOX_EXPOSURE=proxy`. `proxy-header` and `cloudflare-access` also
   require `MARIMOHUB_PUBLIC_APPS_EDGE_BYPASS_ACK=true` and a dedicated
-  `MARIMOHUB_PUBLIC_APPS_SECRET`.
+  `MARIMOHUB_PUBLIC_APPS_SECRET`. Before you set the acknowledgement, let these
+  paths through the login proxy without sign-in: `/app/*`, `/api/public/v1/*`,
+  `/api/v1/theme`, `/manifest.webmanifest`, `/apple-touch-icon.png`,
+  `/favicon.svg`, `/assets/*`, `/icons/*`, and `/_marimo/*`. Add the
+  `MARIMOHUB_APP_BASE_URL` path prefix if you use one. Keep the rest of
+  `/api/v1/*`, including `/api/v1/me`, and `/proxy/*` behind sign-in.
 - **Bounded capacity.** Public sandboxes use separate deployment caps
   (`MARIMOHUB_PUBLIC_APPS_MAX_CONCURRENT_SESSIONS`,
   `MARIMOHUB_PUBLIC_APPS_MAX_SESSIONS_PER_VERSION`,

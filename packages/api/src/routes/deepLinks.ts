@@ -183,30 +183,36 @@ async function revokeIfLabeled(
 	pid: ProjectId,
 	nid: NotebookId,
 	link: DeepLink,
+	/** Set for newly public URLs only: a failed read must not take existing links offline. */
+	{ revokeUnverified }: { revokeUnverified: boolean },
 ): Promise<void> {
 	const deps = c.get('deps');
+	const revoke = async () => {
+		await deps.services.deepLinks
+			.setAccess(
+				link.slug,
+				link.target,
+				link.registration_id,
+				{ mode: 'inherit', expected_grant_id: link.access.grant_id ?? null },
+				c.get('user').id,
+			)
+			.catch((error: unknown) => {
+				// The label change already downgraded or replaced this grant.
+				if (!(error instanceof ConflictError || error instanceof NotFoundError)) throw error;
+			});
+	};
 	// Bypass the request memo, which still holds the records read before the grant.
 	const [project, meta] = await Promise.all([
 		deps.services.projects.getProject(pid, { consistency: 'validated' }),
 		deps.services.notebooks.getNotebookMeta(pid, nid, { consistency: 'validated' }),
 	]).catch(async (error: unknown) => {
+		if (revokeUnverified) await revoke().catch(() => {});
 		// The access change is already saved, so sandboxes from before it must still stop.
 		await retirePublicApps(deps, pid, { nid, requestId: c.get('requestId') }).catch(() => {});
 		throw error;
 	});
 	if (project.security_labels === undefined && meta.security_labels === undefined) return;
-	await deps.services.deepLinks
-		.setAccess(
-			link.slug,
-			link.target,
-			link.registration_id,
-			{ mode: 'inherit', expected_grant_id: link.access.grant_id ?? null },
-			c.get('user').id,
-		)
-		.catch((error: unknown) => {
-			// The label change already downgraded or replaced this grant.
-			if (!(error instanceof ConflictError || error instanceof NotFoundError)) throw error;
-		});
+	await revoke();
 	await retirePublicApps(deps, pid, { nid, requestId: c.get('requestId') });
 	throw new ConflictError('Notebooks or projects with security labels cannot be made public');
 }
@@ -437,7 +443,9 @@ app.openapi(
 				},
 				user.id,
 			);
-			await revokeIfLabeled(c, pid, nid, link);
+			await revokeIfLabeled(c, pid, nid, link, {
+				revokeUnverified: body.expected_grant_id === null,
+			});
 			if (changed) {
 				await deps.services.events
 					.append({
@@ -622,7 +630,8 @@ app.openapi(
 				}
 				throw error;
 			});
-		if (link.access.mode === 'public') await revokeIfLabeled(c, pid, nid, link);
+		if (link.access.mode === 'public')
+			await revokeIfLabeled(c, pid, nid, link, { revokeUnverified: link.slug !== slug });
 		if (link.slug !== slug) {
 			await deps.services.events
 				.append({

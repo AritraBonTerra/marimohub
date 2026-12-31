@@ -88,6 +88,11 @@ const schemas = STORED_OBJECTS.map(({ key, schema }) => ({
 	),
 })).sort((a, b) => (a.key.match(/\{/g)?.length ?? 0) - (b.key.match(/\{/g)?.length ?? 0));
 
+// App link slugs can end like any other record, such as `reports/thumbnail`.
+function isAppLinkKey(key: string): boolean {
+	return /^(?:_system|projects\/[^/]+\/notebooks\/[^/]+)\/deep-links\//.test(key);
+}
+
 export async function validateMetadataRecord(record: BucketObjectBody): Promise<void> {
 	if (classifyMetadataKey(record.key) !== 'metadata')
 		throw new MetadataTransferError('Expected metadata record');
@@ -107,7 +112,9 @@ export async function validateMetadataRecord(record: BucketObjectBody): Promise<
 		return;
 	}
 	const schema =
-		additional.find(([pattern]) => pattern.test(record.key))?.[1] ??
+		(isAppLinkKey(record.key)
+			? undefined
+			: additional.find(([pattern]) => pattern.test(record.key))?.[1]) ??
 		schemas.find(({ pattern }) => pattern.test(record.key))?.schema;
 	if (!schema)
 		throw new MetadataTransferError(`No owner validator for metadata key: ${record.key}`);
@@ -151,6 +158,7 @@ export async function auditMetadataReferences(bucket: Bucket): Promise<void> {
 			const object = await bucket.get(item.key);
 			if (!object) throw new MetadataTransferError('Metadata changed during reference audit');
 			await validateMetadataRecord(object);
+			if (isAppLinkKey(item.key)) continue;
 			if (object.size > 0 && !item.key.startsWith('_system/job-deletions/')) {
 				const doc = asRecord(await object.json()) ?? {};
 				const blocked =

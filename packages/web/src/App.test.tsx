@@ -179,6 +179,101 @@ describe('App routes', () => {
 		expect(window.location.pathname).toBe('/admin/colors');
 	});
 
+	describe('app links without a readable sign-in answer', () => {
+		const html = (status: number) =>
+			new Response('<!doctype html><title>Log in</title>', {
+				status,
+				headers: { 'Content-Type': 'text/html' },
+			});
+		const blocked: [string, () => Response][] = [
+			['a followed redirect to a login page', () => html(200)],
+			['an HTML 401', () => html(401)],
+			['an HTML 403', () => html(403)],
+			[
+				'a blocked cross-origin redirect',
+				() => {
+					throw new TypeError('Failed to fetch');
+				},
+			],
+		];
+		function open(path: string, me: () => Response, isPublic = true) {
+			installMatchMedia(false);
+			const requests: string[] = [];
+			vi.stubGlobal(
+				'fetch',
+				vi.fn(async (input: RequestInfo | URL) => {
+					const url = String(input);
+					requests.push(url);
+					if (url === '/api/v1/me') return me();
+					if (url === '/api/public/v1/apps/team/sales' && isPublic)
+						return jsonOk({
+							slug: 'team/sales',
+							title: 'Public Sales App',
+							heartbeat_interval_seconds: 30,
+							startup_timeout_seconds: 60,
+						});
+					if (url === '/api/public/v1/visits')
+						return jsonOk({
+							slug: 'team/sales',
+							status: 'running',
+							sandbox_url: 'https://sb-123.sandbox.example.net/',
+							visit_token: 'v1.opaque-token',
+							heartbeat_interval_seconds: 30,
+							startup_timeout_seconds: 60,
+						});
+					return jsonError('NOT_FOUND', 'App link not found', 404);
+				}),
+			);
+			window.history.replaceState({}, '', path);
+			renderApp();
+			return requests;
+		}
+		const publicRequests = (requests: string[]) =>
+			requests.filter((url) => url.startsWith('/api/public/'));
+
+		it.each(blocked)('opens a public app after %s', async (_name, me) => {
+			open('/app/team/sales', me);
+			expect(await screen.findByTitle('Public Sales App')).toBeInTheDocument();
+		});
+
+		it.each(blocked)('asks for sign-in on a private link after %s', async (_name, me) => {
+			open('/app/team/sales', me, false);
+			expect(await screen.findByRole('heading', { name: 'Sign in' })).toBeVisible();
+		});
+
+		it.each([
+			['SERVICE_UNAVAILABLE', 503],
+			['USER_SUSPENDED', 403],
+		] as const)('keeps the error page for a hub %s', async (code, status) => {
+			const requests = open('/app/team/sales', () => jsonError(code, 'Account problem', status));
+			expect(await screen.findByRole('heading', { name: 'Something went wrong' })).toBeVisible();
+			expect(publicRequests(requests)).toEqual([]);
+		});
+
+		it('keeps the error page elsewhere', async () => {
+			const requests = open('/projects/p1', () => html(200));
+			expect(await screen.findByRole('heading', { name: 'Something went wrong' })).toBeVisible();
+			expect(publicRequests(requests)).toEqual([]);
+		});
+
+		it('resolves the link as a member when signed in', async () => {
+			const requests = open('/app/team/sales', () =>
+				jsonOk({
+					id: 'user-one',
+					email: 'user@example.com',
+					logout_url: null,
+					is_super_admin: false,
+					groups: [],
+				}),
+			);
+			await vi.waitFor(() =>
+				expect(requests.some((url) => url.startsWith('/api/v1/deep-links/'))).toBe(true),
+			);
+			expect(await screen.findByText('App link not found')).toBeVisible();
+			expect(publicRequests(requests)).toEqual([]);
+		});
+	});
+
 	it('redirects /admin to /admin/users for a super admin', async () => {
 		installMatchMedia(false);
 		vi.stubGlobal(

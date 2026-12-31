@@ -49,6 +49,19 @@ describe('offline metadata validation', () => {
 		await services.deepLinks.release('reports/sales', target, link.registration_id);
 		await validateMetadataRecord((await bucket.get(paths.deepLink('reports/sales')))!);
 	});
+	it.each(['reports/thumbnail', 'reports/prune-runs', 'thumbnail-attempts/x', 'reports/proposal'])(
+		'audits the app link %s as a link, before and after release',
+		async (slug) => {
+			const { bucket, services, project, notebook } = await fixture();
+			const target = { kind: 'app' as const, project_id: project.id, notebook_id: notebook.id };
+			const link = await services.deepLinks.register(slug, target, SYSTEM_ACTOR);
+			await auditMetadataReferences(bucket);
+			await services.deepLinks.release(slug, target, link.registration_id);
+			await auditMetadataReferences(bucket);
+			await bucket.put(paths.deepLink(slug), '{}');
+			await expect(auditMetadataReferences(bucket)).rejects.toThrow('Invalid metadata record');
+		},
+	);
 	it('audits project run locators and empty job indexes produced by completed runs', async () => {
 		const { bucket, services, project, notebook } = await fixture();
 		const job = await services.jobs.createJob(

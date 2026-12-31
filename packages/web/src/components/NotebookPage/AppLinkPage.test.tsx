@@ -159,6 +159,7 @@ describe('AppLinkPage', () => {
 		expect(
 			fetch.mock.calls.some(([input]) => String(input).endsWith(`/notebooks/${NID}/app`)),
 		).toBe(false);
+		expect(fetch.mock.calls.some(([input]) => String(input).includes('/api/public/'))).toBe(false);
 	});
 
 	it('does not start a session when a nested alias is missing', async () => {

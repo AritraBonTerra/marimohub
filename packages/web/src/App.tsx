@@ -183,9 +183,12 @@ function AuthGate({ children }: { children: React.ReactNode }) {
 	}
 
 	if (!user) {
-		// Not signed in (401 from /api/v1/me) → allow `/app/*` to try public resolution before SignIn.
-		const isUnauthorized = error instanceof ApiRequestError && error.code === 'UNAUTHORIZED';
-		if (!error || isUnauthorized) {
+		const code = error instanceof ApiRequestError ? error.code : undefined;
+		const isUnauthorized = !error || code === 'UNAUTHORIZED';
+		// A login proxy can redirect or block /api/v1/me before the hub answers, so its reply is
+		// unreadable. Hub errors keep the error page.
+		const isBlockedByProxy = code === 'PARSE_ERROR' || code === 'NETWORK_ERROR';
+		if (isUnauthorized || (isAppLinkRoute && isBlockedByProxy)) {
 			if (isAppLinkRoute) {
 				return (
 					<Suspense fallback={<PageFallback />}>
