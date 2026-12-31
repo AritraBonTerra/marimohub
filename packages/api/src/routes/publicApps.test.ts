@@ -2289,7 +2289,7 @@ describe('Publication integration approval', () => {
 		expect(await pool()).toBe(before);
 	});
 
-	it('retires public sandboxes when the label check fails after a rename', async () => {
+	it('makes the new link private when the label check fails after a rename', async () => {
 		const t = await setup();
 		await openVisit(t.client, 'demo');
 		const { services } = t.client.deps;
@@ -2307,6 +2307,7 @@ describe('Publication integration approval', () => {
 			registration_id,
 		});
 		expect(response.status).toBe(500);
+		expect((await services.deepLinks.resolve('renamed')).access).toEqual({ mode: 'inherit' });
 		expect(await services.sessions.listActivePublicApps()).toHaveLength(0);
 	});
 

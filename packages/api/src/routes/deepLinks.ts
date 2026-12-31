@@ -183,7 +183,7 @@ async function revokeIfLabeled(
 	pid: ProjectId,
 	nid: NotebookId,
 	link: DeepLink,
-	/** Set only for links that were private: a failed read must not take existing links offline. */
+	/** Set for newly public URLs only: a failed read must not take existing links offline. */
 	{ revokeUnverified }: { revokeUnverified: boolean },
 ): Promise<void> {
 	const deps = c.get('deps');
@@ -631,7 +631,7 @@ app.openapi(
 				throw error;
 			});
 		if (link.access.mode === 'public')
-			await revokeIfLabeled(c, pid, nid, link, { revokeUnverified: false });
+			await revokeIfLabeled(c, pid, nid, link, { revokeUnverified: link.slug !== slug });
 		if (link.slug !== slug) {
 			await deps.services.events
 				.append({
