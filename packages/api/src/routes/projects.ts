@@ -569,6 +569,9 @@ async function mutateSecurityLabels(
 				? 'security-labels.raise'
 				: 'security-labels.lower';
 	await assertProjectActionOn(project, user, action, deps);
+	// A grant that outlived its label must not come back when the label is cleared.
+	if (labels === undefined && previous !== undefined)
+		await deps.services.deepLinks.downgradeProjectPublicLinks(pid);
 	// The raise/lower decision was made against `project`; without a client
 	// precondition, pin the write to that version so a concurrent label change
 	// yields 412 instead of being overwritten by a decision on stale labels.

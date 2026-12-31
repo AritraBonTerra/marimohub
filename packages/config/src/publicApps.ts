@@ -46,8 +46,8 @@ export function parsePublicAppsConfig(
 		context.authBackend === 'proxy-header' || context.authBackend === 'cloudflare-access';
 	if (isIngressAuth && !parseBool(env, 'MARIMOHUB_PUBLIC_APPS_EDGE_BYPASS_ACK', false)) {
 		throw new ConfigError(
-			`MARIMOHUB_PUBLIC_APP_LINKS=on with MARIMOHUB_AUTH_BACKEND=${context.authBackend} requires MARIMOHUB_PUBLIC_APPS_EDGE_BYPASS_ACK=true after configuring ingress bypass rules for /app/*, /api/public/v1/*, /api/v1/theme, /manifest.webmanifest, /_marimo/*, and static assets (never /api/v1/* or /proxy/*).`,
-			{ variable: 'MARIMOHUB_PUBLIC_APPS_EDGE_BYPASS_ACK', docs: 'docs/security.md' },
+			`MARIMOHUB_PUBLIC_APP_LINKS=on with MARIMOHUB_AUTH_BACKEND=${context.authBackend} requires MARIMOHUB_PUBLIC_APPS_EDGE_BYPASS_ACK=true after configuring ingress bypass rules for /app/*, /api/public/v1/*, /api/v1/theme, /manifest.webmanifest, /apple-touch-icon.png, /_marimo/*, and static assets (never /api/v1/* or /proxy/*).`,
+			{ variable: 'MARIMOHUB_PUBLIC_APPS_EDGE_BYPASS_ACK', docs: 'docs/apps.md' },
 		);
 	}
 

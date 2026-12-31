@@ -1640,6 +1640,9 @@ async function mutateNotebookSecurityLabels(
 	// against the notebook's current labels, not the project's alone, or a
 	// super admin outside the compartment could clear it to gain visibility.
 	await assertProjectActionOn(project, user, action, deps, previous ?? null);
+	// A grant that outlived its label must not come back when the label is cleared.
+	if (labels === undefined && previous !== undefined)
+		await deps.services.deepLinks.downgradeNotebookPublicLinks(pid, nid);
 	// Same as the project flow: pin the write to the version the decision was
 	// made against when the client sent no precondition.
 	const meta = await deps.services.notebooks.setSecurityLabels(
