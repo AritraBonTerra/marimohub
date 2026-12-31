@@ -142,6 +142,7 @@ function installFakeS3(opts: { ignoreIfMatch?: boolean } = {}) {
 						Body: {
 							transformToString: async () => new TextDecoder().decode(s.body),
 							transformToByteArray: async () => s.body,
+							transformToWebStream: () => new Response(new Uint8Array(s.body)).body,
 						},
 						ETag: `"${s.etag}"`,
 						ContentLength: s.body.length,
@@ -410,8 +411,10 @@ describe('S3Storage command mapping', () => {
 		expect(call.input.Prefix).toBe('p/');
 		expect(call.input.MaxKeys).toBe(50);
 		expect(call.input.Delimiter).toBe('/');
-		expect(call.input.StartAfter).toBe('p/0');
+		expect(call.input.StartAfter).toBeUndefined();
 		expect(call.input.ContinuationToken).toBe('tok');
+		await s3.list({ prefix: 'p/', startAfter: 'p/0' });
+		expect(fake.calls.at(-1)?.input.StartAfter).toBe('p/0');
 	});
 
 	it('surfaces delimited prefixes from a list response', async () => {

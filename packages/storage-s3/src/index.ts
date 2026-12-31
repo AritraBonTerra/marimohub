@@ -9,11 +9,18 @@
  * in-memory adapters honor. Verify support on a target store with
  * `verifyConditionalWrites()` (run at boot by apps/server).
  */
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { logEvent } from '@marimo-hub/core/logs';
+import { chunk } from '@marimo-hub/core/batching';
+import { settleAllOrThrow } from '@marimo-hub/core/concurrency';
 import { asRecord } from '@marimo-hub/core/validation';
+import { createHash } from 'node:crypto';
+import { Readable } from 'node:stream';
 import { Agent as HttpAgent } from 'node:http';
 import { Agent as HttpsAgent } from 'node:https';
 import {
 	CreateMultipartUploadCommand,
+	ListPartsCommand,
 	UploadPartCommand,
 	CompleteMultipartUploadCommand,
 	AbortMultipartUploadCommand,
@@ -25,23 +32,37 @@ import {
 	PutObjectCommand,
 	S3Client,
 } from '@aws-sdk/client-s3';
-import type { PutObjectCommandInput } from '@aws-sdk/client-s3';
+import type {
+	CreateMultipartUploadCommandInput,
+	UploadPartCommandInput,
+	CompleteMultipartUploadCommandInput,
+	PutObjectCommandInput,
+} from '@aws-sdk/client-s3';
 import { assertTimerDelay, withDeadline } from '@marimo-hub/core/async';
 import { PreconditionFailedError } from '@marimo-hub/core/errors';
-import { parseBucketJson, assertValidBucketListLimit } from '@marimo-hub/core/ports/bucket';
+import {
+	DirectTransferError,
+	exactByteCount,
+	parseBucketJson,
+	assertValidBucketListLimit,
+} from '@marimo-hub/core/ports/bucket';
 import type {
 	BucketMultipart,
+	DirectTransfers,
+	SignedObjectRequest,
 	Bucket,
 	BucketListOptions,
 	BucketListResult,
 	BucketObject,
 	BucketObjectBody,
+	BucketObjectStream,
 	BucketGetOptions,
 	BucketGetResult,
 	BucketPutOptions,
 } from '@marimo-hub/core/ports/bucket';
 
 export interface S3StorageConfig {
+	directTransfers?: boolean;
 	/** Bucket name. */
 	bucket: string;
 	/** Endpoint URL for non-AWS stores (MinIO/Tigris/R2-via-S3). Omit for AWS. */
@@ -54,7 +75,7 @@ export interface S3StorageConfig {
 	};
 	/** `true` for MinIO/Ceph and most non-AWS stores. */
 	forcePathStyle?: boolean;
-	/** Total budget per request, including retries and body reads; defaults to 60 seconds. */
+	/** Total S3 time per request, including retries and reads but excluding downstream pauses. Defaults to 60 seconds. */
 	requestTimeoutMs?: number;
 	/** Maximum connections per origin; defaults to 256. */
 	maxSockets?: number;
@@ -79,6 +100,10 @@ function isNotFound(err: unknown): boolean {
 	return name === 'NoSuchKey' || name === 'NotFound' || httpStatus(err) === 404;
 }
 
+function isNoSuchUpload(error: unknown) {
+	return asRecord(error)?.name === 'NoSuchUpload' && httpStatus(error) === 404;
+}
+
 function isPreconditionFailed(err: unknown): boolean {
 	const name = asRecord(err)?.name;
 	return name === 'PreconditionFailed' || httpStatus(err) === 412;
@@ -88,13 +113,75 @@ function isConditionalRequestConflict(err: unknown): boolean {
 	return asRecord(err)?.name === 'ConditionalRequestConflict';
 }
 
-function* chunk<T>(items: T[], size: number): Generator<T[]> {
-	for (let i = 0; i < items.length; i += size) {
-		yield items.slice(i, i + size);
-	}
+function requestTimeoutError() {
+	return new DOMException('S3 request timed out', 'TimeoutError');
+}
+
+function timedBody(body: ReadableStream<Uint8Array>, budgetMs: number) {
+	let remainingMs = budgetMs;
+	const reader = body.getReader();
+	let cancelled = false;
+	return new ReadableStream<Uint8Array>(
+		{
+			async pull(controller) {
+				const start = performance.now();
+				try {
+					if (remainingMs <= 0) throw requestTimeoutError();
+					const next = await withDeadline(reader.read(), {
+						timeoutMs: Math.ceil(remainingMs),
+						timeoutError: requestTimeoutError,
+					});
+					remainingMs -= performance.now() - start;
+					if (cancelled) return;
+					if (next.done) {
+						reader.releaseLock();
+						controller.close();
+					} else {
+						controller.enqueue(next.value);
+					}
+				} catch (error) {
+					if (cancelled) return;
+					void reader.cancel(error).catch(() => {});
+					reader.releaseLock();
+					throw error;
+				}
+			},
+			cancel(reason) {
+				cancelled = true;
+				const pending = reader.cancel(reason);
+				reader.releaseLock();
+				return pending;
+			},
+		},
+		// Do not start a timed read until the downstream consumer requests data.
+		{ highWaterMark: 0 },
+	);
+}
+
+type Upload = { Bucket: string; Key: string; UploadId: string };
+
+function canReplay(error: DirectTransferError) {
+	if (error.abortFailed) return false;
+	if (error.operation === 'missing_checksum') return true;
+	return (
+		error.operation === 'upload_part' &&
+		error.status === undefined &&
+		error.reason !== undefined &&
+		[
+			'command_start',
+			'stdin',
+			'stdin_timeout',
+			'dns',
+			'connect',
+			'tls',
+			'body',
+			'response',
+		].includes(error.reason)
+	);
 }
 
 export class S3Storage implements Bucket {
+	readonly directTransfers?: DirectTransfers;
 	private readonly client: S3Client;
 	private readonly bucket: string;
 	private readonly requestTimeoutMs: number;
@@ -121,13 +208,237 @@ export class S3Storage implements Bucket {
 				throwOnRequestTimeout: true,
 			},
 		});
+		if (config.directTransfers) {
+			this.directTransfers = {
+				download: (key, etag) => {
+					const IfMatch = `"${etag}"`;
+					const command = new GetObjectCommand({ Bucket: this.bucket, Key: key, IfMatch });
+					return this.sign(command, { 'if-match': IfMatch }).catch(() => {
+						throw new DirectTransferError('sign_download');
+					});
+				},
+				upload: this.directUpload,
+			};
+		}
+	}
+
+	private async sign(
+		command: GetObjectCommand | UploadPartCommand,
+		headers: Record<string, string>,
+	) {
+		const required = Object.keys(headers);
+		const options = { expiresIn: 120 };
+		const url = await this.request(() =>
+			command instanceof GetObjectCommand
+				? getSignedUrl(this.client, command, options)
+				: getSignedUrl(this.client, command, { ...options, unhoistableHeaders: new Set(required) }),
+		);
+		const parsed = new URL(url);
+		const signed = parsed.searchParams.get('X-Amz-SignedHeaders')?.split(';');
+		if (
+			parsed.protocol !== 'https:' ||
+			parsed.username ||
+			parsed.password ||
+			!required.every((header) => signed?.includes(header))
+		) {
+			throw new Error('Cannot safely sign S3 request');
+		}
+		return { url, headers };
+	}
+
+	private readonly directUpload: DirectTransfers['upload'] = async (
+		key,
+		size,
+		sha256,
+		etag,
+		send,
+		readParts,
+	) => {
+		const file = { key, size, sha256, etag };
+		const signed = await this.startUpload(key);
+		try {
+			return await this.verifiedUpload(file, signed, { send });
+		} catch (error) {
+			if (!readParts || !(error instanceof DirectTransferError) || !canReplay(error)) throw error;
+			// An in-flight PUT may race the abort. Even an empty listing leaves a usable capability.
+			const gone = await this.listPart(signed).then(() => false, isNoSuchUpload);
+			if (!gone) throw new DirectTransferError(error.operation, error.status, true, error.reason);
+			logEvent(
+				{
+					level: 'warn',
+					event: 'workspace_upload_fallback',
+					workspace_reason: error.operation,
+					workspace_transfer_reason: error.reason,
+				},
+				{ channel: 'warn' },
+			);
+			return this.verifiedUpload(file, await this.startUpload(key), {
+				readParts,
+				signedId: signed.UploadId,
+			});
+		}
+	};
+
+	private async startUpload(key: string): Promise<Upload> {
+		const target = { Bucket: this.bucket, Key: key };
+		try {
+			const UploadId = await this.createMultipart({ ...target, ChecksumAlgorithm: 'SHA256' });
+			return { ...target, UploadId };
+		} catch (error) {
+			throw new DirectTransferError('create_multipart', httpStatus(error));
+		}
+	}
+
+	private listPart(upload: Upload) {
+		return this.request((abortSignal) =>
+			this.client.send(new ListPartsCommand({ ...upload, MaxParts: 1 }), { abortSignal }),
+		);
+	}
+
+	private async verifiedUpload(
+		file: { key: string; size: number; sha256: string; etag?: string },
+		upload: Upload,
+		source:
+			| { send: (request: SignedObjectRequest) => Promise<void> }
+			| { readParts: () => AsyncIterable<Uint8Array>; signedId: string },
+	): Promise<BucketObject> {
+		const { key, size, sha256, etag } = file;
+		let operation: DirectTransferError['operation'] = 'create_multipart';
+		try {
+			let parts;
+			if ('send' in source) {
+				operation = 'sign_upload';
+				const checksum = Buffer.from(sha256, 'hex').toString('base64');
+				const command = new UploadPartCommand({
+					...upload,
+					PartNumber: 1,
+					ContentLength: size,
+					ChecksumSHA256: checksum,
+				});
+				const request = await this.sign(command, {
+					'content-length': String(size),
+					'x-amz-checksum-sha256': checksum,
+				});
+				operation = 'upload_part';
+				await source.send(request);
+				operation = 'list_parts';
+				const { Parts, IsTruncated } = await this.listPart(upload);
+				operation = 'verify_part';
+				const part = Parts?.[0];
+				if (
+					IsTruncated ||
+					Parts?.length !== 1 ||
+					!part?.ETag ||
+					part.PartNumber !== 1 ||
+					part.Size !== size
+				)
+					throw new Error('S3 upload verification failed');
+				if (part.ChecksumSHA256 !== checksum) {
+					operation = part.ChecksumSHA256 === undefined ? 'missing_checksum' : 'checksum_mismatch';
+					throw new Error('S3 upload verification failed');
+				}
+				parts = [{ PartNumber: 1, ETag: part.ETag, ChecksumSHA256: checksum }];
+			} else {
+				if (source.signedId === upload.UploadId) throw new Error('S3 reused a signed upload ID');
+				operation = 'controller_upload';
+				parts = await this.controllerParts(upload, size, sha256, source.readParts);
+			}
+			operation = 'complete_multipart';
+			const completed = await this.completeMultipart({
+				...upload,
+				...(etag ? { IfMatch: `"${etag}"` } : { IfNoneMatch: '*' }),
+				MultipartUpload: { Parts: parts },
+			});
+			return { key, size, etag: completed.etag, uploaded: new Date() };
+		} catch (error) {
+			const failure = error instanceof DirectTransferError ? error : undefined;
+			let abortFailed = failure?.abortFailed ?? false;
+			await this.abortUpload(upload).catch((err: unknown) => {
+				if (!isNoSuchUpload(err)) abortFailed = true;
+			});
+			if (
+				operation === 'complete_multipart' &&
+				(isPreconditionFailed(error) || isConditionalRequestConflict(error))
+			)
+				throw Object.assign(new PreconditionFailedError('S3 workspace object changed'), {
+					abortFailed,
+				});
+			throw new DirectTransferError(
+				operation === 'controller_upload' && failure?.operation === 'checksum_mismatch'
+					? failure.operation
+					: operation,
+				operation === 'upload_part' ? asRecord(error)?.status : httpStatus(error),
+				abortFailed,
+				operation === 'upload_part' && failure?.operation === operation
+					? failure.reason
+					: undefined,
+			);
+		}
+	}
+
+	private async controllerParts(
+		upload: Upload,
+		size: number,
+		sha256: string,
+		readParts: () => AsyncIterable<Uint8Array>,
+	) {
+		const parts: { PartNumber: number; ETag: string; ChecksumSHA256: string }[] = [];
+		const hash = createHash('sha256');
+		let received = 0;
+		for await (const bytes of readParts()) {
+			received += bytes.byteLength;
+			if (!bytes.byteLength || received > size || parts.length >= 10000)
+				throw new Error('Invalid controller part');
+			hash.update(bytes);
+			const ChecksumSHA256 = createHash('sha256').update(bytes).digest('base64');
+			const PartNumber = parts.length + 1;
+			const ETag = await this.uploadPart({ ...upload, PartNumber, Body: bytes, ChecksumSHA256 });
+			parts.push({ PartNumber, ETag, ChecksumSHA256 });
+		}
+		if (received !== size || hash.digest('hex') !== sha256) {
+			throw new DirectTransferError('checksum_mismatch');
+		}
+		return parts;
 	}
 
 	private request<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> {
 		return withDeadline(work, {
 			timeoutMs: this.requestTimeoutMs,
-			timeoutError: () => new DOMException('S3 request timed out', 'TimeoutError'),
+			timeoutError: requestTimeoutError,
 		});
+	}
+
+	private async createMultipart(input: CreateMultipartUploadCommandInput) {
+		const { UploadId } = await this.request((abortSignal) =>
+			this.client.send(new CreateMultipartUploadCommand(input), { abortSignal }),
+		);
+		if (!UploadId) throw new Error('S3 did not return an upload ID');
+		return UploadId;
+	}
+
+	private async uploadPart(input: UploadPartCommandInput) {
+		const { ETag, ChecksumSHA256 } = await this.request((abortSignal) =>
+			this.client.send(new UploadPartCommand(input), { abortSignal }),
+		);
+		if (!ETag) throw new Error('S3 did not return a part ETag');
+		if (input.ChecksumSHA256 !== undefined && ChecksumSHA256 !== input.ChecksumSHA256)
+			throw new Error('Invalid controller receipt');
+		return ETag;
+	}
+
+	private async completeMultipart(input: CompleteMultipartUploadCommandInput) {
+		const { ETag, VersionId } = await this.request((abortSignal) =>
+			this.client.send(new CompleteMultipartUploadCommand(input), { abortSignal }),
+		);
+		const etag = stripETag(ETag);
+		if (!etag) throw new Error('S3 did not return the completed object ETag');
+		return { etag, versionId: VersionId };
+	}
+
+	private abortUpload(upload: Upload) {
+		return this.request((abortSignal) =>
+			this.client.send(new AbortMultipartUploadCommand(upload), { abortSignal }),
+		);
 	}
 
 	readonly multipart: BucketMultipart = {
@@ -135,52 +446,33 @@ export class S3Storage implements Bucket {
 		create: async (key, options) => {
 			if (options?.onlyIfEtagMatches !== undefined || options?.onlyIfNotExists)
 				throw new Error('Multipart conditional writes are not supported');
-			const result = await this.request((abortSignal) =>
-				this.client.send(
-					new CreateMultipartUploadCommand({
-						Bucket: this.bucket,
-						Key: key,
-						ContentType: options?.httpMetadata?.contentType,
-						Metadata: options?.customMetadata,
-					}),
-					{ abortSignal },
-				),
-			);
-			if (!result.UploadId) throw new Error('S3 did not return an upload ID');
-			return { uploadId: result.UploadId };
+			const uploadId = await this.createMultipart({
+				Bucket: this.bucket,
+				Key: key,
+				ContentType: options?.httpMetadata?.contentType,
+				Metadata: options?.customMetadata,
+			});
+			return { uploadId };
 		},
 		putPart: async (key, uploadId, partNumber, bytes) => {
-			const result = await this.request((abortSignal) =>
-				this.client.send(
-					new UploadPartCommand({
-						Bucket: this.bucket,
-						Key: key,
-						UploadId: uploadId,
-						PartNumber: partNumber,
-						Body: bytes,
-					}),
-					{ abortSignal },
-				),
-			);
-			if (!result.ETag) throw new Error('S3 did not return a part ETag');
-			return { partNumber, etag: result.ETag, size: bytes.byteLength };
+			const etag = await this.uploadPart({
+				Bucket: this.bucket,
+				Key: key,
+				UploadId: uploadId,
+				PartNumber: partNumber,
+				Body: bytes,
+			});
+			return { partNumber, etag, size: bytes.byteLength };
 		},
 		complete: async (key, uploadId, parts) => {
-			const completed = await this.request((abortSignal) =>
-				this.client.send(
-					new CompleteMultipartUploadCommand({
-						Bucket: this.bucket,
-						Key: key,
-						UploadId: uploadId,
-						MultipartUpload: {
-							Parts: parts.map((part) => ({ PartNumber: part.partNumber, ETag: part.etag })),
-						},
-					}),
-					{ abortSignal },
-				),
-			);
-			const etag = stripETag(completed.ETag);
-			if (!etag) throw new Error('S3 did not return the completed object ETag');
+			const { etag, versionId } = await this.completeMultipart({
+				Bucket: this.bucket,
+				Key: key,
+				UploadId: uploadId,
+				MultipartUpload: {
+					Parts: parts.map((part) => ({ PartNumber: part.partNumber, ETag: part.etag })),
+				},
+			});
 			if (parts.every((part) => part.size !== undefined)) {
 				return {
 					key,
@@ -190,18 +482,13 @@ export class S3Storage implements Bucket {
 				};
 			}
 			// Receipts issued before part sizes were recorded need a version-checked HEAD.
-			const object = await this.readHead(key, completed.VersionId);
+			const object = await this.readHead(key, versionId);
 			if (object?.etag === etag) return object;
 			throw new Error('Completed S3 object has been replaced');
 		},
 		abort: async (key, uploadId) => {
 			try {
-				await this.request((abortSignal) =>
-					this.client.send(
-						new AbortMultipartUploadCommand({ Bucket: this.bucket, Key: key, UploadId: uploadId }),
-						{ abortSignal },
-					),
-				);
+				await this.abortUpload({ Bucket: this.bucket, Key: key, UploadId: uploadId });
 			} catch (error) {
 				if (!isNotFound(error)) throw error;
 			}
@@ -258,6 +545,45 @@ export class S3Storage implements Bucket {
 				return { key, etag: options.ifNoneMatch, notModified: true };
 			}
 			throw err;
+		}
+	}
+
+	async getStream(key: string): Promise<BucketObjectStream | null | undefined> {
+		const start = performance.now();
+		try {
+			return await this.request(async (signal) => {
+				const res = await this.client.send(
+					new GetObjectCommand({ Bucket: this.bucket, Key: key }),
+					{
+						abortSignal: signal,
+					},
+				);
+				const source = res.Body;
+				const size = res.ContentLength;
+				if (!source || size === undefined || signal.aborted) {
+					if (source instanceof Readable) source.destroy();
+					else if (source) await source.transformToWebStream().cancel();
+					return;
+				}
+				const body =
+					source instanceof Readable
+						? Readable.toWeb(source, { strategy: { highWaterMark: 1 } })
+						: source.transformToWebStream();
+				if (!(body instanceof ReadableStream)) throw new TypeError('Expected a web stream');
+				const remainingMs = this.requestTimeoutMs - (performance.now() - start);
+				return {
+					key,
+					size,
+					etag: stripETag(res.ETag),
+					uploaded: res.LastModified ?? new Date(),
+					httpMetadata: { contentType: res.ContentType },
+					customMetadata: res.Metadata,
+					body: timedBody(body.pipeThrough(exactByteCount(size)), remainingMs),
+				};
+			});
+		} catch (error) {
+			if (isNotFound(error)) return null;
+			throw error;
 		}
 	}
 
@@ -341,28 +667,35 @@ export class S3Storage implements Bucket {
 
 	async delete(key: string | string[]): Promise<void> {
 		if (Array.isArray(key)) {
-			// HTTP 200 can include per-key Errors[]. Continue other batches so an inaccessible
-			// object does not block retention cleanup; request failures and timeouts stop the loop.
-			const errors: { Key?: string; Code?: string; Message?: string }[] = [];
-			for (const batch of chunk(key, 1000)) {
-				if (batch.length === 0) continue;
-				const res = await this.request((abortSignal) =>
-					this.client.send(
-						new DeleteObjectsCommand({
-							Bucket: this.bucket,
-							Delete: { Objects: batch.map((Key) => ({ Key })) },
-						}),
-						{ abortSignal },
+			// Quiet mode still reports per-key errors on HTTP 200. Drain in-flight
+			// requests before rejecting so a retry cannot race our own deletes.
+			let failures = 0;
+			let code: string | undefined;
+			for (const wave of chunk(chunk(key, 1000), 4)) {
+				const responses = await settleAllOrThrow(
+					wave.map((batch) =>
+						this.request((abortSignal) =>
+							this.client.send(
+								new DeleteObjectsCommand({
+									Bucket: this.bucket,
+									Delete: { Quiet: true, Objects: batch.map((Key) => ({ Key })) },
+								}),
+								{ abortSignal },
+							),
+						),
 					),
 				);
-				if (res.Errors && res.Errors.length > 0) errors.push(...res.Errors);
+				for (const { Errors } of responses) {
+					failures += Errors?.length ?? 0;
+					code ??= Errors?.[0]?.Code;
+				}
 			}
-			if (errors.length > 0) {
-				const first = errors[0];
-				throw new Error(
-					`S3 batch delete failed for ${errors.length} object(s): ` +
-						`${first.Key} — ${first.Code}: ${first.Message}`,
-				);
+			if (failures > 0) {
+				const reason =
+					code && ['AccessDenied', 'SlowDown', 'InternalError', 'ServiceUnavailable'].includes(code)
+						? code
+						: 'unknown';
+				throw new Error(`S3 batch delete failed for ${failures} object(s): ${reason}`);
 			}
 			return;
 		}
@@ -380,7 +713,7 @@ export class S3Storage implements Bucket {
 					Prefix: options?.prefix,
 					Delimiter: options?.delimiter,
 					MaxKeys: options?.limit,
-					StartAfter: options?.startAfter,
+					StartAfter: options?.cursor ? undefined : options?.startAfter,
 					ContinuationToken: options?.cursor,
 				}),
 				{ abortSignal },

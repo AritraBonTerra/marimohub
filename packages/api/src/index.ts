@@ -17,10 +17,16 @@ export type {
 } from './context';
 export { DEFAULT_CHAT_CONFIG, DEFAULT_JOBS_CONFIG } from './context';
 export { resolveJobSandboxEnv } from './sandboxEnv';
-export { createApp, assertProjectRole, sizedJsonResponses } from './shared';
+export {
+	createApp,
+	assertProjectRole,
+	sessionCaptureCoordinator,
+	sizedJsonResponses,
+} from './shared';
 export { scheduleProjectAlert } from './notifications';
 export {
 	authorizeProxyRequest,
+	authorizeProxyUpgrade,
 	CREDENTIAL_HEADERS,
 	isCredentialHeader,
 	forwardHttp,
@@ -31,6 +37,7 @@ export {
 } from './sandboxProxy';
 export type { ProxyDecision } from './sandboxProxy';
 export { SANDBOX_PROXY_PREFIXES } from './proxyRoutes';
+export { objectContentDisposition } from './contentDisposition';
 export { appendVary, hasCacheDirective } from './responseUtils';
 
 export { sweepAppPools } from './appPools';
@@ -38,6 +45,7 @@ export { sweepAppPools } from './appPools';
 export type { ThemeConfig } from '@marimo-hub/core/theme';
 
 export { preparePreviews, sweepPreviews } from './previews';
+export type { HostIntegration } from './hostIntegrations';
 export { launchNotebookSession } from './launchNotebookSession';
 export type {
 	NotebookSessionLaunch,

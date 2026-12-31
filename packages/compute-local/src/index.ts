@@ -36,7 +36,7 @@ import {
 	withEnvPrefix,
 	WRITE_CONCURRENCY,
 } from '@marimo-hub/compute-commons';
-import { Utf8TailBuffer } from '@marimo-hub/compute-commons/node';
+import { readBinaryFile, writeBinaryFile, Utf8TailBuffer } from '@marimo-hub/compute-commons/node';
 import { NotFoundError } from '@marimo-hub/core/errors';
 import { KERNEL_AUTH_TOKEN_FILE } from '@marimo-hub/core/kernel-auth';
 import { MARIMO_VERSION_COMMAND } from '@marimo-hub/core/marimo-launch';
@@ -387,7 +387,7 @@ class LocalSandboxInstance implements SandboxInstance {
 		this.assertActive();
 		if (this.initialized) await stat(this.root);
 		else {
-			await mkdir(this.root, { recursive: true });
+			await this.trackWrite(mkdir(this.root, { recursive: true }));
 			this.initialized = true;
 		}
 		this.assertActive();
@@ -498,6 +498,26 @@ class LocalSandboxInstance implements SandboxInstance {
 		return stream;
 	}
 
+	private async streamPath(p: string) {
+		this.assertActive();
+		const mapped = this.mapPath(p);
+		await this.ensureRoot();
+		return path.join(
+			await realpath(path.dirname(this.root)),
+			path.basename(this.root),
+			path.relative(this.root, mapped),
+		);
+	}
+	async *readFileStream(p: string, size: number) {
+		const target = await this.streamPath(p);
+		this.assertActive();
+		yield* readBinaryFile(['python3'], target, size);
+	}
+	async writeFileStream(p: string, chunks: AsyncIterable<Uint8Array>, size: number) {
+		const target = await this.streamPath(p);
+		this.assertActive();
+		await this.trackWrite(writeBinaryFile(['python3'], target, chunks, size));
+	}
 	async readFileBounded(p: string, options: BoundedReadOptions): Promise<ReadFileResult> {
 		let mapped: string;
 		try {
@@ -580,6 +600,10 @@ class LocalSandboxInstance implements SandboxInstance {
 			// `encoding` applies to string content only; bytes are written verbatim.
 			await writeFile(abs, f.content, typeof f.content === 'string' ? 'utf-8' : null);
 		});
+		await this.trackWrite(pending);
+	}
+
+	private async trackWrite(pending: Promise<unknown>): Promise<void> {
 		this.pendingWrites.add(pending);
 		try {
 			await pending;
@@ -808,7 +832,7 @@ function missingSandbox(id: SandboxId, stopped?: LocalSandboxInstance): SandboxI
 }
 
 export class LocalCompute implements SandboxProvider {
-	readonly capabilities = { multiPort: true } as const;
+	readonly capabilities = { multiPort: true, sessionSpecificPaths: true } as const;
 	private readonly root: string;
 	private readonly host: string;
 	private readonly bindHost: string;

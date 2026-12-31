@@ -1,7 +1,13 @@
 import { describe, it, expect, vi } from 'vitest';
 import { MemoryBucket } from '../../testing';
 import type { BucketListOptions } from '../../ports/bucket';
-import { deleteByPrefix, listAllKeys, listAllObjects, listAllPrefixes } from './storage';
+import {
+	deleteByPrefix,
+	listAllKeys,
+	listAllObjects,
+	listAllPrefixes,
+	scanBucketRecords,
+} from './storage';
 
 /**
  * MemoryBucket pages at `limit` (default 1000). These helpers never pass a
@@ -22,6 +28,31 @@ async function seed(bucket: MemoryBucket, keys: string[]): Promise<void> {
 		await bucket.put(k, `body-of-${k}`);
 	}
 }
+
+describe('scanBucketRecords', () => {
+	it('processes each page before listing the next and keeps matches in key order', async () => {
+		const bucket = new SmallPageBucket(2);
+		await seed(bucket, ['p/a', 'p/b', 'p/c', 'other']);
+		const list = vi.spyOn(bucket, 'list');
+		const matches = await scanBucketRecords(bucket, 'p/', async ({ key }) => {
+			expect(list).toHaveBeenCalledTimes(key === 'p/c' ? 2 : 1);
+			return key === 'p/b' ? null : key;
+		});
+		expect(matches).toEqual(['p/a', 'p/c']);
+	});
+
+	it('does not fetch another page after a read failure', async () => {
+		const bucket = new SmallPageBucket(1);
+		await seed(bucket, ['p/a', 'p/b']);
+		const list = vi.spyOn(bucket, 'list');
+		await expect(
+			scanBucketRecords(bucket, 'p/', async () => {
+				throw new Error('failed read');
+			}),
+		).rejects.toThrow('failed read');
+		expect(list).toHaveBeenCalledOnce();
+	});
+});
 
 describe('listAllObjects', () => {
 	it('returns [] for an empty prefix', async () => {
@@ -109,6 +140,33 @@ describe('listAllPrefixes', () => {
 });
 
 describe('deleteByPrefix', () => {
+	it.each(['', 'p'])('rejects an unbounded subtree %j', async (prefix) => {
+		const bucket = new MemoryBucket();
+		await seed(bucket, ['p/file', 'p-neighbor/file']);
+		await expect(deleteByPrefix(bucket, prefix)).rejects.toThrow();
+		expect(await listAllKeys(bucket, '')).toEqual(['p-neighbor/file', 'p/file']);
+	});
+
+	it.each(['missing cursor', 'repeated cursor', 'neighbor key'])(
+		'does not delete a partial listing with a %s',
+		async (fault) => {
+			const bucket = new SmallPageBucket(1);
+			const first = await bucket.put('p/a', 'a');
+			const neighbor = await bucket.put('p-neighbor/b', 'b');
+			const page = { objects: [first], delimitedPrefixes: [], truncated: true, cursor: 'next' };
+			vi.spyOn(bucket, 'list')
+				.mockResolvedValueOnce(page)
+				.mockResolvedValueOnce(
+					fault === 'neighbor key'
+						? { objects: [neighbor], delimitedPrefixes: [], truncated: false }
+						: { ...page, cursor: fault === 'missing cursor' ? undefined : page.cursor },
+				);
+			await expect(deleteByPrefix(bucket, 'p/')).rejects.toThrow();
+			expect(await bucket.head(first.key)).not.toBeNull();
+			expect(await bucket.head(neighbor.key)).not.toBeNull();
+		},
+	);
+
 	it('deletes every key under the prefix and returns the count', async () => {
 		const bucket = new MemoryBucket();
 		await seed(bucket, ['p/a', 'p/b', 'p/c', 'other/x']);

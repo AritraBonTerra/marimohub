@@ -19,7 +19,10 @@ import {
 	workspaceDirectoryMarkerPath,
 } from '../../integrations/remoteWorkspace';
 import { createServices } from '../index';
-import { WORKSPACE_MUTATION_HEARTBEAT_EVERY } from './NotebookWorkspaceService';
+import {
+	MAX_WORKSPACE_SEARCH_RESULTS,
+	WORKSPACE_MUTATION_HEARTBEAT_EVERY,
+} from './NotebookWorkspaceService';
 import type { NotebookWorkspaceService } from './NotebookWorkspaceService';
 
 const PROJECT_ID = ProjectId.create();
@@ -106,6 +109,138 @@ describe('NotebookWorkspaceService', () => {
 	beforeEach(() => {
 		bucket = new MemoryBucket();
 		({ service, owner } = makeWorkspaceService(bucket));
+	});
+
+	it('plans replacements using the final size, freeing space before growing files', async () => {
+		const { service } = makeWorkspaceService(bucket, undefined, {
+			maxFileBytes: 8,
+			maxTotalBytes: 9,
+			maxFiles: 2,
+		});
+		const nb = paths.project(PROJECT_ID).notebook(NOTEBOOK_ID);
+		await bucket.put(nb.workspaceFile('a'), 'a');
+		await bucket.put(nb.workspaceFile('b'), '12345678');
+		const grow = new File(['12345678'], 'a');
+		const shrink = new File(['b'], 'b');
+		const plan = (...files: File[]) => service.planUploads(PROJECT_ID, NOTEBOOK_ID, files);
+		expect((await plan(grow, shrink)).map((file) => file.name)).toEqual(['b', 'a']);
+		await expect(plan(grow, new File(['bb'], 'b'))).rejects.toThrow('exceeds 9 bytes');
+		await expect(plan(shrink, new File([], 'c'))).rejects.toThrow('exceeds 2 files');
+		await expect(plan(new File([], 'a/data'))).rejects.toThrow(ConflictError);
+	});
+
+	it('rejects file and directory conflicts, including an empty directory marker', async () => {
+		const nb = paths.project(PROJECT_ID).notebook(NOTEBOOK_ID);
+		await bucket.put(nb.workspaceFile(workspaceDirectoryMarkerPath('data')), '');
+		const plan = (...paths: string[]) =>
+			service.planUploads(
+				PROJECT_ID,
+				NOTEBOOK_ID,
+				paths.map((path) => new File([], path)),
+			);
+		await expect(plan('data')).rejects.toThrow(ConflictError);
+		await expect(plan('other/a.csv', 'other')).rejects.toThrow(ConflictError);
+		await expect(plan('a', 'a')).rejects.toThrow(ConflictError);
+	});
+
+	it('validates source text but does not buffer data files when planning uploads', async () => {
+		const binary = new Uint8Array([0xc3, 0x28]);
+		const data = new File([binary], 'data.bin');
+		const read = vi.spyOn(data, 'arrayBuffer');
+		await expect(
+			service.planUploads(PROJECT_ID, NOTEBOOK_ID, [data, new File([binary], 'notebook.py')]),
+		).rejects.toThrow('UTF-8');
+		expect(read).not.toHaveBeenCalled();
+	});
+
+	it('stops listing at the result limit but follows cursors for rare matches', async () => {
+		const nb = paths.project(PROJECT_ID).notebook(NOTEBOOK_ID);
+		const files = Array.from(
+			{ length: MAX_WORKSPACE_SEARCH_RESULTS + 5 },
+			(_, i) => `file-${String(i).padStart(3, '0')}.csv`,
+		);
+		for (const file of files) await bucket.put(nb.workspaceFile(file), 'x');
+		const list = bucket.list.bind(bucket);
+		const pages = vi
+			.spyOn(bucket, 'list')
+			.mockImplementation((options) => list({ ...options, limit: 101 }));
+		const matches = await service.search(PROJECT_ID, NOTEBOOK_ID, '.csv');
+		expect(matches.map((item) => item.path)).toEqual(files.slice(0, MAX_WORKSPACE_SEARCH_RESULTS));
+		expect(pages).toHaveBeenCalledTimes(2);
+		pages.mockClear();
+		const last = files.at(-1)!;
+		expect(await service.search(PROJECT_ID, NOTEBOOK_ID, last)).toMatchObject([{ path: last }]);
+		expect(pages).toHaveBeenCalledTimes(3);
+	});
+
+	it('keeps published files and their parent directories distinct even without workspace mirrors', async () => {
+		const nb = paths.project(PROJECT_ID).notebook(NOTEBOOK_ID);
+		const id = VersionId.create();
+		const upload = await service.startUpload(
+			PROJECT_ID,
+			NOTEBOOK_ID,
+			{ path: 'src', size: 0 },
+			ACTOR,
+		);
+		owner.detail = fakeNotebookDetail({
+			schema_version: 1,
+			type: 'local',
+			entry_notebook: 'src/main.py',
+			current_version_id: id,
+			publication: { generation: crypto.randomUUID(), versions: [] },
+		});
+		await bucket.put(nb.version(id).code, 'print(1)');
+		await bucket.put(nb.version(id).deps, '');
+		for (const path of ['src', 'src/main.py/data', 'pyproject.toml/data']) {
+			await expect(
+				service.planUploads(PROJECT_ID, NOTEBOOK_ID, [new File([], path)]),
+			).rejects.toThrow(ConflictError);
+			await expect(
+				service.write(PROJECT_ID, NOTEBOOK_ID, path, encode('x'), ACTOR),
+			).rejects.toThrow(ConflictError);
+		}
+		await expect(service.completeUpload(PROJECT_ID, NOTEBOOK_ID, upload.id, ACTOR)).rejects.toThrow(
+			ConflictError,
+		);
+		await expect(
+			service.createDirectory(PROJECT_ID, NOTEBOOK_ID, 'src/main.py/folder'),
+		).rejects.toThrow(ConflictError);
+		await expect(
+			service.copy(PROJECT_ID, NOTEBOOK_ID, 'src/main.py', 'pyproject.toml/copy'),
+		).rejects.toThrow(ConflictError);
+		expect((await bucket.list({ prefix: nb.workspacePrefix })).objects).toEqual([]);
+	});
+
+	it('counts published sizes once across pages with a stale mirror and a missing mirror', async () => {
+		const nb = paths.project(PROJECT_ID).notebook(NOTEBOOK_ID);
+		const id = VersionId.create();
+		const published = makeWorkspaceService(
+			bucket,
+			{
+				schema_version: 1,
+				type: 'local',
+				current_version_id: id,
+				publication: { generation: crypto.randomUUID(), versions: [] },
+			},
+			{ maxFiles: 4, maxFileBytes: 7, maxTotalBytes: 7 },
+		).service;
+		await bucket.put(nb.version(id).code, 'abc');
+		await bucket.put(nb.version(id).deps, 'de');
+		await bucket.put(nb.workspaceFile('notebook.py'), 'stale mirror');
+		await bucket.put(nb.workspaceFile(workspaceDirectoryMarkerPath('data')), '');
+		await bucket.put(nb.workspaceFile('other.py'), 'f');
+		const list = bucket.list.bind(bucket);
+		vi.spyOn(bucket, 'list').mockImplementation((options) => list({ ...options, limit: 1 }));
+		const head = vi.spyOn(bucket, 'head');
+		expect(await published.search(PROJECT_ID, NOTEBOOK_ID, '.py')).toMatchObject([
+			{ path: 'notebook.py', size: 3 },
+			{ path: 'other.py', size: 1 },
+		]);
+		expect(head.mock.calls.filter(([key]) => key === nb.version(id).code)).toHaveLength(1);
+		const write = (text: string) =>
+			published.write(PROJECT_ID, NOTEBOOK_ID, 'new.txt', encode(text), ACTOR);
+		await write('g');
+		await expect(write('gh')).rejects.toThrow('Workspace exceeds 7 bytes');
 	});
 
 	it('lists files and synthetic directories without exposing directory markers', async () => {
@@ -222,8 +357,22 @@ describe('NotebookWorkspaceService', () => {
 				{ title: 'N', description: '', code: 'x' },
 				ACTOR,
 			);
-			return { pid: project.id, nid: notebook.id, workspace: notebooks.workspace };
+			return { pid: project.id, nid: notebook.id, notebooks, workspace: notebooks.workspace };
 		}
+
+		it('lists the remaining published files without restarting storage pagination', async () => {
+			const { workspace, pid, nid } = await setup();
+			let page = await workspace.list(pid, nid, '', undefined, 1);
+			while (page.items.length === 0 && page.cursor)
+				page = await workspace.list(pid, nid, '', page.cursor, 1);
+			expect(page.items).toMatchObject([{ path: 'notebook.py' }]);
+			expect(page.cursor).toBeDefined();
+			const list = vi.spyOn(bucket, 'list');
+			const last = await workspace.list(pid, nid, '', page.cursor, 1);
+			expect(last.items).toMatchObject([{ path: 'pyproject.toml' }]);
+			expect(last.cursor).toBeUndefined();
+			expect(list).not.toHaveBeenCalled();
+		});
 
 		it('copies the current contents of an edited notebook source file', async () => {
 			const { workspace, pid, nid } = await setup();
@@ -234,6 +383,33 @@ describe('NotebookWorkspaceService', () => {
 
 			expect((await workspace.read(pid, nid, 'backup.py')).bytes).toEqual(source.bytes);
 		});
+
+		it.each([false, true])(
+			'reserves the published session when admitting files (mirror: %s)',
+			async (mirror) => {
+				const { notebooks, workspace, pid, nid } = await setup();
+				await notebooks.commitSession(pid, nid, { code: 'x', deps: '', session: '1234' }, ACTOR);
+				if (mirror)
+					await bucket.put(
+						paths.project(pid).notebook(nid).workspaceFile('__marimo__/session/notebook.py.json'),
+						'1',
+					);
+				await expect(
+					workspace.planUploads(pid, nid, [new File(['123456'], 'data')]),
+				).rejects.toThrow('exceeds 10 bytes');
+				await expect(workspace.write(pid, nid, 'data', encode('123456'), ACTOR)).rejects.toThrow(
+					'exceeds 10 bytes',
+				);
+				await expect(workspace.write(pid, nid, '__marimo__', encode('x'), ACTOR)).rejects.toThrow(
+					ConflictError,
+				);
+				const path = '__marimo__/session/notebook.py.json';
+				await expect(workspace.createDirectory(pid, nid, path)).rejects.toThrow(ConflictError);
+				await workspace.write(pid, nid, path, encode('1'), ACTOR);
+				await workspace.write(pid, nid, 'data', encode('12345'), ACTOR);
+				expect((await workspace.read(pid, nid, 'data')).bytes).toEqual(encode('12345'));
+			},
+		);
 
 		it('counts the published source size when admitting a completed upload', async () => {
 			const { workspace, pid, nid } = await setup();
@@ -728,6 +904,38 @@ describe('NotebookWorkspaceService', () => {
 		}
 	});
 
+	it.each(['copy', 'createDirectory'] as const)(
+		'does not create children below a file written by a new lease holder during %s',
+		async (operation) => {
+			vi.useFakeTimers();
+			try {
+				const other = makeWorkspaceService(bucket).service;
+				const nb = paths.project(PROJECT_ID).notebook(NOTEBOOK_ID);
+				await bucket.put(nb.workspaceFile('source/data'), 'original');
+				const prefix = `${nb.workspaceFile('target')}/`;
+				const list = bucket.list.bind(bucket);
+				const spy = vi.spyOn(bucket, 'list').mockImplementation(async (options) => {
+					const page = await list(options);
+					if (options?.prefix === prefix) {
+						spy.mockRestore();
+						vi.setSystemTime(Date.now() + 3 * 60_000);
+						await other.write(PROJECT_ID, NOTEBOOK_ID, 'target', encode('new'), ACTOR, true);
+					}
+					return page;
+				});
+
+				const result =
+					operation === 'copy'
+						? service.copy(PROJECT_ID, NOTEBOOK_ID, 'source', 'target')
+						: service.createDirectory(PROJECT_ID, NOTEBOOK_ID, 'target');
+				await expect.soft(result).rejects.toThrow(ConflictError);
+				expect((await bucket.list({ prefix })).objects).toEqual([]);
+			} finally {
+				vi.useRealTimers();
+			}
+		},
+	);
+
 	it('renews the lease while copying and deleting many objects', async () => {
 		vi.useFakeTimers();
 		try {
@@ -752,7 +960,7 @@ describe('NotebookWorkspaceService', () => {
 
 			observing.claimWrites = [];
 			await service.delete(PROJECT_ID, NOTEBOOK_ID, 'target');
-			expect(observing.claimWrites).toHaveLength(3);
+			expect(observing.claimWrites).toHaveLength(4);
 			expect((await service.list(PROJECT_ID, NOTEBOOK_ID)).items.map((item) => item.path)).toEqual([
 				'source',
 			]);
@@ -791,6 +999,25 @@ describe('NotebookWorkspaceService', () => {
 			vi.useRealTimers();
 		}
 	});
+
+	it.each(['file', 'directory'])(
+		'keeps new source writes after a lease takeover during a %s move',
+		async (kind) => {
+			const observing = new ClaimObservingBucket();
+			const { service } = makeWorkspaceService(observing);
+			const nb = paths.project(PROJECT_ID).notebook(NOTEBOOK_ID);
+			const source = nb.workspaceFile(kind === 'file' ? 'source' : 'source/data');
+			await observing.put(source, 'original');
+			observing.targetPuts = 0;
+			observing.stealClaimAfterPuts = 1;
+			observing.intruderWrites = [[source, 'new']];
+			await expect(service.move(PROJECT_ID, NOTEBOOK_ID, 'source', 'target')).rejects.toThrow(
+				ConflictError,
+			);
+			expect(await (await observing.get(source))?.text()).toBe('new');
+			expect((await readClaim(observing)).holder).toBe('intruder');
+		},
+	);
 
 	it('does not lose a concurrent child write during a directory move', async () => {
 		const other = makeWorkspaceService(bucket).service;
@@ -1023,9 +1250,23 @@ describe('configured workspace limits', () => {
 		).toThrow('Workspace maxFileBytes');
 	});
 
-	it('snapshots library limits and bounds upload admission at 64 MiB', async () => {
-		const limits = { ...WORKSPACE_LIMITS, maxFileBytes: WORKSPACE_FILE_BYTES_CEILING };
-		const { service } = makeWorkspaceService(new MemoryBucket(), undefined, limits);
+	it('snapshots library limits and bounds upload admission at 1 GiB', async () => {
+		const limits = {
+			...WORKSPACE_LIMITS,
+			maxFileBytes: WORKSPACE_FILE_BYTES_CEILING,
+			maxTotalBytes: WORKSPACE_FILE_BYTES_CEILING,
+		};
+		const bucket = new MemoryBucket();
+		const { service } = makeWorkspaceService(bucket, undefined, limits);
+		await expect(
+			service.startUpload(
+				PROJECT_ID,
+				NOTEBOOK_ID,
+				{ path: 'unsupported', size: WORKSPACE_FILE_BYTES_CEILING },
+				ACTOR,
+			),
+		).rejects.toThrow('Storage does not support');
+		Object.assign(bucket, { getStream: vi.fn(), putStream: vi.fn() });
 		limits.maxFileBytes++;
 		await expect(
 			service.startUpload(
@@ -1051,6 +1292,33 @@ describe('configured workspace limits', () => {
 		).resolves.toMatchObject({ size: WORKSPACE_FILE_BYTES_CEILING });
 		expect(service.limits.maxFileBytes).toBe(WORKSPACE_FILE_BYTES_CEILING);
 	});
+
+	it.each([MAX_WORKSPACE_FILE_BYTES, WORKSPACE_FILE_BYTES_CEILING])(
+		'rejects excess streamed bytes with maxFileBytes=%i',
+		async (maxFileBytes) => {
+			const bucket = new MemoryBucket();
+			const { service } = makeWorkspaceService(bucket, undefined, {
+				...WORKSPACE_LIMITS,
+				maxFileBytes,
+			});
+			Object.assign(bucket, {
+				getStream: async (key: string) => ({
+					key,
+					etag: 'v1',
+					uploaded: new Date(),
+					size: 1,
+					body: new ReadableStream({
+						start(controller) {
+							controller.enqueue(encode('xx'));
+							controller.close();
+						},
+					}),
+				}),
+			});
+			const file = await service.download(PROJECT_ID, NOTEBOOK_ID, 'file');
+			await expect(file.body.getReader().read()).rejects.toThrow('exceeded');
+		},
+	);
 
 	it('enforces file, total and count caps with replacement accounting', async () => {
 		const bucket = new MemoryBucket();

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { NotebookId, ProjectId } from '../../ids';
 import type { Bucket } from '../../ports/bucket';
 import { ConflictError, MoveInProgressError } from '../../errors';
 import { paths } from '../../paths';
@@ -11,7 +12,7 @@ import {
 	UserIdSchema,
 	readStored,
 } from '../../schema';
-import { listAllObjects } from '../catalog/storage';
+import { iterateBucketPages } from '../catalog/storage';
 
 /** How long one executor may run a move without renewing; a retry takes over after expiry. */
 export const NOTEBOOK_MOVE_LEASE_MS = 60_000;
@@ -51,11 +52,27 @@ export async function readNotebookMove(bucket: Bucket, key: string) {
 	return { etag: object.etag, move: await readStored(NotebookMoveSchema, object, key) };
 }
 
+export async function removeCompletedNotebookMove(
+	bucket: Bucket,
+	projectId: ProjectId,
+	notebookId: NotebookId,
+) {
+	const key = paths.notebookMove(notebookId);
+	const record = await readNotebookMove(bucket, key);
+	// A pending move still belongs to its executor, even after publication.
+	if (record?.move.phase === 'complete' && record.move.destination === projectId)
+		await bucket.delete(key);
+}
+
 /** Catalog recovery rebuilds project indexes and must not race an unpublished move. */
 export async function assertNoPendingNotebookMoves(bucket: Bucket): Promise<void> {
-	for (const object of await listAllObjects(bucket, paths.notebookMoves)) {
-		const stored = await readNotebookMove(bucket, object.key);
-		if (stored && stored.move.phase !== 'complete')
-			throw new ConflictError('Complete or cancel pending notebook moves before catalog recovery');
+	for await (const page of iterateBucketPages(bucket, { prefix: paths.notebookMoves })) {
+		for (const object of page.objects) {
+			const stored = await readNotebookMove(bucket, object.key);
+			if (stored && stored.move.phase !== 'complete')
+				throw new ConflictError(
+					'Complete or cancel pending notebook moves before catalog recovery',
+				);
+		}
 	}
 }

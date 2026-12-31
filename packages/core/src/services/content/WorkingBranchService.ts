@@ -44,7 +44,7 @@ import type { SessionService } from '../runtime/SessionService';
 import { sessionPersistsEdits } from '../runtime/sessionState';
 import { sandboxWorkspaceLayout } from '../runtime/workspaceLayout';
 import { putIfAbsent, putIfMatch, withCasRetry } from '../catalog/cas';
-import { listAllObjects } from '../catalog/storage';
+import { iterateBucketPages } from '../catalog/storage';
 import { WORKSPACE_LIMITS } from '../../integrations/remoteWorkspace';
 import { captureWorkingBranchChanges, computeChangesDigest } from './proposalCapture';
 import { decodeProposalContent, proposalRepositoryPath, proposalSha256 } from './proposalUtils';
@@ -637,11 +637,7 @@ export class WorkingBranchService {
 				return saved;
 			};
 			if (SAVE_STAGES[receipt.state].expirable && Date.parse(receipt.expires_at) <= Date.now()) {
-				return finish({
-					...receipt,
-					state: 'expired',
-					error: 'Captured source bytes expired; start a new save',
-				});
+				return finish(expiredCapture(receipt));
 			}
 			let writer: WorkingBranchWriter | undefined;
 			const context: SaveContext = {
@@ -735,27 +731,30 @@ export class WorkingBranchService {
 		return this.putSave({ ...capturedReceipt, state: 'captured' }, check);
 	}
 
-	private async validateRemoteSave(
-		receipt: WorkingBranchSave,
-		context: SaveContext,
-	): Promise<WorkingBranchSave> {
-		const { input, source, record, writer, update, finish } = context;
-		await input.authorize?.();
+	private async inspectSaveBranch(
+		{ source, record, writer, update }: SaveContext,
+		commit?: string,
+	) {
 		const remote = await writer.inspectBranch({
 			repository: source.repo,
 			branch: source.branch,
+			...(commit !== undefined ? { commit } : {}),
 			changeRequestNumber: record.change_request?.number,
 		});
 		const ended = record.ended_reason ?? branchEndedReason(remote, record.base_branch);
 		if (ended)
 			await update((current) => ({ ...current, ended_reason: current.ended_reason ?? ended }));
-		if (
-			ended ||
-			remote.headCommit !== receipt.base_commit ||
-			(remote.changeRequest &&
-				(remote.changeRequest.state !== 'open' ||
-					remote.changeRequest.baseBranch !== record.base_branch))
-		) {
+		return { remote, ended };
+	}
+
+	private async validateRemoteSave(
+		receipt: WorkingBranchSave,
+		context: SaveContext,
+	): Promise<WorkingBranchSave> {
+		const { input, finish } = context;
+		await input.authorize?.();
+		const { remote, ended } = await this.inspectSaveBranch(context);
+		if (ended || remote.headCommit !== receipt.base_commit) {
 			return finish({
 				...receipt,
 				state: 'conflict',
@@ -777,21 +776,26 @@ export class WorkingBranchService {
 			.project(pid)
 			.notebook(nid)
 			.version(receipt.base_version_id).workspacePrefix;
-		const sizes = new Map(
-			baselineSizes ??
-				(await listAllObjects(this.deps.bucket, prefix)).map((file) => [
-					file.key.slice(prefix.length),
-					file.size,
-				]),
-		);
+		const sizes = new Map(baselineSizes);
+		if (!baselineSizes) {
+			for await (const page of iterateBucketPages(this.deps.bucket, { prefix })) {
+				for (const file of page.objects) sizes.set(file.key.slice(prefix.length), file.size);
+			}
+		}
 		for (const change of receipt.changes) {
 			if (change.operation === 'delete') sizes.delete(change.path);
 			else sizes.set(change.path, change.size_bytes);
 		}
+		let total = 0;
+		let largest = 0;
+		for (const size of sizes.values()) {
+			total += size;
+			largest = Math.max(largest, size);
+		}
 		if (
 			sizes.size > WORKSPACE_LIMITS.maxFiles ||
-			[...sizes.values()].some((size) => size > WORKSPACE_LIMITS.maxFileBytes) ||
-			[...sizes.values()].reduce((total, size) => total + size, 0) > WORKSPACE_LIMITS.maxTotalBytes
+			largest > WORKSPACE_LIMITS.maxFileBytes ||
+			total > WORKSPACE_LIMITS.maxTotalBytes
 		) {
 			return finish({
 				...receipt,
@@ -889,6 +893,8 @@ export class WorkingBranchService {
 				error: 'Working branch publication ended; captured work remains available for recovery',
 			});
 		}
+		// A retry may have started before expiry and crossed it during commit preparation.
+		if (Date.parse(receipt.expires_at) <= Date.now()) return finish(expiredCapture(receipt));
 		const dispatched = await this.putSave(
 			{ ...receipt, state: 'ref_dispatched', dispatched_at: new Date(Date.now()).toISOString() },
 			check,
@@ -923,14 +929,9 @@ export class WorkingBranchService {
 		receipt: WorkingBranchSave,
 		context: SaveContext,
 	): Promise<WorkingBranchSave> {
-		const { input, source, record, writer, check, update, finish } = context;
+		const { input, source, writer, check, finish } = context;
 		const { projectId: pid, notebookId: nid } = input;
-		const remote = await writer.inspectBranch({
-			repository: source.repo,
-			branch: source.branch,
-			commit: receipt.commit,
-			changeRequestNumber: record.change_request?.number,
-		});
+		const { remote, ended } = await this.inspectSaveBranch(context, receipt.commit);
 		if (!remote.containsCommit) {
 			const settled =
 				Date.now() - Date.parse(receipt.dispatched_at ?? receipt.created_at) >=
@@ -939,12 +940,6 @@ export class WorkingBranchService {
 				settled
 					? finish({ ...receipt, state: 'conflict', error: settledError })
 					: this.putSave({ ...receipt, error }, check);
-			const ended = record.ended_reason ?? branchEndedReason(remote, record.base_branch);
-			if (ended)
-				await update((current) => ({
-					...current,
-					ended_reason: current.ended_reason ?? ended,
-				}));
 			if (ended || remote.headCommit !== receipt.base_commit)
 				return unresolved(
 					'Remote update remains unresolved; preserve the capture for recovery',
@@ -1392,6 +1387,10 @@ function storedChangeRequest({
 	if (!changeRequest) return undefined;
 	const { number, url, state, headBranch, baseBranch } = changeRequest;
 	return { number, url, state, head_branch: headBranch, base_branch: baseBranch };
+}
+
+function expiredCapture(receipt: WorkingBranchSave): WorkingBranchSave {
+	return { ...receipt, state: 'expired', error: 'Captured source bytes expired; start a new save' };
 }
 
 function branchEndedReason(

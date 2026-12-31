@@ -146,8 +146,161 @@ describe('Notebook routes', () => {
 		const content = await app.request(
 			`/api/v1${nb(`/${created.id}/workspace/files`)}?path=data.bin`,
 		);
+		expect(content.headers.get('content-length')).toBe('3');
 		expect(new Uint8Array(await content.arrayBuffer())).toEqual(new Uint8Array([1, 2, 3]));
 	});
+
+	it('streams workspace downloads and cancels the storage body on rejection or disconnect', async () => {
+		const created = await services.notebooks.createNotebook(
+			projectId,
+			{ title: 'Streaming', description: '', code: 'print(1)' },
+			ACTOR,
+		);
+		const url = `/api/v1${nb(`/${created.id}/workspace/files`)}?path=data.bin`;
+		const cancel = vi.fn();
+		let size = 2;
+		const getStream = vi.fn(async (key: string) => ({
+			key,
+			etag: 'v1',
+			uploaded: new Date(),
+			size,
+			body: new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(new Uint8Array([42]));
+				},
+				cancel,
+			}),
+		}));
+		Object.assign(bucket, { getStream });
+		const response = await app.request(url);
+		expect(response.status).toBe(200);
+		expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+		expect(response.headers.get('content-length')).toBe('2');
+		expect(getStream).toHaveBeenCalledWith(expect.stringMatching(/\/data\.bin$/));
+		const reader = response.body!.getReader();
+		expect((await reader.read()).value).toEqual(new Uint8Array([42]));
+		await reader.cancel();
+		expect(cancel).toHaveBeenCalledOnce();
+		const head = await app.request(url, { method: 'HEAD' });
+		expect(head.status).toBe(200);
+		expect(head.headers.get('content-length')).toBe('2');
+		expect(head.body).toBeNull();
+		expect(cancel).toHaveBeenCalledTimes(2);
+		size = MAX_WORKSPACE_FILE_BYTES + 1;
+		await expectError(await app.request(url), 429, 'RESOURCE_EXHAUSTED');
+		expect(cancel).toHaveBeenCalledTimes(3);
+	});
+
+	it('does not prefetch a paused download and withholds the final chunk on checksum failure', async () => {
+		const created = await services.notebooks.createNotebook(
+			projectId,
+			{ title: 'Download', description: '', code: '' },
+			ACTOR,
+		);
+		const url = `/api/v1${nb(`/${created.id}/workspace/files`)}?path=data.bin`;
+		let pulls = 0;
+		const body = new ReadableStream<Uint8Array>(
+			{
+				pull(controller) {
+					if (++pulls > 2) throw new Error('checksum mismatch');
+					controller.enqueue(Uint8Array.of(pulls));
+				},
+			},
+			{ highWaterMark: 0 },
+		);
+		Object.assign(bucket, {
+			getStream: async (key: string) => ({ key, size: 2, uploaded: new Date(), etag: 'v1', body }),
+		});
+		const response = await app.request(url);
+		expect(pulls).toBe(0);
+		const reader = response.body!.getReader();
+		expect((await reader.read()).value).toEqual(Uint8Array.of(1));
+		expect(pulls).toBe(1);
+		await expect(reader.read()).rejects.toThrow('checksum mismatch');
+	});
+
+	it.each(['disconnect', 'early EOF'])('fails a 1 GiB download on %s mid-read', async (failure) => {
+		const size = 1024 ** 3;
+		const large = createTestApi({
+			bucket,
+			deps: {
+				services: createServices(bucket, undefined, {
+					workspaceLimits: { maxFileBytes: size, maxTotalBytes: size, maxFiles: 15000 },
+				}),
+			},
+		});
+		const created = await services.notebooks.createNotebook(
+			projectId,
+			{ title: 'Download', description: '', code: '' },
+			ACTOR,
+		);
+		const cancel = vi.fn();
+		let source!: ReadableStreamDefaultController<Uint8Array>;
+		Object.assign(bucket, {
+			async getStream(key: string) {
+				const body = new ReadableStream<Uint8Array>({
+					start(controller) {
+						source = controller;
+						controller.enqueue(new Uint8Array([42]));
+					},
+					cancel,
+				});
+				return { key, size, uploaded: new Date(), etag: 'v1', body };
+			},
+		});
+		const controller = new AbortController();
+		const url = `/api/v1${nb(`/${created.id}/workspace/files`)}?path=data.bin`;
+		const response = await large.app.request(url, { signal: controller.signal });
+		expect(response.headers.get('content-length')).toBe(String(size));
+		const reader = response.body!.getReader();
+		expect((await reader.read()).value).toEqual(new Uint8Array([42]));
+		const pending = reader.read();
+		if (failure === 'disconnect') {
+			controller.abort();
+			await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+			expect(cancel).toHaveBeenCalledOnce();
+		} else {
+			source.close();
+			await expect(pending).rejects.toThrow('ended before');
+		}
+	});
+
+	it.each(['before', 'after'])(
+		'cancels an unread download on disconnect %s storage opens',
+		async (when) => {
+			const created = await services.notebooks.createNotebook(
+				projectId,
+				{ title: 'Download', description: '', code: 'print(1)' },
+				ACTOR,
+			);
+			const cancel = vi.fn();
+			const started = Promise.withResolvers<void>();
+			const resume = Promise.withResolvers<void>();
+			Object.assign(bucket, {
+				async getStream(key: string) {
+					started.resolve();
+					await resume.promise;
+					return {
+						key,
+						etag: 'v1',
+						size: 2,
+						uploaded: new Date(),
+						body: new ReadableStream<Uint8Array>({ cancel }),
+					};
+				},
+			});
+			const controller = new AbortController();
+			const url = `/api/v1${nb(`/${created.id}/workspace/files`)}?path=data.bin`;
+			const pending = app.request(url, { signal: controller.signal });
+			await started.promise;
+			if (when === 'before') controller.abort();
+			resume.resolve();
+			const response = await pending;
+			if (when === 'after') controller.abort();
+			expect(cancel).toHaveBeenCalledOnce();
+			await expect(response.arrayBuffer()).rejects.toMatchObject({ name: 'AbortError' });
+		},
+	);
 
 	it('blocks REST source replacement during a persistent editor but allows metadata updates', async () => {
 		const created = await services.notebooks.createNotebook(
@@ -177,6 +330,46 @@ describe('Notebook routes', () => {
 	describe('list filters', () => {
 		const create = (title: string, description: string, tags: string[]) =>
 			request('POST', nb(''), { title, description, tags, code: 'import marimo' });
+
+		it('keeps the saved tags and filter results after rejected edits', async () => {
+			const created = await expectOk(
+				await create('Revenue', '', ['finance']),
+				'notebooks.create',
+				201,
+			);
+			const path = nb(`/${created.id}`);
+			const viewer = createTestApi({
+				bucket,
+				userId: uid('user_viewer'),
+				deps: { policy: { defaultRole: 'viewer' } },
+			}).request;
+			await expectError(await viewer('PATCH', path, { tags: [] }), 403, 'FORBIDDEN');
+			for (const tags of [[''], ['a'.repeat(257)], Array.from({ length: 51 }, (_, i) => `t${i}`)]) {
+				await expectError(await request('PATCH', path, { tags }), 422, 'VALIDATION_ERROR');
+			}
+			expect(await expectOk(await request('GET', path))).toMatchObject({
+				meta: { tags: ['finance'] },
+			});
+			expect(await expectPage(await request('GET', nb('?tag=finance')))).toMatchObject([
+				{ id: created.id },
+			]);
+		});
+
+		it('updates exact tag filters when saving the maximum tags and clearing them', async () => {
+			const created = await expectOk(await create('Revenue', '', []), 'notebooks.create', 201);
+			const path = nb(`/${created.id}`);
+			const tags = Array.from({ length: 50 }, (_, i) => `${i}`.padEnd(256, 'a'));
+			expect(await expectOk(await request('PATCH', path, { tags }))).toMatchObject({ tags });
+			const filtered = nb(`?tag=${tags[0]}`);
+			expect(await expectPage(await request('GET', filtered))).toMatchObject([
+				{ id: created.id, tags },
+			]);
+			await expectOk(await request('PATCH', path, { tags: [] }));
+			expect(await expectPage(await request('GET', filtered))).toEqual([]);
+			expect(await expectOk(await request('GET', path))).toMatchObject({
+				meta: { tags: [], title: 'Revenue' },
+			});
+		});
 
 		it('filters by status, exact tag, and case-insensitive title or description text', async () => {
 			const finance = await expectOk(
@@ -2337,6 +2530,34 @@ describe('Notebook routes', () => {
 			const res = await read('GET', nb(suffix.replace('{nid}', created.id)));
 			await expectError(res, 404, 'NOT_FOUND');
 		});
+	});
+
+	it('does not serve two different README bodies under the same notebook ETag', async () => {
+		const { id } = await services.notebooks.createNotebook(
+			projectId,
+			{ title: 'NB', description: '', code: 'v1', readme: 'original' },
+			ACTOR,
+		);
+		const path = nb(`/${id}`);
+		const readme = paths.project(projectId).notebook(id).readme;
+		const put = bucket.put.bind(bucket);
+		let during: Response | undefined;
+		let published: Response | undefined;
+		vi.spyOn(bucket, 'put').mockImplementation(async (key, value, options) => {
+			if (key === readme) during = await request('GET', path);
+			const result = await put(key, value, options);
+			if (key === readme) published = await request('GET', path);
+			return result;
+		});
+		await expectOk(await request('PATCH', path, { readme: 'edited' }), 'notebooks.update');
+		const after = await request('GET', path);
+		const latest = await expectOk(after, 'notebooks.get');
+		expect(latest.readme).toBe('edited');
+		expect((await expectOk(during!, 'notebooks.get')).readme).toBe('original');
+		expect(during?.headers.get('ETag')).not.toBe(after.headers.get('ETag'));
+		expect((await expectOk(published!, 'notebooks.get')).readme).toBe('edited');
+		expect(after.headers.get('ETag')).toBe(`"${latest.meta.updated_at}"`);
+		expect(published?.headers.get('ETag')).toBe(after.headers.get('ETag'));
 	});
 
 	it('GET exposes an ETag; PUT/DELETE honor If-Match', async () => {

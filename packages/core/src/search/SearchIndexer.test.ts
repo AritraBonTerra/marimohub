@@ -12,7 +12,7 @@ import {
 } from '../testing/fixtures';
 import { AuthorizationService } from '../services/authorization/AuthorizationService';
 import { paths } from '../paths';
-import { createVersionId } from '../ids';
+import { createVersionId, NotebookId } from '../ids';
 import { NotebookSource } from './NotebookSource';
 import { SearchIndexer } from './SearchIndexer';
 import { SearchService } from './SearchService';
@@ -26,7 +26,11 @@ afterEach(() => {
 });
 const signal = () => new AbortController().signal;
 
-async function seed(projectCount: number, notebooksPerProject: number) {
+async function seed(
+	projectCount: number,
+	notebooksPerProject: number,
+	createId: (index: number) => NotebookId = () => NotebookId.create(),
+) {
 	const bucket = new MemoryBucket();
 	const services = createServices(bucket);
 	await services.catalog.initialize(searchOwner.id);
@@ -39,7 +43,7 @@ async function seed(projectCount: number, notebooksPerProject: number) {
 		await bucket.put(paths.project(project.id).meta, JSON.stringify(project));
 		const notebooks = [];
 		for (let j = 0; j < notebooksPerProject; j++) {
-			const notebook = makeNotebookMeta({ project_id: project.id });
+			const notebook = makeNotebookMeta({ id: createId(j), project_id: project.id });
 			const keys = paths.project(project.id).notebook(notebook.id);
 			await bucket.put(keys.meta, JSON.stringify(notebook));
 			await bucket.put(
@@ -184,6 +188,77 @@ it.each([false, true])(
 		}
 	},
 );
+
+it('reuses documents and vectors across pages but refreshes edited notebooks', async () => {
+	const f = await seed(1, 27);
+	const project = f.entries[0];
+	const embed = vi.fn(async (texts: string[]) => texts.map((text) => [text.length, 1]));
+	const indexer = new SearchIndexer(
+		f.bucket,
+		f.index,
+		[f.source],
+		f.services.catalog,
+		f.services.projects,
+		{ space: 'model', embed },
+		0,
+	);
+	const step = () => indexer.step(project.id, f.source, signal());
+	expect(await step()).toBe(false);
+	expect(await step()).toBe(true);
+	const initial = (await f.snapshot())!;
+	expect(initial.documents).toHaveLength(54);
+	expect(initial.documents.every((d) => d.embedding?.vector[0] === d.text.length)).toBe(true);
+	embed.mockClear();
+	const read = vi.spyOn(f.index, 'read');
+	expect(await step()).toBe(false);
+	const last = project.notebooks.toSorted((a, b) => a.id.localeCompare(b.id)).at(-1)!;
+	const key = paths.project(project.id).notebook(last.id).code;
+	await f.bucket.put(key, 'changed = 100');
+	expect(await step()).toBe(true);
+	expect(read).toHaveBeenCalledOnce();
+	expect(embed.mock.calls).toEqual([[['changed = 100'], expect.any(AbortSignal)]]);
+	const current = (await f.snapshot())!;
+	expect(current.documents).toHaveLength(54);
+	expect(current.documents.find((d) => d.id === `${last.id}:code`)).toMatchObject({
+		text: 'changed = 100',
+		embedding: { space: 'model', vector: [13, 1] },
+	});
+	expect(initial.documents.some((d) => d.text === 'changed = 100')).toBe(false);
+	embed.mockClear();
+	expect(await step()).toBe(false);
+	expect(await step()).toBe(true);
+	expect(embed).not.toHaveBeenCalled();
+});
+
+it('indexes new notebooks after a full page of legacy notebook IDs', async () => {
+	const currentId = NotebookId.create();
+	const f = await seed(1, 26, (i) => (i < 25 ? NotebookId.parse(`nb_legacy_${i}`) : currentId));
+	const indexer = f.indexer();
+	const step = () => indexer.step(f.entries[0].id, f.source, signal());
+	expect(await step()).toBe(false);
+	expect(await step()).toBe(true);
+	const snapshot = (await f.snapshot())!;
+	expect(snapshot.partial).toBe(false);
+	expect(snapshot.documents.map((doc) => doc.id)).toContain(`${currentId}:notebook`);
+});
+
+it('uses the current catalog when a notebook is deleted between crawl pages', async () => {
+	const f = await seed(1, 26);
+	const project = f.entries[0];
+	const indexer = f.indexer();
+	expect(await indexer.step(project.id, f.source, signal())).toBe(false);
+	const last = project.notebooks.toSorted((a, b) => a.id.localeCompare(b.id)).at(-1)!;
+	await f.services.catalog.mutateSnapshot('search.remove', searchOwner.id, (snapshot) => {
+		const entry = snapshot.projects[0];
+		entry.notebooks = entry.notebooks.filter((n) => n.id !== last.id);
+		entry.notebook_count = entry.notebooks.length;
+		return snapshot;
+	});
+	expect(await indexer.step(project.id, f.source, signal())).toBe(true);
+	const current = (await f.snapshot())!;
+	expect(current.documents).toHaveLength(50);
+	expect(current.documents.some((d) => d.id.startsWith(last.id))).toBe(false);
+});
 
 it('reads notebook metadata only for the returned search page', async () => {
 	const f = await seed(1, 200);

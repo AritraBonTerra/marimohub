@@ -1,3 +1,7 @@
+import { captureEditorPage } from './editorPage';
+import { MetadataStorageError } from '../../ports/metadata';
+import { currentPublication, PublicationConflictError } from '../content/localPublication';
+import type { EditorPageCaptureConfig } from './editorPage';
 import { deferOrAwait } from '../../ports/backgroundWork';
 import type { BackgroundWork } from '../../ports/backgroundWork';
 import { CaptureTelemetry } from '../../internal/captureTelemetry';
@@ -8,18 +12,29 @@ import type { NotebookService } from '../content/NotebookService';
 import type { SessionService } from './SessionService';
 import { SandboxProvisioner } from './SandboxProvisioner';
 import { RuntimeCaptureClient, RuntimeCaptureError, RuntimeMissingError } from './runtimeCapture';
+import { effectivePersistenceMode } from './sessionPersistence';
 import { sessionPersistsEdits } from './sessionState';
 import { workspaceSourcePolicy } from '../../integrations/remoteWorkspace';
-import { captureWorkspace } from './sandboxFiles';
+import { captureWorkspace, withWorkspaceCaptureLease, WorkspaceCaptureError } from './sandboxFiles';
 import type { SessionCaptureResult } from './sessionCapture';
 import { logOperationalError } from '../../operationalLog';
 import { logEvent } from '../../logs';
 import type { Metrics } from '../../ports/metrics';
 import { ConflictError } from '../../errors';
 
+function publicationFailure(cause: unknown) {
+	if (cause instanceof PublicationConflictError) return cause.reason;
+	if (cause instanceof MetadataStorageError) {
+		if (cause.kind === 'serialization') return 'transaction_aborted';
+		if (cause.kind === 'commit-unknown') return 'commit_unknown';
+		return 'metadata_corrupt';
+	}
+	return 'unknown';
+}
+
 export class SessionCaptureCoordinator {
 	constructor(
-		private readonly deps: {
+		private readonly deps: EditorPageCaptureConfig & {
 			compute: SandboxProvider;
 			bucket: Bucket;
 			notebooks: NotebookService;
@@ -36,7 +51,9 @@ export class SessionCaptureCoordinator {
 		sandbox: SandboxInstance,
 		options: {
 			retainRuntime?: boolean;
-			includeWorkspace?: boolean;
+			trigger?: 'save' | 'host_save' | 'sweep';
+			/** 'required' captures the paused workspace and reports incomplete reads as failures. */
+			includeWorkspace?: boolean | 'required';
 			assertOwnership?: () => Promise<void>;
 			stopLease?: { attemptId: string; leaseId: string };
 		} = {},
@@ -52,6 +69,7 @@ export class SessionCaptureCoordinator {
 		let outcome: SessionCaptureResult | undefined;
 		let resumed: Promise<SessionCaptureResult['runtimeState']> | undefined;
 		let ownershipLost = false;
+		let publicationGeneration: string | undefined;
 		const resume = () =>
 			(resumed ??= telemetry
 				.time('resume', () => runtime!.resume(checkpoint!))
@@ -78,15 +96,13 @@ export class SessionCaptureCoordinator {
 					workspace: skipped,
 				};
 			const { source } = publicationToken;
-			await telemetry
-				.time(
-					'ownership',
-					() => options.assertOwnership?.() ?? sessions.assertCaptureOwnership(session),
-				)
-				.catch((error: unknown) => {
-					ownershipLost = error instanceof ConflictError;
-					throw error;
-				});
+			publicationGeneration = source.publication?.generation;
+			const assertOwnership = () =>
+				options.assertOwnership?.() ?? sessions.assertCaptureOwnership(session);
+			await telemetry.time('ownership', assertOwnership).catch((error: unknown) => {
+				ownershipLost = error instanceof ConflictError;
+				throw error;
+			});
 			await telemetry.time('attempt', () => sessions.recordCaptureAttempt(session));
 			if (
 				!options.retainRuntime &&
@@ -100,11 +116,53 @@ export class SessionCaptureCoordinator {
 			runtime = new RuntimeCaptureClient(sandbox, session.sandbox_id, telemetry);
 			const workdir = this.deps.workdir ?? '/workspace';
 			const entry = workspaceSourcePolicy(source).entryNotebook;
-			checkpoint = await telemetry.time('prepare', () =>
-				runtime!.prepare(workdir, entry, notebooks.htmlSnapshots, {
-					background: !options.retainRuntime,
-				}),
-			);
+			const requireWorkspace =
+				options.includeWorkspace === 'required' ||
+				(options.retainRuntime && session.stop?.require_workspace);
+			const background = !options.retainRuntime && !requireWorkspace;
+			// The checkpoint freezes the marimo server, which must answer this capture. A page
+			// is kept while its source is unchanged, but only within the session that rendered
+			// it: the next session can run another marimo release or configuration.
+			const { captureEditorPages, editorPageBridgeLauncher: launcher, metrics } = this.deps;
+			const published = currentPublication(source)?.page_snapshot;
+			let editorPage: string | undefined;
+			if (
+				captureEditorPages &&
+				entry.endsWith('.py') &&
+				(session.save_dirty || !published || published.captured_at < session.started_at)
+			) {
+				// Status can overlap the live page read. Prepare still checks the generation
+				// before freezing the server, and stops always read fresh status.
+				if (background && session.save_dirty) runtime.prefetchStatus();
+				const bridge = launcher ? { sandboxId: session.sandbox_id, launcher } : undefined;
+				try {
+					editorPage = await telemetry.time('editor_page', () =>
+						captureEditorPage(sandbox, session.notebook_id, `${workdir}/${entry}`, {
+							metrics,
+							bridge,
+						}),
+					);
+				} catch {
+					// The page is optional. Its capture must never fail the save.
+				}
+			}
+			const prepare = () =>
+				runtime!.prepare(workdir, entry, notebooks.htmlSnapshots, { background });
+			checkpoint = await telemetry.time('prepare', async () => {
+				try {
+					return await prepare();
+				} catch (error) {
+					if (!options.retainRuntime || !RuntimeCaptureError.isBusy(error)) throw error;
+					// Stop fences new saves, but an admitted capture may still own the bridge.
+					// Only a fresh checkpoint under the stop lease can authorize teardown.
+					await runtime!.waitForResume();
+					await assertOwnership();
+					return prepare();
+				}
+			});
+			// The paused workspace and immutable checkpoint have disjoint output paths.
+			// Join both before releasing the checkpoint. Background saves resume early.
+			const requiredWorkspaceDir = requireWorkspace ? workdir : undefined;
 			const result = await new SandboxProvisioner(compute).captureSessionResult(
 				sandbox,
 				notebooks,
@@ -112,14 +170,20 @@ export class SessionCaptureCoordinator {
 				session.project_id,
 				session.notebook_id,
 				session.user_id,
-				this.deps.persistWorkspace,
+				requiredWorkspaceDir ? 'workspace' : this.deps.persistWorkspace,
 				checkpoint.directory,
 				{
-					includeWorkspace: false,
+					includeWorkspace: requiredWorkspaceDir !== undefined,
+					requiredWorkspaceDir,
+					workspaceProgress: requiredWorkspaceDir
+						? runtime.workspaceProgress(checkpoint.token, assertOwnership)
+						: undefined,
+					editorPage,
+					checkpointSizes: checkpoint.artifactSizes,
 					telemetry,
 					publicationToken,
 					// A background save must not keep the kernel frozen through bucket and catalog writes.
-					onArtifactsRead: options.retainRuntime ? undefined : resume,
+					onArtifactsRead: background ? resume : undefined,
 					...(sessions.supportsAtomicMetadata && (!options.assertOwnership || options.stopLease)
 						? { publicationAuthority: { session, stopLease: options.stopLease } }
 						: {}),
@@ -152,21 +216,39 @@ export class SessionCaptureCoordinator {
 					};
 				}
 			}
-			if (options.includeWorkspace !== false && this.deps.persistWorkspace === 'workspace') {
+			if (
+				!requiredWorkspaceDir &&
+				options.includeWorkspace !== false &&
+				effectivePersistenceMode({
+					source,
+					persistEdits: true,
+					persistWorkspace: this.deps.persistWorkspace,
+				}) === 'workspace'
+			) {
 				try {
 					await telemetry.time('workspace', () =>
-						captureWorkspace(
-							sandbox,
-							bucket,
+						withWorkspaceCaptureLease(
+							notebooks.workspace,
 							session.project_id,
 							session.notebook_id,
-							workdir,
-							'workspace',
 							undefined,
-							entry,
-							notebooks.workspace.limits,
-							notebooks.htmlSnapshots,
-							publicationToken.workspaceGeneration,
+							(progress) =>
+								captureWorkspace(
+									sandbox,
+									bucket,
+									session.project_id,
+									session.notebook_id,
+									workdir,
+									'workspace',
+									undefined,
+									entry,
+									notebooks.workspace.limits,
+									notebooks.htmlSnapshots,
+									publicationToken.workspaceGeneration,
+									false,
+									undefined,
+									progress,
+								),
 						),
 					);
 					result.workspace = { status: 'captured' };
@@ -217,8 +299,25 @@ export class SessionCaptureCoordinator {
 					session_id: session.session_id,
 					project_id: session.project_id,
 					notebook_id: session.notebook_id,
+					capture_mode: options.retainRuntime ? 'stop' : 'background',
+					capture_trigger: options.retainRuntime ? session.stop?.trigger : options.trigger,
+					save_dirty_id: session.save_dirty?.id,
+					publication_generation: publicationGeneration,
+					last_durable_version_id: session.last_durable_capture?.version_id,
+					stop_attempt_id:
+						failure?.cause instanceof PublicationConflictError && failure.cause.stopAttemptId
+							? failure.cause.stopAttemptId
+							: options.stopLease?.attemptId,
+					failure_phase: failure ? telemetry.failurePhase(failure.cause) : 'workspace',
+					...(failure?.code === 'PUBLICATION_UNCERTAIN'
+						? { publication_failure: publicationFailure(failure.cause) }
+						: {}),
 					critical_status: outcome.critical.status,
 					workspace_status: outcome.workspace.status,
+					...(outcome.workspace.status === 'failed' &&
+					outcome.workspace.cause instanceof WorkspaceCaptureError
+						? outcome.workspace.cause.details
+						: {}),
 					...(failure ? { code: failure.code, retryable: failure.retryable } : {}),
 					last_durable_capture_at: session.last_durable_capture?.at ?? null,
 					durable_capture_age_ms: session.last_durable_capture

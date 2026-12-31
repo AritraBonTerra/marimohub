@@ -1,4 +1,9 @@
+import * as editorPage from './editorPage';
+import { serializedEditorPage } from '../../testing/editorPage';
 import { createServices } from '../index';
+import { sha256Hex } from '../../internal/sha256';
+import { DirectTransferError } from '../../ports/bucket';
+import type { Bucket } from '../../ports/bucket';
 import { bucketStorage } from '../../ports/metadata';
 import { NotebookService } from '../content/NotebookService';
 import { CatalogService } from '../catalog/CatalogService';
@@ -18,7 +23,7 @@ import {
 } from '../../testing';
 import { paths } from '../../paths';
 import { MAX_ARTIFACT_BYTES } from '../../constants';
-import { execResult, readFileFailure } from '../../ports/sandbox';
+import { execResult, listFilesFailure, readFileFailure } from '../../ports/sandbox';
 import { SandboxProvisioner } from './SandboxProvisioner';
 
 async function fixture(
@@ -31,7 +36,7 @@ async function fixture(
 		{ title: 'Capture', description: '', code: '# original' },
 		ACTOR,
 	);
-	const { instance, calls } = makeFsSandbox({ files });
+	const { instance, calls, fs } = makeFsSandbox({ files });
 	const provisioner = new SandboxProvisioner(fakeComputeFrom(instance));
 	const capture = (opts?: {
 		includeWorkspace?: boolean;
@@ -51,6 +56,7 @@ async function fixture(
 		);
 	return {
 		...env,
+		fs,
 		project,
 		notebook,
 		instance,
@@ -115,6 +121,235 @@ async function coordinatorFixture(
 }
 
 describe('capture preparation', () => {
+	it.each([true, false])(
+		'uses checkpoint sizes without listing and enforces bounded reads (failure: %s)',
+		async (fail) => {
+			const f = await coordinatorFixture();
+			f.prepare.mockResolvedValue({
+				token: crypto.randomUUID(),
+				directory: '/workspace',
+				artifactSizes: { code: 8 },
+			});
+			const listing = vi.spyOn(f.instance, 'listFiles');
+			const batch = vi.fn(async (paths: string[]) =>
+				paths.map((_, i) =>
+					i === 0
+						? fail
+							? readFileFailure('BACKEND_ERROR')
+							: { success: true as const, content: '# edited' }
+						: readFileFailure('NOT_FOUND'),
+				),
+			);
+			f.instance.readFilesBounded = batch;
+			const result = await f.coordinator.capture(f.session, f.instance, {
+				includeWorkspace: false,
+			});
+			expect(result.critical.status).toBe(fail ? 'failed' : 'durable');
+			expect(listing).not.toHaveBeenCalled();
+			expect(batch).toHaveBeenCalledExactlyOnceWith(
+				expect.any(Array),
+				expect.objectContaining({
+					maxBytes: MAX_ARTIFACT_BYTES,
+					maxTotalBytes: MAX_ARTIFACT_BYTES,
+				}),
+			);
+			expect(await f.notebooks.getNotebookContent(f.project.id, f.notebook.id)).toBe(
+				fail ? '# original' : '# edited',
+			);
+			expect(f.resume).toHaveBeenCalledOnce();
+		},
+	);
+	it('keeps large checkpoints on individual bounded reads', async () => {
+		const f = await coordinatorFixture();
+		f.prepare.mockResolvedValue({
+			token: crypto.randomUUID(),
+			directory: '/workspace',
+			artifactSizes: { code: MAX_ARTIFACT_BYTES, session: 1 },
+		});
+		const batch = vi.fn();
+		f.instance.readFilesBounded = batch;
+		const result = await f.coordinator.capture(f.session, f.instance, { includeWorkspace: false });
+		expect(result.critical.status).toBe('durable');
+		expect(batch).not.toHaveBeenCalled();
+		expect(f.calls.readFile).toContain('/workspace/notebook.py');
+	});
+
+	async function pageFixture() {
+		const f = await coordinatorFixture();
+		const page = await serializedEditorPage('# edited');
+		const capture = vi.spyOn(editorPage, 'captureEditorPage').mockResolvedValue(page);
+		const coordinator = new SessionCaptureCoordinator({
+			...f,
+			compute: fakeComputeFrom(f.instance),
+			persistWorkspace: 'source',
+			workdir: '/live',
+			captureEditorPages: true,
+			editorPageBridgeLauncher: '/bridge.py',
+		});
+		return { ...f, capture, coordinator };
+	}
+
+	it('captures the editor page from the live server before the checkpoint freezes it', async () => {
+		const f = await pageFixture();
+		const result = await f.coordinator.capture(f.session, f.instance);
+		expect(result.critical.status).toBe('durable');
+		expect(f.capture).toHaveBeenCalledWith(
+			f.instance,
+			f.notebook.id,
+			'/live/notebook.py',
+			expect.objectContaining({
+				bridge: { sandboxId: f.session.sandbox_id, launcher: '/bridge.py' },
+			}),
+		);
+		expect(f.capture.mock.invocationCallOrder[0]).toBeLessThan(
+			f.prepare.mock.invocationCallOrder[0],
+		);
+		expect((await f.notebooks.getEditorPage(f.project.id, f.notebook.id))?.page.html).toBe(
+			'<html></html>',
+		);
+	});
+
+	it.each(['success', 'status failure', 'stale generation'] as const)(
+		'checks runtime status during a pending save page read before pausing (%s)',
+		async (outcome) => {
+			const f = await pageFixture();
+			f.prepare.mockRestore();
+			f.resume.mockRestore();
+			const dirty = await f.sessions.acknowledgeRuntimeSave(f.project.id, f.session.session_id);
+			const page = Promise.withResolvers<string | undefined>();
+			const reading = Promise.withResolvers<void>();
+			f.capture.mockImplementationOnce(() => {
+				reading.resolve();
+				return page.promise;
+			});
+			const requests: Record<string, unknown>[] = [];
+			f.instance.requestLifecycle = async (_, request) => {
+				requests.push(request);
+				if (request.action === 'status') {
+					if (outcome === 'status failure') throw new Error('disconnected');
+					return JSON.stringify({ ok: true, generation: 7 });
+				}
+				if (request.action === 'prepare') {
+					if (outcome === 'stale generation')
+						return JSON.stringify({ ok: false, code: 'CAPTURE_EXPIRED' });
+					return JSON.stringify({
+						ok: true,
+						state: 'paused',
+						token: request.token,
+						checkpoint: '/checkpoint',
+						artifact_sizes: { code: 8 },
+					});
+				}
+				return JSON.stringify({ ok: true, state: 'running' });
+			};
+			f.instance.readFilesBounded = async (paths) =>
+				paths.map((_, i) =>
+					i === 0 ? { success: true, content: '# edited' } : readFileFailure('NOT_FOUND'),
+				);
+			const pending = f.coordinator.capture(dirty, f.instance, { includeWorkspace: false });
+			await reading.promise;
+			const newer = await f.sessions.acknowledgeRuntimeSave(f.project.id, f.session.session_id);
+			const beforePage = [...requests];
+			page.resolve(await serializedEditorPage('# edited'));
+			const result = await pending;
+			expect(beforePage).toEqual([{ action: 'status' }]);
+			if (outcome === 'status failure') expect(requests).toHaveLength(1);
+			else
+				expect(requests).toMatchObject([
+					{ action: 'status' },
+					{ action: 'prepare', generation: 7, background: true },
+					{ action: 'abort', token: requests[1].token },
+				]);
+			expect((await f.storedSession()).save_dirty).toEqual(newer.save_dirty);
+			if (outcome === 'success') {
+				expect(result.critical.status).toBe('durable');
+				expect((await f.notebooks.getEditorPage(f.project.id, f.notebook.id))?.page.html).toBe(
+					'<html></html>',
+				);
+			} else {
+				expect(result.critical).toMatchObject({ status: 'failed', retryable: true });
+				expect(await f.notebooks.getNotebookContent(f.project.id, f.notebook.id)).toBe(
+					'# original',
+				);
+			}
+		},
+	);
+
+	it('keeps the published page while the source is unchanged', async () => {
+		const f = await pageFixture();
+		await f.coordinator.capture(f.session, f.instance);
+		await f.coordinator.capture(await f.storedSession(), f.instance);
+		expect(f.capture).toHaveBeenCalledOnce();
+	});
+
+	it('captures the page again in a later session, which can run another marimo release', async () => {
+		const f = await pageFixture();
+		await f.coordinator.capture(f.session, f.instance);
+		const later = new Date(Date.now() + 60_000).toISOString();
+		const next = { ...(await f.storedSession()), started_at: later };
+		await f.coordinator.capture(next, f.instance);
+		expect(f.capture).toHaveBeenCalledTimes(2);
+	});
+
+	it('captures the page again after the runtime saved the notebook', async () => {
+		const f = await pageFixture();
+		await f.coordinator.capture(f.session, f.instance);
+		const dirty = { id: crypto.randomUUID(), acknowledged_at: new Date().toISOString() };
+		await f.coordinator.capture({ ...(await f.storedSession()), save_dirty: dirty }, f.instance);
+		expect(f.capture).toHaveBeenCalledTimes(2);
+	});
+
+	it('saves the source when the page capture yields nothing', async () => {
+		const f = await pageFixture();
+		f.capture.mockResolvedValue(undefined);
+		const result = await f.coordinator.capture(f.session, f.instance);
+		expect(result.critical.status).toBe('durable');
+		expect(await f.notebooks.getNotebookContent(f.project.id, f.notebook.id)).toBe('# edited');
+		expect(await f.notebooks.getEditorPage(f.project.id, f.notebook.id)).toBeNull();
+	});
+
+	it('saves the source when the page capture rejects', async () => {
+		const f = await pageFixture();
+		f.capture.mockRejectedValue(new Error('metrics backend down'));
+		const result = await f.coordinator.capture(f.session, f.instance);
+		expect(result.critical.status).toBe('durable');
+		expect(await f.notebooks.getNotebookContent(f.project.id, f.notebook.id)).toBe('# edited');
+	});
+
+	it('drops a page captured before a concurrent edit reached the checkpoint', async () => {
+		const f = await pageFixture();
+		f.capture.mockResolvedValue(await serializedEditorPage('# an older revision'));
+		const result = await f.coordinator.capture(f.session, f.instance);
+		expect(result.critical.status).toBe('durable');
+		expect(await f.notebooks.getEditorPage(f.project.id, f.notebook.id)).toBeNull();
+		// The version still lacks a page, so the next save tries again.
+		await f.coordinator.capture(await f.storedSession(), f.instance);
+		expect(f.capture).toHaveBeenCalledTimes(2);
+	});
+
+	it('publishes no page when the checkpoint cannot start', async () => {
+		const f = await pageFixture();
+		f.prepare.mockRejectedValue(new Error('runtime unavailable'));
+		const result = await f.coordinator.capture(f.session, f.instance);
+		expect(result.critical.status).toBe('failed');
+		expect(await f.notebooks.getEditorPage(f.project.id, f.notebook.id)).toBeNull();
+	});
+
+	it('does not run the page capture for a notebook that is not Python', async () => {
+		const f = await pageFixture();
+		const stored = JSON.parse(await (await f.bucket.get(f.nb.source))!.text()) as object;
+		await f.bucket.put(f.nb.source, JSON.stringify({ ...stored, entry_notebook: 'notes.md' }));
+		await f.coordinator.capture(f.session, f.instance);
+		expect(f.capture).not.toHaveBeenCalled();
+	});
+
+	it('does not capture pages unless enabled', async () => {
+		const f = await coordinatorFixture();
+		const capture = vi.spyOn(editorPage, 'captureEditorPage');
+		await f.coordinator.capture(f.session, f.instance);
+		expect(capture).not.toHaveBeenCalled();
+	});
+
 	it.each(['coordinator', 'provisioner'] as const)(
 		'%s captures workspace files into the published move generation',
 		async (caller) => {
@@ -364,6 +599,7 @@ describe('capture failure diagnostics and recovery', () => {
 				expect.objectContaining({
 					event: 'session_capture_incomplete',
 					code,
+					failure_phase: failure,
 					critical_status: 'uncertain',
 				}),
 			);
@@ -374,6 +610,139 @@ describe('capture failure diagnostics and recovery', () => {
 			expect((await f.storedSession()).last_durable_capture).toBeDefined();
 		},
 	);
+
+	it.each([false, true])(
+		'resumes after a required live workspace capture (listing failure: %s)',
+		async (fail) => {
+			const f = await coordinatorFixture();
+			f.prepare.mockResolvedValue({
+				token: 'checkpoint',
+				directory: '/workspace',
+				artifactSizes: { code: 8 },
+			});
+			const list = vi.spyOn(f.instance, 'listFiles');
+			if (fail) list.mockResolvedValue(listFilesFailure('BACKEND_ERROR'));
+			const result = await f.coordinator.capture(f.session, f.instance, {
+				includeWorkspace: 'required',
+			});
+			expect(result).toMatchObject({
+				critical: { status: 'durable' },
+				workspace: { status: fail ? 'failed' : 'captured' },
+				runtimeState: 'running',
+			});
+			expect(list).toHaveBeenCalledBefore(f.resume);
+			expect(f.resume).toHaveBeenCalledOnce();
+			expect(await (await f.bucket.get(f.nb.workspaceFile('data.csv')))?.text()).toBe(
+				fail ? undefined : '1',
+			);
+		},
+	);
+
+	it.each([
+		{ maxFiles: 3, maxTotalBytes: 20, status: 'failed' },
+		{ maxFiles: 4, maxTotalBytes: 19, status: 'failed' },
+		{ maxFiles: 4, maxTotalBytes: 20, status: 'captured' },
+		{ maxFiles: 4, maxTotalBytes: 20, status: 'captured', mirror: true },
+		{ maxFiles: 4, maxTotalBytes: 21, status: 'failed', retained: true },
+		{ maxFiles: 5, maxTotalBytes: 20, status: 'failed', retained: true },
+		{ maxFiles: 5, maxTotalBytes: 21, status: 'captured', retained: true },
+		{ maxFiles: 3, maxTotalBytes: 20, status: 'failed', prior: 'unchanged' },
+		{ maxFiles: 3, maxTotalBytes: 20, status: 'captured', prior: 'changed' },
+	])(
+		'counts checkpoint overlays in the required workspace budget (%o)',
+		async ({ maxFiles, maxTotalBytes, status, mirror, retained, prior }) => {
+			const f = await coordinatorFixture();
+			f.prepare.mockResolvedValue({ token: 'checkpoint', directory: '/checkpoint' });
+			await f.instance.writeFiles([
+				{ path: '/checkpoint/notebook.py', content: '# edited' },
+				...(prior
+					? []
+					: [{ path: '/checkpoint/__marimo__/session/notebook.py.json', content: '{}' }]),
+			]);
+			if (retained) await f.bucket.put(f.nb.workspaceFile('.venv/data'), '1');
+			if (mirror)
+				await f.instance.writeFiles([
+					{ path: '/workspace/__marimo__/session/notebook.py.json', content: '{"old":1}' },
+				]);
+			// The checkpoint has no pyproject.toml, so the next launch inherits these nine bytes.
+			await f.notebooks.commitSession(
+				f.project.id,
+				f.notebook.id,
+				{
+					code: prior === 'unchanged' ? '# edited' : '# original',
+					deps: '[project]',
+					session: prior ? '{}' : undefined,
+				},
+				ACTOR,
+			);
+			const { notebooks } = createServices(f.bucket, undefined, {
+				workspaceLimits: { maxFileBytes: 20, maxFiles, maxTotalBytes },
+			});
+			const coordinator = new SessionCaptureCoordinator({
+				...f,
+				notebooks,
+				compute: fakeComputeFrom(f.instance),
+				persistWorkspace: 'workspace',
+			});
+			const result = await coordinator.capture(f.session, f.instance, {
+				includeWorkspace: 'required',
+			});
+			expect(result.critical.status).toBe('durable');
+			expect(result.workspace.status).toBe(status);
+			expect(await (await f.bucket.get(f.nb.workspaceFile('data.csv')))?.text()).toBe(
+				status === 'captured' ? '1' : undefined,
+			);
+		},
+	);
+
+	it('resumes after a denied direct upload without pruning the mirror or losing the source', async () => {
+		const f = await coordinatorFixture();
+		const prior = f.nb.workspaceFile('prior.bin');
+		await f.bucket.put(prior, 'keep');
+		const bytes = new Uint8Array(8 * 1024 * 1024 + 1);
+		f.fs.set('large.bin', bytes);
+		f.instance.readFileStream = vi.fn();
+		f.instance.directFiles = {
+			fingerprint: async () => ({ version: 'v1', sha256: await sha256Hex(bytes) }),
+			upload: vi.fn(),
+			download: vi.fn(),
+		};
+		const bucket: Bucket = f.bucket;
+		bucket.putStream = vi.fn();
+		bucket.directTransfers = {
+			download: vi.fn(),
+			upload: async () => {
+				throw new DirectTransferError('upload_part', 403);
+			},
+		};
+		const capture = () =>
+			f.coordinator.capture(f.session, f.instance, { includeWorkspace: 'required' });
+		expect(await capture()).toMatchObject({
+			critical: { status: 'durable' },
+			workspace: { status: 'failed' },
+			runtimeState: 'running',
+		});
+		expect(f.incompleteEvents()[0]).toMatchObject({
+			workspace_phase: 'stream',
+			workspace_reason: 'upload_part',
+			workspace_http_status: 403,
+			workspace_files: 0,
+			workspace_bytes: 0,
+		});
+		expect(f.calls.destroy).toBe(0);
+		expect(f.resume).toHaveBeenCalledOnce();
+		expect(f.instance.readFileStream).not.toHaveBeenCalled();
+		expect(await f.notebooks.getNotebookContent(f.project.id, f.notebook.id)).toBe('# edited');
+		expect(await (await f.bucket.get(prior))?.text()).toBe('keep');
+		expect(await f.bucket.head(f.nb.workspaceFile('large.bin'))).toBeNull();
+		bucket.directTransfers.upload = async (key) =>
+			bucket.put(key, bytes, { onlyIfNotExists: true });
+		expect(await capture()).toMatchObject({ workspace: { status: 'captured' } });
+		expect(await f.bucket.head(prior)).toBeNull();
+		expect(await f.bucket.head(f.nb.workspaceFile('large.bin'))).toMatchObject({
+			size: bytes.length,
+		});
+	});
 
 	it('records critical durability despite workspace failure and reports the separate failure', async () => {
 		const f = await coordinatorFixture();
@@ -389,7 +758,11 @@ describe('capture failure diagnostics and recovery', () => {
 		});
 		expect((await f.storedSession()).last_durable_capture).toBeDefined();
 		const event = f.incompleteEvents()[0];
-		expect(event).toMatchObject({ critical_status: 'durable', workspace_status: 'failed' });
+		expect(event).toMatchObject({
+			critical_status: 'durable',
+			workspace_status: 'failed',
+			failure_phase: 'workspace',
+		});
 		expect(event).not.toHaveProperty('code');
 		expect(JSON.stringify(event)).not.toContain('private workspace error');
 		expect(f.resume).toHaveBeenCalledOnce();

@@ -1,6 +1,7 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { CHAT_LIMITS, ChatPermissionStore, ConversationService } from '@marimo-hub/core/chat';
 import {
+	IdentityService,
 	ProjectId,
 	defaultRegistry,
 	OrgIntegrationsStore,
@@ -22,12 +23,14 @@ import {
 	textStream,
 } from '../testing/chat';
 import { rateMessage } from './feedback';
+import type { ChatTraceBatch } from './tracing';
 import { startChatTrace } from './tracing';
 import {
 	createConversation,
 	deleteConversation,
 	executeTurn,
 	getConversation,
+	reconnectTurn,
 	stopConversation,
 } from './operations';
 
@@ -253,6 +256,93 @@ async function contextFixture(model = chatModel(textStream('Done'))) {
 	};
 }
 
+it('releases a stopped turn while inherited instructions are still loading', async () => {
+	const { integrations, input, model } = await contextFixture();
+	const reading = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	vi.spyOn(integrations, 'resolveAgentContext').mockImplementationOnce(async () => {
+		reading.resolve();
+		await release.promise;
+		return { skills: [], instructions: '' };
+	});
+	try {
+		const stopped = expect(executeTurn(input)).rejects.toThrow(/stopped/i);
+		await reading.promise;
+		await stopConversation(input);
+		await stopped;
+		const { conversation } = await getConversation(input);
+		expect(conversation.pending).toBeUndefined();
+		expect(conversation.continuation?.reason).toBe('stopped');
+		expect(model.doStreamCalls).toHaveLength(0);
+	} finally {
+		release.resolve();
+	}
+});
+
+it('does not leave a live stream when authorization expires while staging attachments', async () => {
+	const { input, model } = await contextFixture();
+	const expires = Date.now() + 60_000;
+	const clock = vi.spyOn(Date, 'now');
+	const { bucket } = input.deps;
+	const put = bucket.put.bind(bucket);
+	const write = vi.spyOn(bucket, 'put').mockImplementation(async (key, body, options) => {
+		if (key.includes('/attachments/')) clock.mockReturnValue(expires);
+		return put(key, body, options);
+	});
+	try {
+		await expect(
+			executeTurn({
+				...input,
+				principal: { ...input.principal, entitlementsExpiresAt: new Date(expires).toISOString() },
+				attachments: [{ name: 'data.csv', mediaType: 'text/csv', data: 'YQ==' }],
+			}),
+		).rejects.toThrow('expired');
+		expect(await reconnectTurn(input)).toBeNull();
+		expect(model.doStreamCalls).toHaveLength(0);
+	} finally {
+		clock.mockRestore();
+		write.mockRestore();
+	}
+});
+
+it('withholds images from the provider if the caller loses access while they load', async () => {
+	const { input, model } = await contextFixture();
+	const tokens = input.deps.services.tokens;
+	const issued = await tokens.create({ name: 'chat' }, ACTOR);
+	const caller = await tokens.verify(issued.token);
+	if (!caller) throw new Error('Expected active PAT');
+	const original = ConversationService.prototype.attachment;
+	const read = vi
+		.spyOn(ConversationService.prototype, 'attachment')
+		.mockImplementationOnce(async function (this: ConversationService, ...args) {
+			await tokens.revoke(ACTOR, issued.record.id);
+			return original.apply(this, args);
+		});
+	try {
+		await expect(
+			executeTurn({
+				...input,
+				principal: caller,
+				attachments: [{ name: 'plot.png', mediaType: 'image/png', data: 'iVBORw0KGgo=' }],
+			}),
+		).rejects.toThrow('revoked');
+		expect(model.doStreamCalls).toHaveLength(0);
+	} finally {
+		read.mockRestore();
+	}
+});
+
+it('includes up to four images, prioritizing the newest messages', async () => {
+	const { input, model } = await contextFixture(chatModel(textStream('First'), textStream('Next')));
+	const image = { name: 'plot.png', mediaType: 'image/png' as const, data: 'iVBORw0KGgo=' };
+	await executeTurn({ ...input, attachments: Array.from({ length: 4 }, () => image) });
+	await executeTurn({ ...input, attachments: [image] });
+	const prompts = model.doStreamCalls[1].prompt.filter((message) => message.role === 'user');
+	expect(
+		prompts.map(({ content }) => content.filter((part) => part.type === 'file').length),
+	).toEqual([3, 1]);
+});
+
 it('releases a stopped turn while an image attachment read is stalled', async () => {
 	const { input, model } = await contextFixture();
 	const reading = Promise.withResolvers<void>();
@@ -382,60 +472,100 @@ it('removes inherited instructions and the skill tool after an org integration i
 	expect(JSON.stringify(model.doStreamCalls[1].prompt)).not.toContain('Unique org instruction');
 });
 
-it.each([{ name: 'missing' }, { name: '../private' }, {}, { name: 42 }])(
-	'rejects invalid skill requests %j without returning skill bodies',
-	async (args) => {
+function expectMetadataOnly(batch: ChatTraceBatch) {
+	for (const span of [batch.root, ...batch.children]) {
+		for (const key of [
+			'gen_ai.input.messages',
+			'gen_ai.output.messages',
+			'gen_ai.system_instructions',
+			'gen_ai.tool.call.arguments',
+			'gen_ai.tool.call.result',
+		])
+			expect(span.attributes).not.toHaveProperty([key]);
+	}
+}
+
+const testSkill = { name: 'analytics', content: 'Private skill instructions' };
+
+async function tracedSkillFixture(model: MockLanguageModelV3, captureContent = false) {
+	const { org, input, exportBatch } = await tracedTurnFixture(model, captureContent);
+	await org.create(
+		{ kind: 'agent_context', name: 'context', config: { skills: [testSkill] } },
+		ACTOR,
+	);
+	async function loadedSkillNames() {
+		const batch = await exportBatch();
+		if (!captureContent) {
+			expect(JSON.stringify(batch)).not.toContain(testSkill.content);
+			expectMetadataOnly(batch);
+		}
+		return batch.children
+			.filter((span) => span.attributes['gen_ai.tool.name'] === 'load_agent_skill')
+			.map((span) => span.attributes['marimohub.skill.name']);
+	}
+	return { input, loadedSkillNames };
+}
+
+it.each([true, false])(
+	'traces the configured skill name with captureContent=%s',
+	async (captureContent) => {
 		const model = chatModel(
-			toolCallStream('load_agent_skill', args),
-			textStream('Cannot load that skill'),
+			toolCallStream('load_agent_skill', { name: testSkill.name }),
+			textStream('Done'),
 		);
-		const { org, input } = await contextFixture(model);
-		await org.create(
-			{
-				kind: 'agent_context',
-				name: 'org',
-				config: { skills: [{ name: 'allowed', content: 'Unique private skill body' }] },
-			},
-			ACTOR,
-		);
-		const result = await executeTurn(input);
-		expect(model.doStreamCalls).toHaveLength(2);
-		expect(JSON.stringify(model.doStreamCalls[1].prompt)).not.toContain(
-			'Unique private skill body',
-		);
-		expect(JSON.stringify(model.doStreamCalls[1].prompt)).toContain('error');
-		expect(result.conversation.pending).toBeUndefined();
-		expect(result.conversation.continuation).toBeUndefined();
+		const { input, loadedSkillNames } = await tracedSkillFixture(model, captureContent);
+		await executeTurn(input);
+		expect(await loadedSkillNames()).toEqual([testSkill.name]);
 	},
 );
 
-it('withholds skill contents when access is suspended during the model call', async () => {
-	let suspended = false;
+it.each([
+	{ name: 'missing' },
+	{ name: '../private' },
+	{ name: '' },
+	{},
+	{ name: 42 },
+	{ name: null },
+])('rejects invalid skill requests %j without returning skill bodies', async (args) => {
+	const model = chatModel(
+		toolCallStream('load_agent_skill', args),
+		textStream('Cannot load that skill'),
+	);
+	const { input, loadedSkillNames } = await tracedSkillFixture(model);
+
+	const result = await executeTurn(input);
+	expect(await loadedSkillNames()).toEqual([]);
+	expect(model.doStreamCalls).toHaveLength(2);
+	expect(JSON.stringify(model.doStreamCalls[1].prompt)).not.toContain(testSkill.content);
+	expect(JSON.stringify(model.doStreamCalls[1].prompt)).toContain('error');
+	expect(result.conversation.pending).toBeUndefined();
+	expect(result.conversation.continuation).toBeUndefined();
+});
+
+it('withholds skill contents after another replica suspends a previously active user', async () => {
+	let suspend: (() => Promise<unknown>) | undefined;
 	const model = new MockLanguageModelV3({
 		modelId: 'configured-model',
 		doStream: async () => {
-			if (suspended) return textStream('Finished');
-			suspended = true;
-			return toolCallStream('load_agent_skill', { name: 'internal' });
+			if (!suspend) return textStream('Finished');
+			await suspend();
+			suspend = undefined;
+			return toolCallStream('load_agent_skill', { name: testSkill.name });
 		},
 	});
-	const { org, input } = await contextFixture(model);
-	vi.spyOn(input.deps.services.identities, 'isSuspended').mockImplementation(async () => suspended);
-	await org.create(
-		{
-			kind: 'agent_context',
-			name: 'context',
-			config: { skills: [{ name: 'internal', content: 'Private working instructions' }] },
-		},
-		ACTOR,
-	);
+	const { input, loadedSkillNames } = await tracedSkillFixture(model);
+	const replica = new IdentityService(input.deps.bucket);
+	await replica.upsert(principal);
+	expect(await input.deps.services.identities.isSuspended(ACTOR)).toBe(false);
+	suspend = () => replica.setSuspension(ACTOR, true);
 
 	await expect(executeTurn(input)).rejects.toThrow('suspended');
-	expect(JSON.stringify(model.doStreamCalls)).not.toContain('Private working instructions');
+	expect(await loadedSkillNames()).toEqual([]);
+	expect(JSON.stringify(model.doStreamCalls)).not.toContain(testSkill.content);
 });
 
 it.each([
-	{ tool: 'load_agent_skill', args: { name: 'internal' }, result: 'Private working instructions' },
+	{ tool: 'load_agent_skill', args: { name: testSkill.name }, result: testSkill.content },
 	{ tool: 'list_catalog', args: {}, result: '"projects"' },
 ])('withholds $tool results after the turn’s PAT is revoked', async ({ tool, args, result }) => {
 	let revoke: (() => Promise<void>) | undefined;
@@ -448,15 +578,7 @@ it.each([
 			return toolCallStream(tool, args);
 		},
 	});
-	const { org, input } = await contextFixture(model);
-	await org.create(
-		{
-			kind: 'agent_context',
-			name: 'context',
-			config: { skills: [{ name: 'internal', content: 'Private working instructions' }] },
-		},
-		ACTOR,
-	);
+	const { input, loadedSkillNames } = await tracedSkillFixture(model);
 	const tokens = input.deps.services.tokens;
 	const issued = await tokens.create({ name: 'chat' }, ACTOR);
 	const caller = await tokens.verify(issued.token);
@@ -464,6 +586,7 @@ it.each([
 	revoke = () => tokens.revoke(ACTOR, issued.record.id);
 
 	await expect(executeTurn({ ...input, principal: caller })).rejects.toThrow('revoked');
+	expect(await loadedSkillNames()).toEqual([]);
 	const reply = model.doStreamCalls[1].prompt.filter((message) => message.role === 'tool');
 	expect(JSON.stringify(reply)).toContain('revoked');
 	expect(JSON.stringify(reply)).not.toContain(result);
@@ -490,19 +613,15 @@ it('pauses before sending oversized inherited context to the provider', async ()
 it('counts skill loading against the tool budget and pauses without uncertain mutations', async () => {
 	const model = chatModel(
 		...Array.from({ length: CHAT_LIMITS.toolCallsPerTurn + 1 }, () =>
-			toolCallStream('load_agent_skill', { name: 'allowed' }),
+			toolCallStream('load_agent_skill', { name: testSkill.name }),
 		),
 	);
-	const { org, input } = await contextFixture(model);
-	await org.create(
-		{
-			kind: 'agent_context',
-			name: 'org',
-			config: { skills: [{ name: 'allowed', content: 'Skill body' }] },
-		},
-		ACTOR,
-	);
+	const { input, loadedSkillNames } = await tracedSkillFixture(model);
+
 	const result = await executeTurn(input);
+	expect(await loadedSkillNames()).toEqual(
+		Array(CHAT_LIMITS.toolCallsPerTurn).fill(testSkill.name),
+	);
 	expect(model.doStreamCalls).toHaveLength(CHAT_LIMITS.toolCallsPerTurn + 1);
 	expect(result.conversation.continuation).toMatchObject({
 		status: 'paused',
@@ -544,11 +663,12 @@ function traceQueue(
 	return { deps, tasks, send };
 }
 
-async function tracedTurnFixture(model: MockLanguageModelV3) {
+async function tracedTurnFixture(model: MockLanguageModelV3, captureContent?: boolean) {
 	const { org, input } = await contextFixture(model);
 	await org.create(traceIntegration(), ACTOR);
-	const { deps, tasks, send } = traceQueue(input.deps);
+	const { deps, tasks, send } = traceQueue(input.deps, [collectorUrl], captureContent);
 	return {
+		org,
 		input: { ...input, deps },
 		exportBatch: async () => {
 			expect(tasks).toHaveLength(1);
@@ -593,16 +713,7 @@ it('exports only metadata after opt-out and drops a queued export after an overr
 			}),
 		]),
 	);
-	for (const span of [batch.root, ...batch.children]) {
-		for (const key of [
-			'gen_ai.input.messages',
-			'gen_ai.output.messages',
-			'gen_ai.system_instructions',
-			'gen_ai.tool.call.arguments',
-			'gen_ai.tool.call.result',
-		])
-			expect(span.attributes).not.toHaveProperty([key]);
-	}
+	expectMetadataOnly(batch);
 	expect(JSON.stringify(batch)).not.toContain(input.content);
 	expect(JSON.stringify(batch)).not.toContain('Private reply');
 	await executeTurn({ ...input, deps });

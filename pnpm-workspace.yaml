@@ -16,6 +16,7 @@ catalog:
   '@aws-sdk/client-s3': ^3.1066.0
   '@aws-sdk/client-secrets-manager': ^3.1066.0
   '@aws-sdk/credential-provider-node': ^3.972.59
+  '@aws-sdk/s3-request-presigner': 3.1066.0
   '@azure/core-auth': ^1.11.0
   '@azure/identity': ^4.13.1
   '@azure/storage-blob': ^12.33.0
@@ -99,7 +100,7 @@ catalog:
   ofetch: ^1.5.1
   openapi-fetch: ^0.17.0
   oxc-transform-react: ^0.145.0
-  parse5: ^8.0.1
+  parse5: ^8.1.1
   pg: ^8.23.0
   pg-cursor: ^2.22.0
   postject: 1.0.0-alpha.6
@@ -166,7 +167,7 @@ minimumReleaseAgeExclude:
   - proxy-addr@2.0.8
   - source-map-js@1.2.2
   - cross-spawn@7.1.1
-  - ws@8.23.1
+  - ws@8.23.4
   - react-router@7.18.7
   - react-router-dom@7.18.7
   # Renovate security update: shell-quote@1.11.0

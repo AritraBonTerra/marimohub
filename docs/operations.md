@@ -538,10 +538,11 @@ It measures attempts, not successful provider connections.
 `session_provision.cap_source` identifies the admission read path: `index` or `scan`.
 `notebook.artifact_uploads_skipped` counts unchanged HTML and session snapshots omitted from storage writes.
 
-The Node deferred-work queue reserves 16 execution slots for session teardown.
+Each Node process reserves 16 workers for deferred session teardown and eight for proxy save captures.
 Long-lived conversations and surface startup promises remain tracked without occupying ordinary queue slots.
-Teardown overflow remains tracked without blocking the response. Other queue overflow retains inline fallback.
-Queue gauges with `lane=teardown` report the reserved lane; per-label gauges identify individual task types.
+Teardown overflow remains tracked without blocking the response.
+When 512 captures are waiting, additional saves leave their recorded intent for the lifecycle sweep.
+Queue gauges use `lane=teardown` and `lane=capture` for reserved capacity. Per-label gauges identify task types.
 Shutdown still uses its configured deadline. It cannot guarantee completion during a prolonged provider outage.
 
 The server records RED metrics per request — the `http.server.request.duration`
@@ -580,6 +581,37 @@ the mode:
 
 Any other `OTEL_METRICS_EXPORTER` value disables metrics;
 `OTEL_SDK_DISABLED=true` turns everything off.
+
+### Session starts and capacity
+
+For the launch success rate, divide successful `sessions.start` increments by
+all `sessions.start` increments over the same interval. Group by `mode` and
+keep the denominator consistent when excluding denials or cancellations.
+
+- `sessions.admission` counts decisions (`allow`, `replace`, `deny`) by reason.
+  An admitted start can still fail.
+- `sessions.start` records one result per logical start (`success`, `failure`,
+  `timeout`, `cancelled`, `denied`). Reuse of a starting session waits for
+  readiness before counting success. `sessions.ready_seconds` measures successful
+  starts by path (`warm`, `cold`, `reuse`).
+- `sandbox.provision` counts attempts. A failed warm claim followed by a cold
+  retry produces two attempts and one start. Filter to `source=user` to exclude
+  pool refills. Use `sandbox.provision_seconds` for attempt duration and
+  `sandbox.startup_phase_seconds` for allocation, workspace and kernel startup.
+- `sessions.stop` distinguishes saved, forced, discarded, lost, retained and
+  uncertain outcomes. Retained and uncertain attempts leave the session's
+  lifetime unresolved and do not contribute to `sessions.age_at_stop_seconds`.
+
+The maintenance scan reports `sessions.active` by state, mode and compute
+class. `sandbox.gpu_allocated` counts requested devices on unreclaimed session
+sandboxes, including those awaiting cleanup. `warm_pool.gpu_allocated` tracks
+ready and creating pool members separately. `sandbox.orphans` counts unowned
+sandboxes remaining after reconciliation, including those in the grace period.
+Read this count only alongside the same instance's
+`sandbox.orphan_discovery_timestamp_seconds`. A positive Unix timestamp marks
+a complete scan. Zero means enumeration is unsupported and -1 means a failed
+or incomplete scan. Ignore stale counts after two missed maintenance cycles.
+GPU requests on terminal records do not establish live device usage.
 
 ### Session cleanup signals
 

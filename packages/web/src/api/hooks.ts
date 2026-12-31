@@ -516,24 +516,34 @@ export function useUpdateProject() {
 					body,
 				}),
 			),
-		({ projectId, default_role }) => [
+		({ projectId, default_role, name }) => [
 			projectKeys.list(),
 			projectKeys.detail(projectId),
-			...(default_role === undefined ? [] : [userKeys.me(), appKeys.all]),
+			...(default_role !== undefined
+				? [userKeys.me(), appKeys.all]
+				: name !== undefined
+					? [appKeys.lists(), appKeys.details(projectId)]
+					: []),
 		],
 	);
 }
 
 export function useDeleteProject() {
-	return useApiMutation(
-		(projectId: string) =>
+	const client = useQueryClient();
+	const invalidate = useInvalidate();
+	return useMutation({
+		mutationFn: (projectId: string) =>
 			apiData(
 				apiClient.DELETE('/api/v1/projects/{pid}', {
 					params: { path: { pid: projectId } },
 				}),
 			),
-		() => [projectKeys.list(), appKeys.all, userKeys.me()],
-	);
+		onSuccess: (_data, projectId) => {
+			// The source gate grants access immediately from cached project details.
+			client.removeQueries({ queryKey: projectKeys.detail(projectId) });
+			invalidate(projectKeys.list(), appKeys.all, userKeys.me());
+		},
+	});
 }
 
 export type CreateProjectAlertDestination =
@@ -1739,6 +1749,7 @@ export function useUpdateNotebook(projectId: string) {
 		}: {
 			notebookId: string;
 			title?: string;
+			tags?: string[];
 			base_image?: string | null;
 			app_base_image?: string | null;
 			compute_profile?: string | null;
@@ -1750,7 +1761,11 @@ export function useUpdateNotebook(projectId: string) {
 					body,
 				}),
 			),
-		({ notebookId }) => [notebookKeys.list(projectId), notebookKeys.detail(projectId, notebookId)],
+		({ notebookId, title }) => [
+			notebookKeys.list(projectId),
+			notebookKeys.detail(projectId, notebookId),
+			...(title === undefined ? [] : [appKeys.lists(), appKeys.detail(projectId, notebookId)]),
+		],
 	);
 }
 
@@ -2336,6 +2351,8 @@ interface StartSessionOptions {
 	visitId?: string;
 	signal?: AbortSignal;
 	onProgress?: (progress: SandboxStartupSnapshot) => void;
+	/** The editor URL, when the hub can show the saved notebook before the sandbox runs. */
+	onEditorPage?: (url: string) => void;
 	timeoutMs?: number;
 }
 
@@ -2349,6 +2366,7 @@ function startSessionRequest(
 		visitId,
 		signal,
 		onProgress,
+		onEditorPage,
 		timeoutMs = SESSION_LIFECYCLE_TIMEOUT_MS,
 	}: StartSessionOptions & {
 		computeProfile?: 'default';
@@ -2372,6 +2390,7 @@ function startSessionRequest(
 			timeout: timeoutMs,
 		}),
 		onProgress,
+		onEditorPage,
 	);
 }
 
@@ -2467,6 +2486,11 @@ export function useStopSession(
 		async (target: StopTarget) => {
 			await stopSessionSafely(projectId, notebookId, target).finally(() =>
 				invalidate(sessionKeys.listByProject(projectId), sessionKeys.editor(projectId, notebookId)),
+			);
+			invalidate(
+				notebookKeys.html(projectId, notebookId),
+				notebookKeys.detail(projectId, notebookId),
+				notebookKeys.versions(projectId, notebookId),
 			);
 		},
 		undefined,

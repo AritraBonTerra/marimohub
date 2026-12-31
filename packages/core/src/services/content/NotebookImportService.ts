@@ -11,11 +11,10 @@ import type { ProjectId, UserId } from '../../ids';
 import type { Bucket } from '../../ports/bucket';
 import { paths } from '../../paths';
 import type { NotebookImportPaths } from '../../paths';
-import { mapWithConcurrency } from '../../concurrency';
-import { BUCKET_SCAN_CONCURRENCY } from '../../constants';
 import { sha256Hex } from '../../internal/sha256';
 import { readStored, NotebookMetaSchema, NotebookIdSchema, UserIdSchema } from '../../schema';
 import type { NotebookMeta } from '../../schema';
+import { assertNoFileDirectoryConflicts } from '../../integrations/workspaceFiles';
 import { parseWorkspaceArchive } from '../../integrations/workspaceArchive';
 import {
 	folderImportFileLimit,
@@ -26,7 +25,7 @@ import {
 	isFolderImportExcludedPath,
 	validateFolderImportPath,
 } from '../../integrations/workspaceIgnore';
-import { deleteByPrefix, listAllObjects } from '../catalog/storage';
+import { deleteByPrefix, listAllObjects, scanBucketRecords } from '../catalog/storage';
 import { withCasRetry } from '../catalog/cas';
 import type { CatalogService } from '../catalog/CatalogService';
 import type { NotebookService } from './NotebookService';
@@ -277,8 +276,7 @@ export class NotebookImportService {
 	async get(projectId: ProjectId, id: string, actor: UserId) {
 		const imp = this.paths(projectId, id);
 		const preparation = await this.preparation(imp, actor);
-		const objects = await listAllObjects(this.bucket, imp.itemsPrefix);
-		const items = await mapWithConcurrency(objects, BUCKET_SCAN_CONCURRENCY, async ({ key }) => {
+		const items = await scanBucketRecords(this.bucket, imp.itemsPrefix, async ({ key }) => {
 			const object = await this.bucket.get(key);
 			return object ? readStored(NotebookImportItemSchema, object, key) : null;
 		});
@@ -286,7 +284,7 @@ export class NotebookImportService {
 		const notebooks = items
 			.flatMap((item) =>
 				// A preparing receipt whose lease lapsed can be retried, so it reads like an untried entry.
-				!item || (item.state === 'preparing' && item.lease_until <= now)
+				item.state === 'preparing' && item.lease_until <= now
 					? []
 					: [
 							{
@@ -435,11 +433,8 @@ export class NotebookImportService {
 				throw new BadRequestError(
 					`Exclude generated or Git metadata before importing: ${file.path}`,
 				);
-			const segments = file.path.split('/');
-			for (let index = 1; index < segments.length; index++)
-				if (paths.has(segments.slice(0, index).join('/')))
-					throw new BadRequestError(`File conflicts with directory: ${file.path}`);
 		}
+		assertNoFileDirectoryConflicts(paths);
 		if (files.length === 0) throw new BadRequestError('Folder contains no included files');
 		return files;
 	}

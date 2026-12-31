@@ -12,7 +12,7 @@ description: Authoritative generated reference for every marimohub configuration
 
 Every marimohub configuration variable, grouped by category and backend. A category can use a selector or document variables that apply together. Notifications use a comma-separated backend list for fan-out.
 
-🔒 marks a sensitive value (a secret).
+🔒 marks secrets. On Node, the server and admin commands accept `<NAME>_FILE` when the inline value is unset or empty. Use a regular file (symlinks allowed) with nonblank UTF-8 content. Startup strips one trailing LF or CRLF. Restart after rotation. Only metadata administration commands read `MARIMOHUB_METADATA_ADMIN_POSTGRES_URL_FILE`.
 
 ## Theme
 
@@ -60,6 +60,7 @@ Any S3-compatible store: CoreWeave CAIOS, AWS S3, MinIO, Tigris, Ceph, or Cloudf
 | `MARIMOHUB_STORAGE_S3_ACCESS_KEY_ID` 🔒 | Access key id. Set both key id and secret together to use static credentials, or neither to use the SDK default credential chain. Setting only one is rejected at startup. | — | — | — |
 | `MARIMOHUB_STORAGE_S3_SECRET_ACCESS_KEY` 🔒 | Secret access key (paired with the access key id above). | — | — | — |
 | `MARIMOHUB_STORAGE_S3_MAX_SOCKETS` | Maximum HTTP and HTTPS connections per origin. Must be a positive safe integer. | — | `256` | — |
+| `MARIMOHUB_STORAGE_S3_DIRECT_TRANSFERS` | Use short-lived signed requests for large workspace files on supported sandboxes. Requires sandbox HTTPS access to S3, SHA-256 part checksums, ListParts and conditional multipart completion. | — | `false` | — |
 | `MARIMOHUB_STORAGE_S3_FORCE_PATH_STYLE` | Use path-style bucket addressing (required by MinIO/Ceph). | — | `false` | `true` |
 
 ### Google Cloud Storage
@@ -253,9 +254,11 @@ Runs each kernel in a container on a Docker daemon (local socket or remote `DOCK
 
 | Variable | Description | Required | Default | Example |
 | --- | --- | --- | --- | --- |
-| `MARIMOHUB_COMPUTE_DOCKER_HOST` | Hostname the returned kernel URL points at (what the browser hits). | — | `localhost` | — |
-| `MARIMOHUB_COMPUTE_DOCKER_BIND_HOST` | Host interface the container port is published on. | — | `127.0.0.1` | — |
-| `MARIMOHUB_COMPUTE_DOCKER_NETWORK` | Optional Docker network to attach sandboxes to. | — | — | `marimohub` |
+| `MARIMOHUB_COMPUTE_DOCKER_HOST` | Hostname used by the hub in proxy mode or the browser in direct mode. Ignored with network routing. | — | `localhost` | — |
+| `MARIMOHUB_COMPUTE_DOCKER_BIND_HOST` | Host interface for published ports. Ignored with network routing. | — | `127.0.0.1` | — |
+| `MARIMOHUB_COMPUTE_DOCKER_NETWORK` | Attach sandboxes to this Docker network. Network routing requires a user-defined network with DNS shared with the hub. | — | — | `marimohub` |
+| `MARIMOHUB_COMPUTE_DOCKER_ROUTING` | Use `published` for host ports or `network` for container DNS without host ports. Network routing requires proxy exposure and shared network acknowledgement. | — | `published` | — |
+| `MARIMOHUB_COMPUTE_DOCKER_ACK_SHARED_NETWORK` | Set to `true` for network routing only after securing access between containers and to the hub. See [shared container networks](./security.md#shared-container-networks). | — | `false` | — |
 | `MARIMOHUB_COMPUTE_DOCKER_OWNER_TAG` | Tag applied to owned sandboxes for discovery and cleanup. Set a distinct, stable tag on every hub sharing a Docker daemon; an untagged hub discovers and cleans up every hub’s sandboxes. Use 1–63 ASCII letters, digits, underscores, dots, and hyphens. | — | — | `hub-prod` |
 
 ### Podman
@@ -266,9 +269,11 @@ Runs each kernel in a container through the Podman CLI. Supports local, rootless
 
 | Variable | Description | Required | Default | Example |
 | --- | --- | --- | --- | --- |
-| `MARIMOHUB_COMPUTE_PODMAN_HOST` | Hostname the returned kernel URL points at (what the browser hits). | — | `localhost` | — |
-| `MARIMOHUB_COMPUTE_PODMAN_BIND_HOST` | Host interface the container port is published on. | — | `127.0.0.1` | — |
-| `MARIMOHUB_COMPUTE_PODMAN_NETWORK` | Optional Podman network to attach sandboxes to. | — | — | `marimohub` |
+| `MARIMOHUB_COMPUTE_PODMAN_HOST` | Hostname used by the hub in proxy mode or the browser in direct mode. Ignored with network routing. | — | `localhost` | — |
+| `MARIMOHUB_COMPUTE_PODMAN_BIND_HOST` | Host interface for published ports. Ignored with network routing. | — | `127.0.0.1` | — |
+| `MARIMOHUB_COMPUTE_PODMAN_NETWORK` | Attach sandboxes to this Podman network. Network routing requires a user-defined network with DNS shared with the hub. | — | — | `marimohub` |
+| `MARIMOHUB_COMPUTE_PODMAN_ROUTING` | Use `published` for host ports or `network` for container DNS without host ports. Network routing requires proxy exposure and shared network acknowledgement. | — | `published` | — |
+| `MARIMOHUB_COMPUTE_PODMAN_ACK_SHARED_NETWORK` | Set to `true` for network routing only after securing access between containers and to the hub. See [shared container networks](./security.md#shared-container-networks). | — | `false` | — |
 | `MARIMOHUB_COMPUTE_PODMAN_OWNER_TAG` | Tag applied to owned sandboxes for discovery and cleanup. Set a distinct, stable tag on every hub sharing a Podman container store; an untagged hub discovers and cleans up every hub’s sandboxes. Use 1–63 ASCII letters, digits, underscores, dots, and hyphens. | — | — | `hub-prod` |
 
 ### E2B
@@ -526,6 +531,7 @@ Server-wide settings; no backend selector.
 | `MARIMOHUB_SESSION_MAX_LIFETIME_SECONDS` | marimohub-owned hard session lifetime: the lifecycle sweep gracefully saves + tears the session down at this deadline (extending while editors are still connected). Provider-side caps (CoreWeave/E2B) default to 2x this as an orphan backstop. | — | `14400` | — |
 | `MARIMOHUB_SESSION_IDLE_TIMEOUT_SECONDS` | Reap a session when its heartbeat is stale for this period and it has no active connections. Apps inherit this value unless MARIMOHUB_SESSION_APP_IDLE_TIMEOUT_SECONDS is set. Modal uses 1.5x the effective timeout as a provider fallback. | — | `1800` | — |
 | `MARIMOHUB_SESSION_APP_IDLE_TIMEOUT_SECONDS` | Time an app sandbox remains empty after its last visit assignment expires, including reconnect grace, subject to connection protection. Falls back to MARIMOHUB_SESSION_IDLE_TIMEOUT_SECONDS (1800 seconds by default). Credential and provider lifetime limits still apply. | — | — | — |
+| `MARIMOHUB_INSTANT_NOTEBOOK_PREVIEW` | Show saved code and outputs while a persistent editor starts for a local Python notebook. Requires MARIMOHUB_SANDBOX_EXPOSURE=proxy, MARIMOHUB_COMPUTE_ASSET_URL, and marimo 0.26.0 or later in each sandbox image. | — | `false` | — |
 | `MARIMOHUB_HTML_SNAPSHOTS` | Set false to disable editor HTML snapshot capture, snapshot viewing, and automatic thumbnail rendering. | — | `true` | — |
 | `MARIMOHUB_AUTOMATIC_THUMBNAILS` | Render saved HTML on editor stop. Requires installed Playwright and Chromium. Never runs notebook code. Set false to disable. | — | `true` | — |
 | `MARIMOHUB_SESSION_SNAPSHOT_INTERVAL_SECONDS` | Target source-save interval. `0` disables periodic saves. Excludes workspace data and does not bound data loss. See [persistence and recovery](./persistence.md). | — | `120` | — |
@@ -545,10 +551,10 @@ Server-wide settings; no backend selector.
 | `MARIMOHUB_AUTHZ_SUBJECT_CONTEXT_LIBRARY` | The provider module as an npm package, ESM path, or file URL. This value is required for the `library` backend. The module runs with server privileges. Use only trusted, pinned code. | — | — | `/etc/marimohub/subject-context.mjs` |
 | `MARIMOHUB_VIEWER_MODE` | What a user whose effective role is `viewer` gets (static \| applications \| ephemeral-sandbox); each tier is a superset of the previous. `static` serves the last captured HTML snapshot (no compute, no code execution); `applications` also lets viewers use notebooks running as shared apps (note: the app kernel runs with the project’s integration secrets/federated credentials, so only enable it for audiences you trust with the app’s outputs); `ephemeral-sandbox` additionally provisions a real edit kernel whose edits are discarded on teardown (no version, snapshot, or workspace write-back). Applies to any effective viewer — via `MARIMOHUB_DEFAULT_ROLE=viewer` or an explicit viewer membership. Editors and above are unaffected. See [Auth -> What viewers see](./auth.md#what-viewers-see-marimohub_viewer_mode). | — | `static` | `applications` |
 | `MARIMOHUB_EDITOR_SANDBOX_SHARING` | Controls whether editors share one persistent sandbox per notebook (`shared`) or one editor owns it (`exclusive`). In `exclusive` mode, other editors can start temporary sandboxes or confirm a takeover. This setting does not affect apps or viewer sessions. See [Editor sessions](./editor-sessions.md). | — | `shared` | `exclusive` |
-| `MARIMOHUB_WORKSPACE_MAX_FILE_BYTES` | Maximum bytes per workspace file: 1 to 67108864 (64 MiB). Single-request uploads use the smaller of this value and 25 MiB. Custom adapters without multipart or stream support buffer resumable uploads during assembly, up to the smaller of this value and 64 MiB. Higher limits increase memory use and session start time. See [Workspace limits](./editor-sessions.md#workspace-limits) for buffering and fixed limits. | — | `26214400` | — |
+| `MARIMOHUB_WORKSPACE_MAX_FILE_BYTES` | Per-file limit in bytes, from 1 to 1073741824 (1 GiB). Buffered backends cap files at 64 MiB. Single-request uploads also cap at 25 MiB. See [Workspace limits](./editor-sessions.md#workspace-limits). | — | `26214400` | — |
 | `MARIMOHUB_WORKSPACE_MAX_BYTES` | Maximum total bytes in the mutable workspace, including existing source files. | — | `104857600` | — |
 | `MARIMOHUB_WORKSPACE_MAX_FILES` | Maximum workspace files. Directory markers do not count. | — | `1000` | — |
-| `MARIMOHUB_PERSIST_WORKSPACE` | Which sandbox working-dir files survive a session (source \| workspace). `source` persists only the source files: the notebook entrypoint (`notebook.py` unless imported with a different entry file) and `pyproject.toml`. In editor sessions that save edits, notebooks imported from a folder always persist their full workspace. `workspace` also captures runtime files (e.g. generated data) into the notebook workspace on teardown and restores them on the next session. This includes hidden files such as `.env` and `.gitignore`, `.git/`, and `__marimo__/`. It excludes regenerable caches such as `.venv/`, `__pycache__/`, `node_modules/`, and `.pytest_cache/`. Workspace capture also skips any directory that contains a regular `CACHEDIR.TAG` file, before size limits apply; in `workspace` mode, previously stored copies of such a directory are removed on the next capture, and a `CACHEDIR.TAG` at the working-dir root removes every previously stored workspace file. `source` mode is unaffected. Any project member with read access can read the captured files, and every later session restores them. | — | `source` | `workspace` |
+| `MARIMOHUB_PERSIST_WORKSPACE` | For persistent local editors, `source` saves the entry notebook and `pyproject.toml`. `workspace` also captures runtime files on teardown, including hidden files such as `.env`, Git metadata and `__marimo__/`. Folder imports use workspace capture in either mode. Members with notebook read access can read captured files. See [Workspace limits and exclusions](./editor-sessions.md#workspace-limits). | — | `source` | `workspace` |
 | `MARIMOHUB_VERSION` | Build version shown in Help → About, `GET /api/v1/version`, and boot events. Sets the default `service.version` telemetry attribute. Release artifacts include this value. | — | `dev` | `a1b2c3d` |
 | `MARIMOHUB_IMAGE` | Fully-qualified Docker image reference (`repo:tag`) the deployment runs, shown in Admin → Settings. Baked into the image at build time. | — | — | `ghcr.io/marimo-team/marimohub:a1b2c3d` |
 

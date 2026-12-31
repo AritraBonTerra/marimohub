@@ -73,6 +73,24 @@ class SupervisorTests(unittest.TestCase):
     def operation(self, action):
         return self.supervisor.handle({'action': action, 'token': self.token})
 
+    def test_only_current_paused_token_can_renew_within_hard_limit(self):
+        self.prepare()
+        self.now = 45
+        with self.assertRaisesRegex(LifecycleError, 'CAPTURE_EXPIRED'):
+            self.supervisor.handle({'action': 'renew', 'token': str(uuid.uuid4())})
+        for self.now in range(45, 600, 45):
+            self.assertEqual(self.operation('renew')['state'], 'paused')
+        self.now = 600
+        with self.assertRaisesRegex(LifecycleError, 'CAPTURE_EXPIRED'):
+            self.operation('renew')
+        self.assertTrue(self.tree.resumed)
+
+    def test_prepare_forwards_checkpoint_sizes_on_retry(self):
+        sizes = {'code': 5, 'session': 2}
+        self.supervisor.checkpoint = lambda *args: {'ok': True, 'artifact_sizes': sizes}
+        self.assertEqual(self.prepare()['artifact_sizes'], sizes)
+        self.assertEqual(self.prepare()['artifact_sizes'], sizes)
+
     def test_resume_wakes_checkpoint_that_stops_after_initial_signal(self):
         wake = threading.Event()
         received = []
@@ -411,11 +429,16 @@ class GateTests(unittest.IsolatedAsyncioTestCase):
 
             destination = root / "saved"
             with patch("lifecycle.read_file", wraps=read_file) as read:
-                self.gate.checkpoint({**request, "checkpoint": str(destination)})
+                reply = self.gate.checkpoint({**request, "checkpoint": str(destination)})
+                self.assertEqual(reply["artifact_sizes"], {"code": 5, "session": 2})
                 self.assertNotIn((root.resolve(), html), [call.args for call in read.call_args_list])
             self.assertEqual((destination / entry).read_text(), "x = 1")
             self.assertEqual((destination / session).read_text(), "{}")
             self.assertFalse((destination / html).exists())
+
+            (root / "pyproject.toml").write_text("π")
+            reply = self.gate.checkpoint({**request, "include_html": True, "checkpoint": str(root / "complete")})
+            self.assertEqual(reply["artifact_sizes"], {"code": 5, "session": 2, "deps": 2, "html": 10})
 
             (root / session).write_text("invalid JSON")
             with self.assertRaises(json.JSONDecodeError):

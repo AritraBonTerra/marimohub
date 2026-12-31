@@ -1,3 +1,6 @@
+import { WORKSPACE_BUFFER_LIMIT } from '../../integrations/remoteWorkspace';
+import { sha256Hex } from '../../internal/sha256';
+import { collectBytes, putMultipart, transferFile } from './streamFile';
 import { copyMovePrefix, moveJson } from './moveObjects';
 import { z } from 'zod';
 import {
@@ -14,11 +17,12 @@ import type { Bucket, BucketObject, BucketMultipartOptions } from '../../ports/b
 import { readStored, StoredObjectError } from '../../schema';
 import { UPLOAD_PART_BYTES, UploadStatusSchema } from '../../uploads';
 import { withCasRetry } from '../catalog/cas';
-import { deleteByPrefix, listAllObjects } from '../catalog/storage';
+import { deleteByPrefix, iterateBucketPages } from '../catalog/storage';
 
 export const UPLOAD_RETENTION_MS = 24 * 60 * 60 * 1000;
 const RECEIPT_RETENTION_MS = 7 * UPLOAD_RETENTION_MS;
 const MAX_ACTIVE_UPLOADS = 16;
+const UploadIdSchema = z.uuid();
 const UploadPartSchema = z.object({
 	number: z.number().int().positive(),
 	sha256: z.string().regex(/^[0-9a-f]{64}$/),
@@ -26,7 +30,7 @@ const UploadPartSchema = z.object({
 	etag: z.string().min(1).optional(),
 });
 export const UploadRecordSchema = z.object({
-	id: z.uuid(),
+	id: UploadIdSchema,
 	path: z.string(),
 	size: z.number().int().nonnegative(),
 	part_size: z.number().int().positive(),
@@ -45,7 +49,7 @@ export const UploadRecordSchema = z.object({
 export type UploadRecord = z.infer<typeof UploadRecordSchema>;
 export const UploadIndexSchema = z.object({
 	uploads: z
-		.array(z.object({ id: z.uuid(), size: z.number(), expires_at: z.number() }))
+		.array(z.object({ id: UploadIdSchema, size: z.number(), expires_at: z.number() }))
 		.max(MAX_ACTIVE_UPLOADS),
 });
 
@@ -63,22 +67,27 @@ export function uploadStatus(record: UploadRecord): z.infer<typeof UploadStatusS
 	};
 }
 
-async function partHash(bytes: Uint8Array): Promise<string> {
-	return [...new Uint8Array(await crypto.subtle.digest('SHA-256', new Uint8Array(bytes)))]
-		.map((value) => value.toString(16).padStart(2, '0'))
-		.join('');
+function partSize(record: UploadRecord, number: number) {
+	return Math.min(record.part_size, record.size - (number - 1) * record.part_size);
 }
 
 /** Each owner supplies a scoped prefix; no key or backend upload ID comes from a client. */
 export class ResumableUploads {
+	private recordPages() {
+		// Receipts live at the root. Roll up the staged parts under each upload ID.
+		return iterateBucketPages(this.bucket, { prefix: this.prefix, delimiter: '/' });
+	}
+
 	async assertReadyForMove(): Promise<void> {
-		for (const object of await listAllObjects(this.bucket, this.prefix)) {
-			if (!object.key.endsWith('.json') || object.key === `${this.prefix}index.json`) continue;
-			const head = await this.bucket.get(object.key);
-			if (!head) continue;
-			const upload = await readStored(UploadRecordSchema, head, head.key);
-			if (upload.status === 'uploading' || upload.status === 'publishing')
-				throw new ConflictError('Finish or cancel workspace uploads before moving');
+		for await (const page of this.recordPages()) {
+			for (const object of page.objects) {
+				if (!object.key.endsWith('.json') || object.key === `${this.prefix}index.json`) continue;
+				const head = await this.bucket.get(object.key);
+				if (!head) continue;
+				const upload = await readStored(UploadRecordSchema, head, head.key);
+				if (upload.status === 'uploading' || upload.status === 'publishing')
+					throw new ConflictError('Finish or cancel workspace uploads before moving');
+			}
 		}
 	}
 
@@ -109,7 +118,7 @@ export class ResumableUploads {
 		private readonly prefix: string,
 	) {}
 	private key(id: string) {
-		if (!z.uuid().safeParse(id).success) throw new BadRequestError('Invalid upload ID');
+		if (!UploadIdSchema.safeParse(id).success) throw new BadRequestError('Invalid upload ID');
 		return `${this.prefix}${id}.json`;
 	}
 	private partsPrefix(id: string) {
@@ -134,6 +143,48 @@ export class ResumableUploads {
 			status: 'uploading',
 			context,
 		};
+		try {
+			await this.reserve(record, maxBytes);
+			if (destination && input.size > 0 && this.bucket.multipart?.isolatedSessions) {
+				const { uploadId } = await this.bucket.multipart.create(
+					destination.key,
+					destination.options,
+				);
+				record.backend = { key: destination.key, id: uploadId, direct: true };
+			}
+			const key = this.key(record.id);
+			const body = JSON.stringify(record);
+			try {
+				await this.bucket.put(key, body, { onlyIfNotExists: true });
+			} catch (error) {
+				// Recover a lost acknowledgment before aborting a committed multipart session.
+				const stored = await this.bucket
+					.get(key)
+					.then((object) => object?.text())
+					.catch(() => null);
+				if (stored !== body) throw error;
+			}
+		} catch (error) {
+			if (record.backend) {
+				await this.bucket
+					.multipart!.abort(record.backend.key, record.backend.id)
+					.catch((cleanupError: unknown) => {
+						logOperationalError('upload_abort_failed', { upload_id: record.id }, cleanupError);
+					});
+			}
+			// The index write itself may have committed without an acknowledgment.
+			await this.release(record.id).catch((cleanupError: unknown) => {
+				logOperationalError(
+					'upload_admission_release_failed',
+					{ upload_id: record.id },
+					cleanupError,
+				);
+			});
+			throw error;
+		}
+		return uploadStatus(record);
+	}
+	private async reserve(record: UploadRecord, maxBytes: number) {
 		const indexKey = `${this.prefix}index.json`;
 		await withCasRetry(this.bucket, async (writer) => {
 			const head = await this.bucket.get(indexKey);
@@ -141,7 +192,7 @@ export class ResumableUploads {
 			const active = index.uploads.filter((upload) => upload.expires_at > Date.now());
 			if (
 				active.length >= MAX_ACTIVE_UPLOADS ||
-				active.reduce((sum, upload) => sum + upload.size, 0) + input.size > maxBytes
+				active.reduce((sum, upload) => sum + upload.size, 0) + record.size > maxBytes
 			)
 				throw new ResourceExhaustedError(
 					'Too many unfinished uploads; finish or cancel an upload first',
@@ -154,34 +205,6 @@ export class ResumableUploads {
 				head ? { onlyIfEtagMatches: head.etag } : { onlyIfNotExists: true },
 			);
 		});
-		try {
-			if (destination && input.size > 0 && this.bucket.multipart?.isolatedSessions) {
-				const { uploadId } = await this.bucket.multipart.create(
-					destination.key,
-					destination.options,
-				);
-				record.backend = { key: destination.key, id: uploadId, direct: true };
-			}
-			await this.bucket.put(this.key(record.id), JSON.stringify(record), { onlyIfNotExists: true });
-		} catch (error) {
-			if (record.backend) {
-				await this.bucket
-					.multipart!.abort(record.backend.key, record.backend.id)
-					.catch((cleanupError: unknown) => {
-						logOperationalError('upload_abort_failed', { upload_id: record.id }, cleanupError);
-					});
-			}
-			// A failed start never exposes its ID, even if storage committed the record.
-			await this.release(record.id).catch((cleanupError: unknown) => {
-				logOperationalError(
-					'upload_admission_release_failed',
-					{ upload_id: record.id },
-					cleanupError,
-				);
-			});
-			throw error;
-		}
-		return uploadStatus(record);
 	}
 	private async load(id: string) {
 		const key = this.key(id);
@@ -202,7 +225,7 @@ export class ResumableUploads {
 	}
 	async putPart(id: string, number: number, bytes: Uint8Array, actor: UserId) {
 		const record = await this.get(id, actor);
-		const expected = Math.min(record.part_size, record.size - (number - 1) * record.part_size);
+		const expected = partSize(record, number);
 		if (
 			!Number.isSafeInteger(number) ||
 			number < 1 ||
@@ -211,7 +234,7 @@ export class ResumableUploads {
 		)
 			throw new BadRequestError('Upload part number or size does not match the upload');
 		if (record.status !== 'uploading') throw new ConflictError('Upload no longer accepts parts');
-		const sha256 = await partHash(bytes);
+		const sha256 = await sha256Hex(bytes);
 		if (record.backend?.direct) return this.putNativePart(id, number, bytes, sha256, actor);
 		const key = `${this.partsPrefix(id)}${number}`;
 		try {
@@ -221,7 +244,7 @@ export class ResumableUploads {
 			const existing = await this.bucket.get(key);
 			if (!existing || existing.size !== bytes.byteLength)
 				throw new ConflictError('Upload part already contains different bytes');
-			const hash = await partHash(await existing.bytes());
+			const hash = await sha256Hex(await existing.bytes());
 			if (hash !== sha256) throw new ConflictError('Upload part already contains different bytes');
 		}
 		return withCasRetry(this.bucket, async (writer) => {
@@ -278,20 +301,22 @@ export class ResumableUploads {
 			return uploadStatus(current);
 		});
 	}
-	async *chunks(record: UploadRecord): AsyncGenerator<Uint8Array> {
+	async *chunks(
+		record: UploadRecord,
+		assertMutable?: () => Promise<void>,
+	): AsyncGenerator<Uint8Array> {
 		for (const part of record.parts) {
 			if (!part.key) throw new ConflictError('Upload part has no staged bytes');
 			const object = await this.bucket.get(part.key);
 			if (!object) throw new ConflictError('Upload part is missing; upload the file again');
 			const bytes = await object.bytes();
-			const expected = Math.min(
-				record.part_size,
-				record.size - (part.number - 1) * record.part_size,
-			);
-			if (bytes.byteLength !== expected || (await partHash(bytes)) !== part.sha256)
+			const expected = partSize(record, part.number);
+			if (bytes.byteLength !== expected || (await sha256Hex(bytes)) !== part.sha256)
 				throw new ConflictError('Upload part is corrupt; upload the file again');
+			await assertMutable?.();
 			yield bytes;
 		}
+		await assertMutable?.();
 	}
 	async complete(
 		id: string,
@@ -365,57 +390,35 @@ export class ResumableUploads {
 				record.parts.map((part) => ({
 					partNumber: part.number,
 					etag: part.etag!,
-					size: Math.min(record.part_size, record.size - (part.number - 1) * record.part_size),
+					size: partSize(record, part.number),
 				})),
 			);
 		}
 		if (this.bucket.multipart && record.size > 0) {
-			const multipart = this.bucket.multipart;
-			const { uploadId } = await multipart.create(key, options);
-			try {
-				const current = await this.load(record.id);
-				if (current.record.status !== 'publishing' || current.record.expires_at <= Date.now())
-					throw new ConflictError('Upload publication expired or was cancelled');
-				await this.bucket.put(
-					this.key(record.id),
-					JSON.stringify({ ...current.record, backend: { key, id: uploadId } }),
-					{ onlyIfEtagMatches: current.head.etag },
-				);
-				const parts = [];
-				let partNumber = 0;
-				for await (const bytes of this.chunks(record)) {
-					await assertMutable();
-					parts.push(await multipart.putPart(key, uploadId, ++partNumber, bytes));
-				}
-				await assertMutable();
-				return await multipart.complete(key, uploadId, parts);
-			} catch (error) {
-				await multipart.abort(key, uploadId).catch(() => {});
-				throw error;
-			}
-		}
-		const chunks = this.chunks(record);
-		if (this.bucket.putStream)
-			return this.bucket.putStream(
+			return putMultipart(
+				this.bucket.multipart,
 				key,
-				(async function* () {
-					for await (const chunk of chunks) {
-						await assertMutable();
-						yield chunk;
-					}
-					await assertMutable();
-				})(),
-				record.size,
+				this.chunks(record, assertMutable),
 				options,
+				async (uploadId) => {
+					const current = await this.load(record.id);
+					if (current.record.status !== 'publishing' || current.record.expires_at <= Date.now())
+						throw new ConflictError('Upload publication expired or was cancelled');
+					await this.bucket.put(
+						this.key(record.id),
+						JSON.stringify({ ...current.record, backend: { key, id: uploadId } }),
+						{ onlyIfEtagMatches: current.head.etag },
+					);
+				},
 			);
-		if (record.size > 64 * 1024 * 1024)
-			throw new ResourceExhaustedError('This storage adapter supports uploads up to 64 MiB');
-		const bytes = new Uint8Array(record.size);
-		let offset = 0;
-		for await (const chunk of this.chunks(record)) {
-			bytes.set(chunk, offset);
-			offset += chunk.length;
 		}
+		if (this.bucket.putStream)
+			return transferFile(this.chunks(record, assertMutable), record.size, (source) =>
+				this.bucket.putStream!(key, source, record.size, options),
+			);
+		if (record.size > WORKSPACE_BUFFER_LIMIT)
+			throw new ResourceExhaustedError('This storage adapter supports uploads up to 64 MiB');
+		const bytes = await collectBytes(this.chunks(record), record.size);
 		await assertMutable();
 		return this.bucket.put(key, bytes, options);
 	}
@@ -428,6 +431,7 @@ export class ResumableUploads {
 			const head = await this.bucket.get(key);
 			if (!head) return;
 			const index = await readStored(UploadIndexSchema, head, key);
+			if (!index.uploads.some((upload) => upload.id === id)) return;
 			await writer.put(
 				key,
 				JSON.stringify({ uploads: index.uploads.filter((upload) => upload.id !== id) }),
@@ -457,9 +461,14 @@ export class ResumableUploads {
 		await this.release(id);
 	}
 	private async recordIds() {
-		return (await listAllObjects(this.bucket, this.prefix))
-			.map((object) => object.key.slice(this.prefix.length).replace(/\.json$/, ''))
-			.filter((id) => z.uuid().safeParse(id).success);
+		const ids: string[] = [];
+		for await (const page of this.recordPages()) {
+			for (const { key } of page.objects) {
+				const id = key.slice(this.prefix.length).replace(/\.json$/, '');
+				if (UploadIdSchema.safeParse(id).success) ids.push(id);
+			}
+		}
+		return ids;
 	}
 	async cancelAll() {
 		for (const id of await this.recordIds()) {

@@ -1,4 +1,6 @@
 import { MetadataTransferError } from '../errors';
+import { NotebookId, ProjectId } from '../ids';
+
 export const METADATA_MANIFEST_VERSION = 1;
 export const METADATA_BACKEND_KEY = '_system/metadata-backend.json';
 export type StoragePlacement = 'metadata' | 'artifact' | 'control';
@@ -9,8 +11,10 @@ export const MAINTENANCE_LOCK_KEY_PATTERN =
 const systemRecords = [
 	/^_system\/(catalog|public-app-admissions|host-retry-cleanup|idempotency-prune-cursor|preview-work|preview-cleanup-cursor|source-control-account-cleanup|snapshot-expiry-cursor|job-prune-cursor|notebook-gc-cursor|notebook-purge-cursor|project-purge-cursor)\.json$/,
 	MAINTENANCE_LOCK_KEY_PATTERN,
-	/^_system\/(migrations|notebook-moves|deep-links|snapshots|warm-pools|identities|tokens|cli-authorizations|cli-device-user-codes|oauth-clients|oauth-authorizations|oauth-rate-limits|host-retries|host-retry-expiry|idempotency|sandbox-diagnostics|preview-projects|preview-receipts)\/[^/]+\.json$/,
+	/^_system\/(migrations|notebook-moves|snapshots|warm-pools|identities|tokens|cli-authorizations|cli-device-user-codes|oauth-clients|oauth-authorizations|oauth-rate-limits|host-retries|host-retry-expiry|idempotency|sandbox-diagnostics|preview-projects|preview-receipts)\/[^/]+\.json$/,
 	/^_system\/(sessions|version-prune-cutoffs|apps|app-pools|public-app-pools|editors|job-runs|preview-automations|preview-active-projects|source-control-accounts)\/[^/]+\/[^/]+\.json$/,
+	// App link slugs can contain slashes.
+	/^_system\/deep-links\/.+\.json$/,
 	/^_system\/session-index\/users\/[^/]+\.json$/,
 	/^_system\/reconcile\/orphans\/[^/]+\.json$/,
 	/^_system\/dev\/[^/]+\.json$/,
@@ -28,7 +32,8 @@ const systemRecords = [
 const notebookRecords = [
 	/^(meta|preview-runtime|source|fs_snapshot|integration_sync_token|workspace_mutation_claim|thumbnail|deep-link-candidates|public-publication)\.json$/,
 	/^public-publications\/[^/]+\/manifest\.json$/,
-	/^(thumbnail-attempts|deep-links|job-index)\/[^/]+\.json$/,
+	/^(thumbnail-attempts|job-index)\/[^/]+\.json$/,
+	/^deep-links\/.+\.json$/,
 	/^versions\/[^/]+\/(version|workspace-manifest)\.json$/,
 	/^proposals\/[^/]+\/(proposal|publication)\.json$/,
 	/^jobs\/[^/]+\/job\.json$/,
@@ -39,6 +44,7 @@ const notebookRecords = [
 ];
 
 const notebookArtifacts = [
+	/^workspace_capture_index\.json$/,
 	/^agent-history\/[^/]+\.json$/,
 	/^README\.md$/,
 	/^workspace\/.+$/,
@@ -48,7 +54,7 @@ const notebookArtifacts = [
 	/^proposals\/[^/]+\/changes\/[^/]+$/,
 	/^versions\/[^/]+\/(notebook\.py|pyproject\.toml|workspace\.zip|notebook\.html|session\.json)$/,
 	/^versions\/[^/]+\/(workspace|git)\/.+$/,
-	/^versions\/[^/]+\/captures\/[^/]+\/(notebook\.html|session\.json)$/,
+	/^versions\/[^/]+\/captures\/[^/]+\/(notebook\.html|session\.json|page\.json)$/,
 	/^jobs\/[^/]+\/runs\/[^/]+\/(output\.html|logs\.txt)$/,
 ];
 
@@ -60,6 +66,11 @@ function uploadPlacement(key: string): StoragePlacement | undefined {
 
 export function classifyMetadataKey(key: string): StoragePlacement {
 	if (key === METADATA_BACKEND_KEY) return 'control';
+	// Embedded hosts can retain personal editor preferences across metadata migrations.
+	if (/^user-configs\/[A-Za-z0-9_-]{1,128}\/marimo\.toml$/.test(key)) return 'artifact';
+	// Host retention must survive deletion of the served project tree.
+	const retained = /^retained-source\/([^/]+)\/([^/]+)\/notebook\.py$/.exec(key);
+	if (retained && ProjectId.is(retained[1]) && NotebookId.is(retained[2])) return 'artifact';
 	// Storage adapters' conditional-write probes go straight to the raw bucket and can outlive a crash.
 	if (/^_system\/\.cas-probe(?:-[^/]+)?$/.test(key)) return 'artifact';
 	if (systemRecords.some((rule) => rule.test(key))) return 'metadata';

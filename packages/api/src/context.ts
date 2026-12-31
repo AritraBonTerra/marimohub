@@ -42,6 +42,7 @@ import type {
 	SandboxProvider,
 	SandboxUserHome,
 	SessionMode,
+	SessionRetirerDeps,
 	Seconds,
 	SourceControlRegistry,
 	ViewerMode,
@@ -211,7 +212,15 @@ export interface SandboxConfig {
 	 * of the working dir into `workspace/` on teardown and restores it next session.
 	 */
 	persistWorkspace: 'source' | 'workspace';
+	/** Retain editors on incomplete workspace capture during explicit stops, expiry and reclamation. */
+	requireWorkspaceOnStop?: boolean;
+	beforeEditorExpiry?: SessionRetirerDeps['beforeEditorExpiry'];
 	automaticThumbnails?: boolean;
+	/**
+	 * Serve a notebook's saved editor page while its sandbox starts, and capture that page
+	 * on save. Requires proxy exposure and a shared asset origin. Config: MARIMOHUB_INSTANT_NOTEBOOK_PREVIEW.
+	 */
+	instantNotebookPreview?: boolean;
 	thumbnailDeadline?: () => number | undefined;
 	/**
 	 * Session lifetime policy. Optional — absent (library/Workers wiring, tests)
@@ -482,6 +491,8 @@ export interface LoopHealthReport {
  * context (`c.get('deps')`) instead of instantiating adapters from `c.env`.
  */
 export interface ApiDeps {
+	/** Telemetry attribution for an embedding host's stop-and-relaunch workflow. */
+	isReplacementStop?(request: Request): boolean;
 	/** Optional host-selected identities, evaluated after create authorization. */
 	creationIds?: {
 		project?(actor: UserId): ProjectId | undefined;

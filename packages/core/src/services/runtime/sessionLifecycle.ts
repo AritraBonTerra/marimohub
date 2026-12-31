@@ -1,5 +1,6 @@
 import type { BackgroundWork } from '../../ports/backgroundWork';
 import type { Metrics } from '../../ports/metrics';
+import type { EditorPageCaptureConfig } from './editorPage';
 import { NotFoundError } from '../../errors';
 import { logOperationalError } from '../../operationalLog';
 import { appPoolReaders } from './AppPoolStore';
@@ -16,6 +17,7 @@ import { createSlidingWindowBudget } from '../../rateLimit';
 import type { Session } from '../../schema';
 import type { NotebookService } from '../content/NotebookService';
 import { SessionCaptureCoordinator } from './SessionCaptureCoordinator';
+import type { SessionRetirerDeps } from './SessionRetirer';
 import { isLivePersistingEditor, SessionRetirer } from './SessionRetirer';
 import {
 	isTerminal,
@@ -34,7 +36,7 @@ const SESSION_SWEEP_CONCURRENCY = 8;
 /** Cadence for informational connection counts; reap decisions always probe immediately. */
 const CONNECTION_COUNT_REFRESH_MS = Millis.minutes(5);
 
-export interface SessionLifecycleConfig {
+export interface SessionLifecycleConfig extends EditorPageCaptureConfig {
 	backgroundWork?: BackgroundWork;
 	metrics?: Metrics;
 	/** Reap after a stale heartbeat and no connections. */
@@ -46,6 +48,8 @@ export interface SessionLifecycleConfig {
 	/** Consult the kernel before a lifetime/idle teardown; off = reap on schedule. */
 	connectionAware: boolean;
 	persistWorkspace: 'source' | 'workspace';
+	requireWorkspaceOnStop?: boolean;
+	beforeEditorExpiry?: SessionRetirerDeps['beforeEditorExpiry'];
 	automaticThumbnails?: boolean;
 	thumbnailDeadline?: () => number | undefined;
 	workdir?: string;
@@ -97,6 +101,8 @@ export class SessionLifecycleService {
 			sessions,
 			persistWorkspace: cfg.persistWorkspace,
 			workdir: cfg.workdir,
+			captureEditorPages: cfg.captureEditorPages,
+			editorPageBridgeLauncher: cfg.editorPageBridgeLauncher,
 			backgroundWork: cfg.backgroundWork,
 			metrics: cfg.metrics,
 		});
@@ -109,8 +115,12 @@ export class SessionLifecycleService {
 			backgroundWork: cfg.backgroundWork,
 			metrics: cfg.metrics,
 			automaticThumbnails: cfg.automaticThumbnails,
+			captureEditorPages: cfg.captureEditorPages,
+			editorPageBridgeLauncher: cfg.editorPageBridgeLauncher,
 			thumbnailDeadline: cfg.thumbnailDeadline,
 			workdir: cfg.workdir,
+			requireWorkspaceOnStop: cfg.requireWorkspaceOnStop,
+			beforeEditorExpiry: cfg.beforeEditorExpiry,
 			probe,
 			connectionAware: cfg.connectionAware,
 		});
@@ -140,6 +150,15 @@ export class SessionLifecycleService {
 				);
 				this.cfg.metrics?.gauge(`sessions.stop.${outcome}_count`, matching.length);
 			}
+			let dirtyCount = 0;
+			let dirtyAge = 0;
+			for (const session of sessions) {
+				if (!session.save_dirty || session.sandbox_reclaimed_at) continue;
+				dirtyCount++;
+				dirtyAge = Math.max(dirtyAge, now - Date.parse(session.save_dirty.acknowledged_at));
+			}
+			this.cfg.metrics?.gauge('sessions.save.dirty_count', dirtyCount);
+			this.cfg.metrics?.gauge('sessions.save.dirty_age_ms', dirtyAge);
 		} catch {}
 
 		await this.sessions.reconcileSessionIndexes(sessions);
@@ -182,7 +201,7 @@ export class SessionLifecycleService {
 		await mapWithConcurrency(candidates, SESSION_SWEEP_CONCURRENCY, async (s) => {
 			try {
 				if (isPastAuthorizationDeadline(s, now)) {
-					const requested = await this.sessions.requestStop(s.project_id, s.session_id, {
+					const requested = await this.retirer.requestStop(s, {
 						trigger: 'security',
 						force: true,
 					});
@@ -305,14 +324,17 @@ export class SessionLifecycleService {
 						if (mayHaveEditors) {
 							// Slide the deadline; the user keeps editing. Falls through to the
 							// snapshot so long-lived sessions still hit the durability floor.
-							await this.sessions
-								.extendExpiry(
-									s.project_id,
-									s.session_id,
-									new Date(now + this.cfg.extensionMs).toISOString(),
-								)
-								.catch(() => {});
-							result.extended++;
+							const deadline = new Date(now + this.cfg.extensionMs).toISOString();
+							const updated = await this.sessions
+								.extendExpiry(s.project_id, s.session_id, deadline)
+								.catch((error: unknown) => {
+									logOperationalError(
+										'session.extension_failed',
+										{ session_id: s.session_id },
+										error,
+									);
+								});
+							if (updated?.expires_at === deadline) result.extended++;
 						} else if (!poolMember) {
 							// Pool retirement must CAS-fence admission before teardown.
 							if (await this.gracefulTeardown(s, true, thumbnailDeadlineAt, sandboxGone))
@@ -336,7 +358,10 @@ export class SessionLifecycleService {
 				const snapshotDue =
 					snapshotDueByCadence && (await this.sessions.ownsEditorClaim(s).catch(() => false));
 				if (snapshotDue && sandbox && !sandboxGone) {
-					const captured = await this.capture.capture(s, sandbox, { includeWorkspace: false });
+					const captured = await this.capture.capture(s, sandbox, {
+						includeWorkspace: false,
+						trigger: 'sweep',
+					});
 					if (captured.critical.status === 'durable') result.snapshotted++;
 					else if (captured.critical.status === 'not_required') {
 						await this.sessions.markSnapshotted(
@@ -371,7 +396,7 @@ export class SessionLifecycleService {
 		if (captureBeforeDestroy && sessionPersistsEdits(s)) {
 			// Confirmed absence has nothing left to save, so retained failures must not block cleanup.
 			if (sandboxGone && s.stop) {
-				const requested = await this.sessions.requestStop(s.project_id, s.session_id, {
+				const requested = await this.retirer.requestStop(s, {
 					trigger: 'reconcile',
 					key: crypto.randomUUID(),
 					previousId: s.stop.id,
@@ -391,7 +416,7 @@ export class SessionLifecycleService {
 			const count = consecutive === -1 ? failures.length : consecutive;
 			const backoff = Math.min(Millis.hours(1), Millis.minutes(1) * 2 ** Math.min(count, 6));
 			if (s.stop && Date.now() - Date.parse(s.stop.updated_at) < backoff) return false;
-			const requested = await this.sessions.requestStop(s.project_id, s.session_id, {
+			const requested = await this.retirer.requestStop(s, {
 				eligibility: s,
 				trigger: s.expires_at && Date.now() >= Date.parse(s.expires_at) ? 'lifetime' : 'idle',
 				...(s.stop ? { key: crypto.randomUUID(), previousId: s.stop.id } : {}),
@@ -402,7 +427,17 @@ export class SessionLifecycleService {
 			.beginTerminating(s.project_id, s.session_id, undefined, undefined, s)
 			.catch(() => null);
 		if (!claimed?.transitioned) return false;
-		await this.retirer.retire(s, { captureBeforeDestroy, thumbnailDeadlineAt });
+		await this.retirer.retire(s, {
+			captureBeforeDestroy,
+			thumbnailDeadlineAt,
+			reason: !captureBeforeDestroy
+				? 'security'
+				: sandboxGone
+					? 'provider_loss'
+					: s.expires_at && Date.now() >= Date.parse(s.expires_at)
+						? 'lifetime'
+						: 'idle',
+		});
 		return !!(await this.sessions.getSession(s.project_id, s.session_id)).sandbox_reclaimed_at;
 	}
 }

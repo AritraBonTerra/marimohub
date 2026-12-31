@@ -213,8 +213,8 @@ describe('startOtel', () => {
 		expect(register).not.toHaveBeenCalled();
 	});
 
-	it('starts logs-only and exports the otel_started record to the configured endpoint', async () => {
-		vi.stubEnv('OTEL_EXPORTER_OTLP_ENDPOINT', 'http://localhost:4318');
+	it('exports a logs-only startup record with only the endpoint origin', async () => {
+		vi.stubEnv('OTEL_EXPORTER_OTLP_ENDPOINT', 'http://localhost:4318/private/collector');
 		vi.stubEnv('OTEL_TRACES_EXPORTER', 'none');
 		vi.stubEnv('OTEL_METRICS_EXPORTER', 'none');
 		const register = vi.spyOn(NodeTracerProvider.prototype, 'register');
@@ -316,7 +316,7 @@ describe('startOtel', () => {
 		]);
 	});
 
-	it('exports the build version on metrics when tracing and log export are disabled', async () => {
+	it('preserves build metadata and timestamp gauges with only metrics enabled', async () => {
 		vi.stubEnv('OTEL_EXPORTER_OTLP_ENDPOINT', 'http://localhost:4318');
 		vi.stubEnv('OTEL_TRACES_EXPORTER', 'none');
 		vi.stubEnv('OTEL_LOGS_EXPORTER', 'none');
@@ -329,8 +329,14 @@ describe('startOtel', () => {
 		});
 		const handle = startOtel('1.2.3');
 		expect(handle).toMatchObject({ tracing: false, metrics: true, logs: false });
-		metricsApi.getMeter('test').createCounter('test.counter').add(1);
+		const name = 'sandbox.orphan_discovery_timestamp_seconds';
+		metricsApi.getMeter('test').createGauge(name).record(-1);
 		await handle?.shutdown();
+		const discovery = exported
+			.flatMap((batch) => batch.scopeMetrics)
+			.flatMap((scope) => scope.metrics)
+			.find((metric) => metric.descriptor.name === name);
+		expect(discovery?.dataPoints[0]?.value).toBe(-1);
 		expect(exported.map((batch) => batch.resource.attributes)).toContainEqual(
 			expect.objectContaining({
 				'service.version': '1.2.3',

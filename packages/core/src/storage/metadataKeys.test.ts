@@ -28,9 +28,11 @@ describe('metadata placement manifest', () => {
 
 	it.each([
 		'projects/p/notebooks/n/workspace/meta.json',
+		'projects/p/notebooks/n/workspace_capture_index.json',
 		'projects/p/notebooks/n/workspace-generations/01ARZ3NDEKTSV4RRFFQ69G5FAV/meta.json',
 		'projects/p/notebooks/n/versions/v/session.json',
 		'projects/p/notebooks/n/versions/v/captures/c/session.json',
+		'projects/p/notebooks/n/versions/v/captures/c/page.json',
 		'_system/working-branches/notebooks/p/n/saves/s/capture.json',
 		'projects/p/notebooks/n/proposals/p/changes/0',
 		'projects/p/object-uploads/u/parts/1',
@@ -54,6 +56,8 @@ describe('metadata placement manifest', () => {
 		'_system/retention-notebook_gc-lock.json',
 		'_system/retention-snapshot_expiry-lock.json',
 		'_system/retention-jobs-lock.json',
+		'_system/deep-links/reports/sales.json',
+		'projects/p/notebooks/n/deep-links/reports/sales.json',
 	])('keeps operational record %s in metadata', (key) => {
 		expect(classifyMetadataKey(key)).toBe('metadata');
 	});

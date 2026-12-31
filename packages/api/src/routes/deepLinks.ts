@@ -14,7 +14,7 @@ import {
 	TeardownIncompleteError,
 	ValidationError,
 } from '@marimo-hub/core';
-import type { NotebookId, ProjectId } from '@marimo-hub/core';
+import type { DeepLink, NotebookId, ProjectId } from '@marimo-hub/core';
 import type { Context } from 'hono';
 import type { HonoEnv } from '../context';
 import { describeError, logEvent } from '../log';
@@ -172,6 +172,43 @@ async function authorizePublish(
 	if (project.security_labels !== undefined || meta.security_labels !== undefined) {
 		throw new ConflictError('Notebooks or projects with security labels cannot be made public');
 	}
+}
+
+/**
+ * Labels applied after the authorization check can downgrade links before this grant exists.
+ * Reading them again after the grant is written means one side always sees the other.
+ */
+async function revokeIfLabeled(
+	c: Context<HonoEnv>,
+	pid: ProjectId,
+	nid: NotebookId,
+	link: DeepLink,
+): Promise<void> {
+	const deps = c.get('deps');
+	// Bypass the request memo, which still holds the records read before the grant.
+	const [project, meta] = await Promise.all([
+		deps.services.projects.getProject(pid, { consistency: 'validated' }),
+		deps.services.notebooks.getNotebookMeta(pid, nid, { consistency: 'validated' }),
+	]).catch(async (error: unknown) => {
+		// The access change is already saved, so sandboxes from before it must still stop.
+		await retirePublicApps(deps, pid, { nid, requestId: c.get('requestId') }).catch(() => {});
+		throw error;
+	});
+	if (project.security_labels === undefined && meta.security_labels === undefined) return;
+	await deps.services.deepLinks
+		.setAccess(
+			link.slug,
+			link.target,
+			link.registration_id,
+			{ mode: 'inherit', expected_grant_id: link.access.grant_id ?? null },
+			c.get('user').id,
+		)
+		.catch((error: unknown) => {
+			// The label change already downgraded or replaced this grant.
+			if (!(error instanceof ConflictError || error instanceof NotFoundError)) throw error;
+		});
+	await retirePublicApps(deps, pid, { nid, requestId: c.get('requestId') });
+	throw new ConflictError('Notebooks or projects with security labels cannot be made public');
 }
 
 const resolve = createRoute({
@@ -400,6 +437,7 @@ app.openapi(
 				},
 				user.id,
 			);
+			await revokeIfLabeled(c, pid, nid, link);
 			if (changed) {
 				await deps.services.events
 					.append({
@@ -570,16 +608,21 @@ app.openapi(
 			await readPublicAccess(deps, pid, nid);
 		}
 		// The service refuses a link that became public after this check.
-		const link = await deps.services.deepLinks.rename(
-			slug,
-			body.new_slug,
-			target,
-			body.registration_id,
-			{
+		const link = await deps.services.deepLinks
+			.rename(slug, body.new_slug, target, body.registration_id, {
 				actor: user.id,
 				allowPublic: wasPublic,
-			},
-		);
+			})
+			.catch(async (error: unknown) => {
+				// Sandboxes must not outlive a grant the failed rename released, but a rename refused
+				// before that must not interrupt visitors.
+				const current = await deps.services.deepLinks.resolve(slug).catch(() => null);
+				if (wasPublic && current?.registration_id !== existing.registration_id) {
+					await retirePublicApps(deps, pid, { nid, requestId: c.get('requestId') }).catch(() => {});
+				}
+				throw error;
+			});
+		if (link.access.mode === 'public') await revokeIfLabeled(c, pid, nid, link);
 		if (link.slug !== slug) {
 			await deps.services.events
 				.append({

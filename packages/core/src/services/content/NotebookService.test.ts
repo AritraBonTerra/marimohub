@@ -1,4 +1,5 @@
 import { ulid } from 'ulidx';
+import { loseNextPutResponse } from '../../testing/loseNextPutResponse';
 import { z } from 'zod';
 import { publicationArtifactKey } from './localPublication';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
@@ -450,6 +451,91 @@ describe('NotebookService', () => {
 			},
 		);
 
+		const concurrentId = NotebookId.parse('nb_concurrent');
+		async function concurrentCreates(winner: 'original' | 'retry') {
+			const nb = paths.project(projectId).notebook(concurrentId);
+			const input = { title: 'Concurrent', description: '', code: 'x = 1' };
+			const other = new NotebookService(bucket, new CatalogService(bucket));
+			const firstWrite = Promise.withResolvers<void>();
+			const bothWriting = Promise.withResolvers<void>();
+			const stored = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const put = bucket.put.bind(bucket);
+			let writes = 0;
+			vi.spyOn(bucket, 'put').mockImplementation(async (...args) => {
+				if (args[0] !== nb.meta || !args[2]?.onlyIfNotExists) return put(...args);
+				const attempt = ++writes === 1 ? 'original' : 'retry';
+				if (attempt === 'original') firstWrite.resolve();
+				else bothWriting.resolve();
+				await bothWriting.promise;
+				// Allow both writers to prepare files, then hold the winner after the write.
+				if (attempt !== winner) await stored.promise;
+				const result = await put(...args);
+				stored.resolve();
+				await release.promise;
+				return result;
+			});
+			const original = notebooks.createNotebook(projectId, input, ACTOR, concurrentId);
+			await firstWrite.promise;
+			const retry = other.createNotebook(projectId, input, ACTOR, concurrentId);
+			const [publisher, delayed] = winner === 'original' ? [retry, original] : [original, retry];
+			const workspaceCode = async (meta: NotebookMeta) => {
+				const code = nb.workspaceAt(meta.workspace_generation).workspaceFile('notebook.py');
+				return (await bucket.get(code))?.text();
+			};
+			return { publisher, delayed, release: release.resolve, workspaceCode };
+		}
+
+		it.each(['original', 'retry'] as const)(
+			'publishes the workspace when the %s wins metadata but stalls before appending',
+			async (winner) => {
+				const { publisher, delayed, release, workspaceCode } = await concurrentCreates(winner);
+				const meta = await publisher.finally(release);
+				await expect(delayed).rejects.toThrow(ConflictError);
+				expect(Boolean(meta.workspace_generation)).toBe(winner === 'retry');
+				expect((await catalog.getCurrentSnapshot()).projects[0].notebooks).toMatchObject([
+					{ id: meta.id },
+				]);
+				expect(await workspaceCode(meta)).toBe('x = 1');
+			},
+		);
+
+		it.each(['reread', 'append'])(
+			'preserves the workspace after a competing %s failure',
+			async (stage) => {
+				const error = new Error('interrupted');
+				if (stage === 'append')
+					vi.spyOn(catalog, 'appendNotebookEntry').mockRejectedValueOnce(error);
+				else {
+					const nb = paths.project(projectId).notebook(concurrentId);
+					const get = bucket.get.bind(bucket);
+					const fault = vi.spyOn(bucket, 'get').mockImplementation(async (key, options) => {
+						if (key === nb.meta && (await bucket.head(key))) {
+							fault.mockRestore();
+							throw error;
+						}
+						return get(key, options);
+					});
+				}
+				const { publisher, delayed, release, workspaceCode } = await concurrentCreates('retry');
+				await expect(publisher.finally(release)).rejects.toThrow('interrupted');
+				expect(await workspaceCode(await delayed)).toBe('x = 1');
+			},
+		);
+
+		it('prevents a delayed append from republishing a retired notebook', async () => {
+			const { publisher, delayed, release } = await concurrentCreates('original');
+			try {
+				const meta = await publisher;
+				await notebooks.deleteNotebook(projectId, meta.id, ACTOR);
+				expect((await notebooks.sweepDeletedNotebooks(0)).purged).toBe(1);
+			} finally {
+				release();
+			}
+			await expect(delayed).rejects.toThrow('retired');
+			expect((await catalog.getCurrentSnapshot()).projects[0].notebooks).toEqual([]);
+		});
+
 		it('keeps a delayed creator out of the workspace published by a retry', async () => {
 			const id = NotebookId.parse('nb_delayed');
 			const nb = paths.project(projectId).notebook(id);
@@ -580,6 +666,39 @@ describe('NotebookService', () => {
 			expect(await stored!.json().then(z.record(z.string(), z.unknown()).parse)).not.toHaveProperty(
 				'base_image',
 			);
+		});
+
+		it('keeps the notebook readable when the catalog commits but its response is lost', async () => {
+			const lost = loseNextPutResponse(bucket, paths.catalog);
+
+			try {
+				await notebooks.createNotebook(
+					projectId,
+					{ title: 'New', description: '', code: 'x = 1' },
+					ACTOR,
+				);
+			} catch (error) {
+				expect(error).toBe(lost);
+			}
+			const [entry] = await notebooks.listNotebooks(projectId);
+			await expect(notebooks.getNotebookContent(projectId, entry.id)).resolves.toBe('x = 1');
+		});
+
+		it('rejects publication when the project is deleted while notebook files are staged', async () => {
+			const append = catalog.appendNotebookEntry.bind(catalog);
+			vi.spyOn(catalog, 'appendNotebookEntry').mockImplementationOnce(async (...args) => {
+				await projects.deleteProject(projectId, ACTOR);
+				return append(...args);
+			});
+
+			await expect(
+				notebooks.createNotebook(
+					projectId,
+					{ title: 'New', description: '', code: 'x = 1' },
+					ACTOR,
+				),
+			).rejects.toThrow(NotFoundError);
+			expect(await notebooks.listNotebooks(projectId)).toEqual([]);
 		});
 
 		it('rolls back content blobs when the catalog write fails', async () => {
@@ -1016,7 +1135,136 @@ describe('NotebookService', () => {
 		});
 	});
 
+	it.each([
+		['data', 'data/nested/file'],
+		['data/nested/file', 'data'],
+		['notebook.py/data'],
+		['pyproject.toml/data'],
+		['assets'],
+	])('rejects file/directory conflicts before claiming an ID for %s', async (...pathsToStream) => {
+		const id = createNotebookId();
+		const open = vi.fn(async function* () {
+			yield new Uint8Array(1);
+		});
+		await expect(
+			notebooks.createNotebook(
+				projectId,
+				{
+					title: 'Conflict',
+					description: '',
+					code: '',
+					workspaceFiles: [{ path: 'assets/icon', bytes: new Uint8Array(1) }],
+					workspaceStreams: pathsToStream.map((path) => ({ path, size: 1, open })),
+				},
+				ACTOR,
+				id,
+			),
+		).rejects.toThrow('File conflicts with directory');
+		expect(open).not.toHaveBeenCalled();
+		expect(await bucket.head(paths.project(projectId).notebook(id).source)).toBeNull();
+	});
+
+	it('rejects oversized source overlays even when large data streams are enabled', async () => {
+		const service = new NotebookService(
+			bucket,
+			catalog,
+			undefined,
+			sessions,
+			undefined,
+			undefined,
+			{
+				maxFiles: 10,
+				maxTotalBytes: 1024 ** 3,
+				maxFileBytes: 1024 ** 3,
+			},
+		);
+		const id = createNotebookId();
+		const open = vi.fn(async function* () {
+			yield new Uint8Array(1);
+		});
+		await expect(
+			service.createNotebook(
+				projectId,
+				{
+					title: 'Large',
+					description: '',
+					code: '',
+					deps: 'é'.repeat(32 * 1024 ** 2 + 1),
+					workspaceStreams: [{ path: 'data', size: 1, open }],
+				},
+				ACTOR,
+				id,
+			),
+		).rejects.toThrow('Source files may not exceed 64 MiB');
+		expect(open).not.toHaveBeenCalled();
+		expect(await bucket.head(paths.project(projectId).notebook(id).source)).toBeNull();
+	});
+
+	it('recovers a streamed create only with matching content, independent of chunk boundaries', async () => {
+		const id = createNotebookId();
+		let reads = 0;
+		const input = {
+			title: 'Stream',
+			description: '',
+			code: '',
+			workspaceStreams: [
+				{
+					path: 'data.bin',
+					size: 2,
+					async *open() {
+						if (++reads === 2) yield new Uint8Array([2, 1]);
+						else if (reads === 1) {
+							yield new Uint8Array([1]);
+							yield new Uint8Array([2]);
+						} else yield new Uint8Array([1, 2]);
+					},
+				},
+			],
+		};
+		await expect(notebooks.createNotebook(projectId, input, ACTOR, id)).rejects.toThrow(
+			'changed during creation',
+		);
+		expect(await notebooks.listNotebooks(projectId)).toHaveLength(0);
+		await expect(
+			notebooks.createNotebook(projectId, { ...input, title: 'different' }, ACTOR, id),
+		).rejects.toThrow(ConflictError);
+		await notebooks.createNotebook(projectId, input, ACTOR, id);
+		expect((await notebooks.workspace.read(projectId, id, 'data.bin')).bytes).toEqual(
+			new Uint8Array([1, 2]),
+		);
+	});
+
 	describe('listWorkspaceFiles', () => {
+		it('rejects oversized listings before fetching the next page or reading files', async () => {
+			const created = await notebooks.createNotebook(
+				projectId,
+				{ title: 'NB', description: 'D', code: 'print(1)' },
+				ACTOR,
+			);
+			const nb = paths.project(projectId).notebook(created.id);
+			const key = nb.workspaceFile('data.bin');
+			await bucket.put(key, 'x');
+			const list = bucket.list.bind(bucket);
+			const pages = vi.spyOn(bucket, 'list').mockImplementation(async (options) => {
+				const page = await list(options);
+				if (options?.prefix !== nb.workspacePrefix) return page;
+				return {
+					...page,
+					objects: page.objects.map((item) => ({ ...item, size: Number.MAX_SAFE_INTEGER })),
+					truncated: !options.cursor,
+					cursor: options.cursor ? undefined : 'next',
+				};
+			});
+			const get = vi.spyOn(bucket, 'get');
+			await expect(notebooks.listWorkspaceFiles(projectId, created.id)).rejects.toThrow(
+				'too large to buffer',
+			);
+			expect(
+				pages.mock.calls.filter(([options]) => options?.prefix === nb.workspacePrefix),
+			).toHaveLength(1);
+			expect(get.mock.calls.some(([path]) => path === key)).toBe(false);
+		});
+
 		it('returns every workspace file with a path relative to the workspace root', async () => {
 			const created = await notebooks.createNotebook(
 				projectId,
@@ -3449,6 +3697,44 @@ describe('NotebookService', () => {
 	});
 
 	describe('hardDeleteNotebook', () => {
+		it.each(['partial delete', 'late write'])(
+			'keeps the tombstone after a %s and finishes on retry',
+			async (failure) => {
+				const notebook = await notebooks.createNotebook(
+					projectId,
+					{ title: 'Doomed', description: '', code: 'code' },
+					ACTOR,
+				);
+				const nb = paths.project(projectId).notebook(notebook.id);
+				const neighbor = `${nb.base}-neighbor/workspace/file`;
+				await bucket.put(neighbor, 'keep');
+				await bucket.put(nb.fsSnapshot, 'snapshot locator');
+				await notebooks.deleteNotebook(projectId, notebook.id, ACTOR);
+				const remove = bucket.delete.bind(bucket);
+				const deletion = vi.spyOn(bucket, 'delete').mockImplementation(async (keys) => {
+					if (!Array.isArray(keys) || !keys.includes(nb.source)) return remove(keys);
+					if (failure === 'partial delete') {
+						await remove(keys.filter((key) => key !== nb.source));
+						throw new Error('partial delete');
+					}
+					await remove(keys);
+					await bucket.put(nb.workspaceFile('late'), 'data');
+				});
+
+				const purge = () => notebooks.hardDeleteNotebook(projectId, notebook.id);
+				await expect(purge()).rejects.toThrow(
+					failure === 'partial delete' ? 'partial delete' : 'Subtree changed',
+				);
+				deletion.mockRestore();
+				expect(await bucket.head(nb.fsSnapshot)).not.toBeNull();
+				expect(await (await bucket.get(nb.meta))?.json()).toMatchObject({ status: 'deleted' });
+				await purge();
+				await purge();
+				expect(await listAllKeys(bucket, `${nb.base}/`)).toEqual([]);
+				expect(await (await bucket.get(neighbor))?.text()).toBe('keep');
+			},
+		);
+
 		it('refuses to hard-delete a live (non-deleted) notebook and leaves its files intact', async () => {
 			const created = await notebooks.createNotebook(
 				projectId,
@@ -3643,6 +3929,24 @@ describe('NotebookService', () => {
 			expect(active).toBe(0);
 		});
 
+		it('reports the rotation position after advancing and wrapping', async () => {
+			const { ids } = await gcFixture(3);
+			const metrics = { increment: vi.fn(), gauge: vi.fn() };
+			const service = new NotebookService(bucket, catalog, metrics);
+			for (const [index, position] of [
+				[0, 2],
+				[2, 1],
+			]) {
+				await bucket.put(
+					'_system/notebook-gc-cursor.json',
+					JSON.stringify({ after: `${projectId}/${ids[index]}` }),
+				);
+				metrics.gauge.mockClear();
+				await service.sweepDeletedNotebooks();
+				expect(metrics.gauge).toHaveBeenCalledWith('notebook_gc.rotation.position', position);
+			}
+		});
+
 		it('revisits the completed batch after a failed cursor checkpoint and restart', async () => {
 			const { ids, uploads, thumbnails } = await gcFixture();
 			const key = '_system/notebook-gc-cursor.json';
@@ -3829,6 +4133,23 @@ describe('NotebookService', () => {
 			expect(
 				(await catalog.getCurrentSnapshot()).projects[0].notebooks.map((notebook) => notebook.id),
 			).toEqual([ids[1]]);
+		});
+
+		it('purges a soft-deleted notebook even if the delete failed to update the catalog', async () => {
+			const notebook = await notebooks.createNotebook(
+				projectId,
+				{ title: 'Doomed', description: '', code: 'v1' },
+				ACTOR,
+			);
+			vi.spyOn(catalog, 'updateNotebookEntry').mockRejectedValueOnce(new Error('catalog offline'));
+			await expect(notebooks.deleteNotebook(projectId, notebook.id, ACTOR)).rejects.toThrow(
+				'catalog offline',
+			);
+			expect((await notebooks.getNotebookMeta(projectId, notebook.id)).status).toBe('deleted');
+
+			const restarted = new NotebookService(bucket, catalog);
+			expect((await restarted.sweepDeletedNotebooks(0)).purged).toBe(1);
+			expect(await restarted.listNotebooks(projectId)).toEqual([]);
 		});
 
 		it('purges only soft-deleted notebooks past the grace period', async () => {

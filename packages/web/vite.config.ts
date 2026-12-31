@@ -72,11 +72,17 @@ export default defineConfig({
 				target: apiTarget,
 				changeOrigin: false,
 			},
-			'/api': {
-				target: apiTarget,
-				// Rewriting Host would make it differ from Origin and trip the CSRF guard.
-				changeOrigin: false,
-			},
+			...Object.fromEntries(
+				['/api', '/proxy', '/surface-proxy'].map((prefix) => [
+					prefix,
+					{
+						target: apiTarget,
+						// Rewriting Host would make it differ from Origin and trip the CSRF guard.
+						changeOrigin: false,
+						ws: true,
+					},
+				]),
+			),
 		},
 	},
 	build: {
@@ -85,6 +91,12 @@ export default defineConfig({
 			output: {
 				codeSplitting: {
 					groups: [
+						// Keep shared route helpers together without pulling page-specific code into startup.
+						{
+							name: 'shared',
+							test: /packages\/web\/src\/(?:api|hooks|lib|context)\//,
+							minShareCount: 3,
+						},
 						{
 							name: 'icons',
 							test: /node_modules\/lucide-react\//,

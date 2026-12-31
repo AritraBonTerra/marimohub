@@ -597,6 +597,8 @@ export const NotebookMetaSchema = z.object({
 	 * notebook inherits the project labels unchanged.
 	 */
 	security_labels: ResourceSecurityLabelsSchema.optional(),
+	/** Binds the detail ETag to the README, which lives in a separate object. */
+	readme_sha256: z.string().optional(),
 	/** Set while a cross-project move is in progress; the notebook is unreadable until cleared. */
 	move_id: z.string().optional(),
 	/** Selects the local workspace copied by the move that published this notebook. */
@@ -605,13 +607,25 @@ export const NotebookMetaSchema = z.object({
 
 export type NotebookMeta = z.infer<typeof NotebookMetaSchema>;
 
+export interface NotebookCreateFields {
+	title: string;
+	description: string;
+	tags?: string[];
+	readme?: string;
+	runtime?: Runtime;
+	base_image?: string;
+	app_base_image?: string;
+	compute_profile?: string;
+	app_compute_profile?: string;
+}
+
 export const PreviewRuntimeMetaSchema = NotebookMetaSchema.extend({
 	preview: NotebookMetaSchema.shape.preview.unwrap(),
 });
 
 export type PublicNotebookMeta = Omit<
 	NotebookMeta,
-	'schema_version' | 'preview' | 'move_id' | 'workspace_generation'
+	'schema_version' | 'preview' | 'move_id' | 'workspace_generation' | 'readme_sha256'
 >;
 export function toPublicNotebookMeta(meta: NotebookMeta): PublicNotebookMeta {
 	const {
@@ -619,6 +633,7 @@ export function toPublicNotebookMeta(meta: NotebookMeta): PublicNotebookMeta {
 		preview: _preview,
 		move_id: _move_id,
 		workspace_generation: _workspace_generation,
+		readme_sha256: _readme_sha256,
 		...rest
 	} = meta;
 	return rest;
@@ -640,8 +655,15 @@ export const PublicationArtifactSchema = z.object({
 export const LocalPublicationVersionSchema = z.object({
 	version_id: VersionIdSchema,
 	content_updated_at: utcTimestamp().optional(),
+	// The initial source or first seed of an empty notebook, before its first capture.
+	starter_sha256: z
+		.string()
+		.regex(/^[a-f0-9]{64}$/)
+		.optional(),
 	html_snapshot: PublicationArtifactSchema.optional(),
 	session_snapshot: PublicationArtifactSchema.optional(),
+	// The marimo editor page for this source, served while a sandbox starts.
+	page_snapshot: PublicationArtifactSchema.optional(),
 });
 
 export const LocalPublicationSchema = z.object({
@@ -904,6 +926,9 @@ export const IntegrationRecordSchema = z.looseObject({
 	kind: z.string(),
 	/** Instance name used to derive rendered paths and environment variables. */
 	name: z.string(),
+	/** The previous name remains reserved until this rename commits or rolls back. */
+	rename_from: z.string().optional(),
+	rename_token: z.string().optional(),
 	/** Disabled integrations are omitted from session rendering. */
 	enabled: z.boolean(),
 	current_version: z.number().int().positive(),
@@ -996,6 +1021,7 @@ export const SessionStopAttemptSchema = z.object({
 	previous_id: z.uuid().optional(),
 	trigger: z.enum(['interactive', 'idle', 'lifetime', 'reconcile', 'takeover', 'security']),
 	force: z.boolean(),
+	require_workspace: z.literal(true).optional(),
 	requested_at: utcTimestamp(),
 	finalized_at: utcTimestamp().optional(),
 	eligible_heartbeat: utcTimestamp().optional(),
@@ -1094,6 +1120,8 @@ export const SessionSchema = z.looseObject({
 	project_id: ProjectIdSchema,
 	user_id: UserIdSchema,
 	initiator_id: UserIdSchema.optional(),
+	/** Host-owned, persistent workspace without personal or project credentials. */
+	isolated_editor: z.literal(true).optional(),
 	status: z.enum(SESSION_STATUSES),
 	started_at: utcTimestamp(),
 	last_heartbeat: utcTimestamp(),

@@ -35,7 +35,12 @@ import type { MemoryBucket } from '@marimo-hub/core/testing';
 import { createApi } from './createApi';
 import { createInitializedBucket, makeTestDeps } from './testing';
 import { mcpTokenBindings } from './testing/mcp';
-import { authorizeProxyRequest, forwardHttp, sandboxProxyMiddleware } from './sandboxProxy';
+import {
+	authorizeProxyRequest,
+	authorizeProxyUpgrade,
+	forwardHttp,
+	sandboxProxyMiddleware,
+} from './sandboxProxy';
 
 const SECRET = 'a-test-signing-secret-at-least-32-bytes-long!!';
 const STRANGER = uid('user_stranger');
@@ -126,6 +131,25 @@ describe('authorizeProxyRequest', () => {
 			recorded.calls.get.filter((key) => key === paths.session(pid, sessionId)).length;
 		return { d, recorded, sessionReads };
 	}
+
+	it('releases a disconnected HTTP request while the initial session read is stalled', async () => {
+		const d = deps(ACTOR);
+		const app = createApi(d);
+		const started = Promise.withResolvers<void>();
+		const read = vi.spyOn(d.services.sessions, 'getSession').mockImplementation(() => {
+			started.resolve();
+			return new Promise<never>(() => {});
+		});
+		const controller = new AbortController();
+		const pending = app.request(`/proxy/${token}/`, { signal: controller.signal });
+		await Promise.race([started.promise, pending]);
+		expect(read).toHaveBeenCalledOnce();
+		controller.abort();
+		const nextTurn = new Promise<string>((resolve) => {
+			setImmediate(() => resolve('still waiting for getSession'));
+		});
+		await expect(Promise.race([pending, nextTurn])).resolves.toMatchObject({ status: 400 });
+	});
 
 	it('starts a cold session read while the suspension check is pending', async () => {
 		const { d, sessionReads } = recordedDeps();
@@ -267,10 +291,16 @@ describe('authorizeProxyRequest', () => {
 			try {
 				await authorizeProxyRequest(proxyRequest(), d);
 				clock.mockReturnValue(now + 999);
-				await authorizeProxyRequest(proxyRequest(), d);
+				expect(await authorizeProxyUpgrade(proxyRequest(), d)).toMatchObject({
+					kind: 'forward',
+					authorizationDeadline: now + 1000,
+				});
 				expect(sessionReads()).toBe(1);
 				clock.mockReturnValue(now + 1000);
-				await authorizeProxyRequest(proxyRequest(), d);
+				expect(await authorizeProxyRequest(proxyRequest(), d)).toMatchObject({
+					kind: 'reject',
+					status: 401,
+				});
 				expect(sessionReads()).toBe(2);
 			} finally {
 				clock.mockRestore();

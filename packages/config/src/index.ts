@@ -83,6 +83,7 @@ import {
 	oidcLoginPolicyTimeoutSeconds,
 	projectCreationRestricted,
 } from './auth';
+import { resolveSecretFiles } from './secretFiles';
 import { buildConfigSummary } from './configSummary';
 import { computeBackend, makeCompute, resolveSandboxImages } from './compute';
 import {
@@ -380,6 +381,34 @@ const DEFAULT_JOBS_MAX_TIMEOUT_S = 14_400;
 const DEFAULT_JOBS_RUN_RETENTION_DAYS = 30;
 const DEFAULT_JOBS_CATCHUP_WINDOW_S = 600;
 
+function parseInstantNotebookPreview(
+	env: Env,
+	exposure: string,
+	assetUrl: string | undefined,
+	hostServesRootEditorPage = false,
+): boolean {
+	if (!parseBool(env, 'MARIMOHUB_INSTANT_NOTEBOOK_PREVIEW', false)) return false;
+	// The saved page is served from the proxy route and must load its frontend
+	// before any sandbox exists.
+	if (exposure !== 'proxy' && !hostServesRootEditorPage)
+		throw new ConfigError(
+			'MARIMOHUB_INSTANT_NOTEBOOK_PREVIEW=true requires MARIMOHUB_SANDBOX_EXPOSURE=proxy',
+			{
+				variable: 'MARIMOHUB_INSTANT_NOTEBOOK_PREVIEW',
+				docs: 'docs/configuration.md',
+			},
+		);
+	if (!assetUrl)
+		throw new ConfigError(
+			'MARIMOHUB_INSTANT_NOTEBOOK_PREVIEW=true requires MARIMOHUB_COMPUTE_ASSET_URL',
+			{
+				variable: 'MARIMOHUB_COMPUTE_ASSET_URL',
+				docs: 'docs/marimo-assets.md',
+			},
+		);
+	return true;
+}
+
 function parseLiveRuns(env: Env): JobsConfig['liveRuns'] {
 	if (!parseOnOff(env, 'MARIMOHUB_JOBS_LIVE_RUNS', { fallback: false, docs: 'docs/jobs.md' })) {
 		return undefined;
@@ -670,6 +699,8 @@ function parseSandboxExposure(env: Env): SandboxExposure {
 }
 
 export interface CreateFromEnvOptions {
+	/** The embedding host authenticates and serves saved pages on isolated sandbox origins. */
+	hostServesRootEditorPage?: boolean;
 	metadataFactory?: MetadataFactory;
 	decorateBucket?: (bucket: Bucket) => Bucket;
 	backgroundWork?: BackgroundWork;
@@ -680,6 +711,14 @@ export interface CreateFromEnvOptions {
 
 export function createFromEnv(
 	env: Env = process.env,
+	metrics?: Metrics,
+	options?: CreateFromEnvOptions,
+): ApiDeps {
+	return createFromResolvedEnv(resolveSecretFiles(env), metrics, options);
+}
+
+function createFromResolvedEnv(
+	env: Env,
 	metrics?: Metrics,
 	options?: CreateFromEnvOptions,
 ): ApiDeps {
@@ -922,6 +961,12 @@ export function createFromEnv(
 			appBaseUrl: env.MARIMOHUB_APP_BASE_URL,
 			persistWorkspace: parsePersistWorkspace(env),
 			automaticThumbnails: parseBool(env, 'MARIMOHUB_AUTOMATIC_THUMBNAILS', true),
+			instantNotebookPreview: parseInstantNotebookPreview(
+				env,
+				exposure.mode,
+				resolveMarimoAssetUrl(env),
+				options?.hostServesRootEditorPage,
+			),
 			sessionLifetime,
 			images: sandboxImages,
 			resources: computeResources,
@@ -1026,6 +1071,7 @@ export async function createFromEnvAsync(
 	metrics?: Metrics,
 	options?: CreateFromEnvOptions,
 ): Promise<ApiDeps> {
-	const libraries = await loadAdapterLibraries(env);
-	return createFromEnv(env, metrics, { ...options, libraries });
+	const resolved = resolveSecretFiles(env);
+	const libraries = await loadAdapterLibraries(resolved);
+	return createFromResolvedEnv(resolved, metrics, { ...options, libraries });
 }

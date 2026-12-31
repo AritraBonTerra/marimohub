@@ -1,8 +1,15 @@
+import { compareAfter, takeOrdered } from '../../internal/selection';
 import { z } from 'zod';
 import type { Bucket } from '../../ports/bucket';
 import { logOperationalError } from '../../operationalLog';
 import { parseStored, readStoredJson } from '../../schema';
 import { putIfMatch } from './cas';
+
+export function retentionCutoff(retentionMs: number): number {
+	if (!Number.isFinite(retentionMs) || retentionMs < 0)
+		throw new RangeError('Retention must be finite and nonnegative');
+	return Date.now() - retentionMs;
+}
 
 export const CursorSchema = z.object({
 	after: z.string().max(1024),
@@ -65,14 +72,14 @@ export async function writeRetentionCursor(
 }
 
 export function retentionBatch<T extends { key: string }>(
-	items: T[],
+	items: Iterable<T>,
 	after: string,
 	limit: number,
 ): T[] {
-	const ordered = items.toSorted((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
-	const start = Math.max(
-		0,
-		ordered.findIndex((item) => item.key > after),
-	);
-	return ordered.slice(start, start + limit);
+	const batch = takeOrdered(items, limit, (a, b) => compareAfter(a.key, b.key, after));
+	// A short final batch ends this pass. Restart only when nothing follows the cursor.
+	if (batch.length > 0 && batch[0].key > after) {
+		while (batch.at(-1)!.key <= after) batch.pop();
+	}
+	return batch;
 }

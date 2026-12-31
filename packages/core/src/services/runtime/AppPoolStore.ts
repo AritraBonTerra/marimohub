@@ -7,7 +7,7 @@ import type { SessionId } from '../../ids';
 import { BUCKET_SCAN_CONCURRENCY } from '../../constants';
 import { mapWithConcurrency } from '../../concurrency';
 import { readForInspection } from './inspection';
-import { listAllObjects } from '../catalog/storage';
+import { iterateBucketPages } from '../catalog/storage';
 import type { Bucket, BucketObject } from '../../ports/bucket';
 import { noopMetrics } from '../../ports/metrics';
 import type { Metrics } from '../../ports/metrics';
@@ -192,7 +192,16 @@ export class AppPoolStore {
 	async inspectAll() {
 		const prefix =
 			this.namespace === 'authenticated' ? paths.appPoolsPrefix : paths.publicAppPoolsPrefix;
-		return this.inspectObjects(prefix, await listAllObjects(this.bucket, prefix));
+		const scan: Awaited<ReturnType<typeof this.inspectObjects>> = {
+			entries: [],
+			incomplete: false,
+		};
+		for await (const page of iterateBucketPages(this.bucket, { prefix })) {
+			const inspected = await this.inspectObjects(prefix, page.objects);
+			for (const entry of inspected.entries) scan.entries.push(entry);
+			scan.incomplete ||= inspected.incomplete;
+		}
+		return scan;
 	}
 
 	private async inspectObjects(prefix: string, objects: BucketObject[]) {

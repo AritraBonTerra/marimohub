@@ -1,5 +1,7 @@
+import { observeRejection } from './async';
 import { errorFromAbortReason } from './internal/abort';
 import { assertPositiveInteger } from './internal/validation';
+import { runWorkers } from './internal/workers';
 
 /**
  * Counting semaphore that gates async work to at most `permits` in-flight
@@ -74,25 +76,62 @@ export class Semaphore {
 	}
 }
 
-/**
- * Map over `items` with bounded parallelism. Preserves input order in the
- * result. Rejects as soon as the first task rejects (like `Promise.all`);
- * already-started tasks keep running to completion in the background but
- * their results are dropped.
- */
+export interface ConcurrencyOptions {
+	/** Cancellation stops queued work. Active tasks must observe the signal themselves. */
+	signal?: AbortSignal;
+	/** Finish every item before rejecting with the first error in input order. */
+	drainOnError?: boolean;
+}
+
+/** Preserve input order. By default a failed task rejects immediately while the rest continue. */
 // oxlint-disable-next-line marimo/prefer-object-params -- map-style helper, mirrors Array.prototype.map
 export function mapWithConcurrency<T, R>(
 	items: readonly T[],
 	concurrency: number,
 	fn: (item: T, index: number) => Promise<R>,
+	options?: ConcurrencyOptions,
 ): Promise<R[]> {
-	// Validate concurrency before the empty-input fast path so misconfiguration
-	// is never silently accepted.
-	const sem = new Semaphore(concurrency);
-	if (items.length === 0) {
-		return Promise.resolve([]);
+	return runWorkers({
+		items,
+		concurrency,
+		run: fn,
+		signal: options?.signal,
+		onError: options?.drainOnError ? 'drain' : 'reject',
+		collect: true,
+	});
+}
+
+/** Same admission and failure semantics as mapWithConcurrency, without retaining callback results. */
+// oxlint-disable-next-line marimo/prefer-object-params -- mirrors mapWithConcurrency
+export function forEachWithConcurrency<T>(
+	items: readonly T[],
+	concurrency: number,
+	run: (item: T, index: number) => Promise<unknown>,
+	options?: ConcurrencyOptions,
+): Promise<void> {
+	return runWorkers({
+		items,
+		concurrency,
+		run,
+		signal: options?.signal,
+		onError: options?.drainOnError ? 'drain' : 'reject',
+	});
+}
+
+/** Overlap one read with processing the current item. Only for read-only, independent pages. */
+export async function* prefetchOne<T>(source: AsyncIterable<T>): AsyncGenerator<T> {
+	const iterator = source[Symbol.asyncIterator]();
+	try {
+		let current = await iterator.next();
+		while (!current.done) {
+			const pending = iterator.next();
+			observeRejection(pending);
+			yield current.value;
+			current = await pending;
+		}
+	} finally {
+		await iterator.return?.();
 	}
-	return Promise.all(items.map((item, index) => sem.run(() => fn(item, index))));
 }
 
 /**

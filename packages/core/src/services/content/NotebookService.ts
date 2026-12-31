@@ -8,7 +8,9 @@ import {
 	prepareLocalPublication,
 	publishLocalSource,
 	publishedVersion,
+	currentPublication,
 	publicationArtifactKey,
+	publicationArtifactKeys,
 } from './localPublication';
 import type { LocalPublicationToken } from './localPublication';
 import {
@@ -23,10 +25,15 @@ import { sha256Hex } from '../../internal/sha256';
 import { deferOrAwait } from '../../ports/backgroundWork';
 import type { BackgroundWork } from '../../ports/backgroundWork';
 import { copyMoveObject, copyMovePrefix, moveJson } from './moveObjects';
-import { assertNotMoving, readNotebookMove } from './notebookMoveRecord';
+import { assertNotMoving, removeCompletedNotebookMove } from './notebookMoveRecord';
+import { fileParts, putStreamFile, readWorkspaceBytes } from './streamFile';
 import { ResumableUploads } from './ResumableUploads';
 import type { WorkspaceLimits } from '../../integrations/remoteWorkspace';
-import { resolveNotebookWorkspace } from '../../integrations/workspaceFiles';
+import {
+	assertNoFileDirectoryConflicts,
+	assertSourceBufferLimit,
+	resolveNotebookWorkspace,
+} from '../../integrations/workspaceFiles';
 import { MetadataCache } from './metadataCache';
 import type { ReadConsistency } from './metadataCache';
 import { NotebookImportService } from './NotebookImportService';
@@ -46,15 +53,18 @@ import {
 import type { GitProviderHosts } from '../../integrations/gitRepo';
 import { ThumbnailService } from './ThumbnailService';
 import type { Bucket } from '../../ports/bucket';
-import { mapWithConcurrency } from '../../concurrency';
+import { forEachWithConcurrency, mapWithConcurrency } from '../../concurrency';
 import {
 	BUCKET_SCAN_CONCURRENCY,
+	MAX_WORKSPACE_BYTES,
 	BUCKET_WRITE_CONCURRENCY,
 	NOTEBOOK_META_CACHE_MAX_ENTRIES,
 } from '../../constants';
 import { Millis } from '../../duration';
 import {
 	assertVersionMatch,
+	ResourceExhaustedError,
+	BadRequestError,
 	ConflictError,
 	HtmlSnapshotsDisabledError,
 	NotFoundError,
@@ -63,6 +73,8 @@ import {
 import { createNotebookId, createVersionId, NotebookId, SYSTEM_ACTOR, VersionId } from '../../ids';
 import {
 	isWorkspaceDirectoryMarkerPath,
+	WORKSPACE_BUFFER_LIMIT,
+	normalizeWorkspaceFilePath,
 	localEntryNotebook,
 	hiddenWorkspaceSnapshot,
 	remoteWorkspaceEntry,
@@ -95,6 +107,7 @@ import type { ResourceSecurityLabels } from '../../securityLabels';
 import type {
 	Session,
 	FsSnapshot,
+	NotebookCreateFields,
 	NotebookMeta,
 	PublicNotebookEntry,
 	Snapshot,
@@ -109,13 +122,19 @@ import { projectsById } from '../catalog/snapshotCache';
 import { mutateObject, mutateObjectWithOutcome } from '../catalog/cas';
 import {
 	buildNotebookEntry,
-	buildNotebookMeta,
+	buildNotebookMetadata,
 	buildVersion,
 	localSource,
 	notebookCatalogPatch,
 } from './notebookMeta';
 import { SyncedNotebookService } from './SyncedNotebookService';
-import { deleteByPrefix, listAllKeys, listAllObjects, listAllPrefixes } from '../catalog/storage';
+import {
+	deleteByPrefix,
+	iterateBucketPages,
+	listAllKeys,
+	listAllPrefixes,
+	scanBucketRecords,
+} from '../catalog/storage';
 import { loadNotebookCatalogPatch } from './catalogProjection';
 import { readFsSnapshot } from './filesystemSnapshots';
 import { createListFilter } from './listFilters';
@@ -128,6 +147,15 @@ import { appPoolStores, AppPoolStore } from '../runtime/AppPoolStore';
 import { JobRunService } from '../jobs/JobRunService';
 import { nextIsoTimestamp } from '../../utcDate';
 import { decodeUtf8PreservingBom } from '../../text';
+import {
+	EditorPageSchema,
+	EditorPageSessionSchema,
+	fitsEditorPageLimit,
+	matchingStarterPage,
+	MAX_EDITOR_PAGE_BYTES,
+	MAX_EDITOR_PAGE_SESSION_BYTES,
+} from '../runtime/editorPage';
+import type { EditorPage } from '../runtime/editorPage';
 
 /**
  * Maximum number of immutable version folders to retain per notebook. Older
@@ -143,21 +171,20 @@ export const DEFAULT_DELETED_NOTEBOOK_RETENTION_MS = Millis.days(30);
 const NOTEBOOK_GC_CURSOR_KEY = '_system/notebook-gc-cursor.json';
 const GC_CYCLES_PER_DAY = 24;
 
-export interface CreateNotebookInput {
-	title: string;
-	description: string;
+interface WorkspaceStream {
+	path: string;
+	size: number;
+	open: () => AsyncIterable<Uint8Array>;
+}
+
+export interface CreateNotebookInput extends NotebookCreateFields {
 	code: string;
-	tags?: string[];
-	readme?: string;
 	deps?: string;
-	runtime?: { python_version?: string; marimo_version?: string };
-	base_image?: string;
-	app_base_image?: string;
-	compute_profile?: string;
-	app_compute_profile?: string;
 	/** Explicit entrypoints opt local notebooks into full workspace persistence. */
 	entry_notebook?: string;
 	workspaceFiles?: { path: string; bytes: Uint8Array }[];
+	/** Requested IDs require a replayable source for fingerprinting before the creation claim. */
+	workspaceStreams?: WorkspaceStream[];
 }
 
 export interface UpdateNotebookInput {
@@ -193,11 +220,16 @@ export interface NotebookDetail {
  * outputs. Every field is optional — the sandbox may be unreadable, or marimo
  * may not have produced a given file.
  */
-export interface CommitSessionInput {
+export interface SessionArtifacts {
 	code?: string;
 	deps?: string;
 	html?: string;
 	session?: string;
+}
+
+export interface CommitSessionInput extends SessionArtifacts {
+	/** Serialized `EditorPage` captured from the live server for exactly this `code`. */
+	page?: string;
 }
 
 export interface CapturePublicationAuthority {
@@ -237,7 +269,7 @@ export class NotebookService {
 			this.bucket.get(depsKey),
 		]);
 		const code = codeObject ? decodeUtf8PreservingBom(await codeObject.bytes()) : undefined;
-		const deps = depsObject ? await depsObject.text() : '';
+		const deps = depsObject ? decodeUtf8PreservingBom(await depsObject.bytes()) : '';
 		// Version payloads are immutable. Bound retained strings to 16 MiB per service.
 		if (code !== undefined && depsObject && (code.length + deps.length) * 2 <= 128 * 1024)
 			this.versionContents.set(key, { code, deps });
@@ -284,7 +316,7 @@ export class NotebookService {
 		await copyMovePrefix(this.bucket, `${from.base}/`, `${to.base}/`, {
 			include: (key) =>
 				!metaFiles.includes(key) &&
-				!/^(workspace\/|workspace-generations\/|agent-history\/|jobs\/|job-index\/|proposals\/|thumbnail.json$|thumbnails\/|thumbnail-attempts\/|deep-links\/|deep-link-candidates\.json$|uploads\/|workspace_mutation_claim.json$|integration_sync_token.json$|fs_snapshot.json$|public-publication\.json$|public-publications\/)/.test(
+				!/^(workspace\/|workspace-generations\/|agent-history\/|jobs\/|job-index\/|proposals\/|thumbnail.json$|thumbnails\/|thumbnail-attempts\/|deep-links\/|deep-link-candidates\.json$|uploads\/|workspace_capture_index\.json$|workspace_mutation_claim.json$|integration_sync_token.json$|fs_snapshot.json$|public-publication\.json$|public-publications\/)/.test(
 					key,
 				),
 		});
@@ -320,6 +352,7 @@ export class NotebookService {
 						this.bucket,
 						from.workspaceAt(sourcePointer.workspace_generation).workspacePrefix,
 						prefix,
+						{ freshWorkspace: true },
 					);
 					await assertCurrent?.();
 				} catch (error) {
@@ -677,37 +710,52 @@ export class NotebookService {
 			meta.workspace_generation,
 		);
 		if (!prefix) return [];
-		const objects = await listAllObjects(this.bucket, prefix);
 
 		const hidden = hiddenWorkspaceSnapshot(source, this.htmlSnapshots);
-		const read = await mapWithConcurrency(objects, BUCKET_SCAN_CONCURRENCY, async ({ key }) => {
-			const path = key.slice(prefix.length);
-			if (path === hidden || isWorkspaceDirectoryMarkerPath(path)) return;
-			const obj = await this.bucket.get(key);
-			if (!obj) return; // listed-then-deleted race; skip rather than fail.
-			return { path, bytes: await obj.bytes() };
-		});
+		let total = 0;
+		const reserve = (size: number) => {
+			total += size;
+			if (
+				!Number.isSafeInteger(size) ||
+				size < 0 ||
+				size > WORKSPACE_BUFFER_LIMIT ||
+				total > MAX_WORKSPACE_BYTES
+			)
+				throw new ResourceExhaustedError(
+					'Workspace too large to buffer. Download individual files instead.',
+				);
+		};
+		const files = [];
+		for await (const page of iterateBucketPages(this.bucket, { prefix })) {
+			for (const { key, size } of page.objects) {
+				const path = key.slice(prefix.length);
+				if (path === hidden || isWorkspaceDirectoryMarkerPath(path) || publishedFiles.has(path))
+					continue;
+				reserve(size);
+				files.push({ key, size, path });
+			}
+		}
+		const read = await mapWithConcurrency(
+			files,
+			BUCKET_SCAN_CONCURRENCY,
+			async ({ key, size, path }) => {
+				const obj = await readWorkspaceBytes(this.bucket, key, size, this.workspace.limits);
+				if (obj) return { path, bytes: obj.bytes };
+			},
+		);
 		const result = read.filter((f): f is { path: string; bytes: Uint8Array } => f !== undefined);
 		for (const [path, key] of publishedFiles) {
 			const object = await this.bucket.get(key);
 			if (!object) throw new NotFoundError(`Committed notebook file ${path} not found`);
-			const index = result.findIndex((file) => file.path === path);
-			const file = { path, bytes: await object.bytes() };
-			if (index === -1) result.push(file);
-			else result[index] = file;
+			reserve(object.size);
+			result.push({ path, bytes: await object.bytes() });
 		}
 		return result;
 	}
 
-	/**
-	 * The deps to persist for a save: the caller's `input.deps`, or — when they
-	 * sent none — the currently-stored deps, so a code-only save never wipes the
-	 * notebook's pyproject.toml.
-	 */
-	private async resolveDeps(depsKey: string, incoming: string | undefined): Promise<string> {
-		if (incoming !== undefined) return incoming;
+	private async readDeps(depsKey: string): Promise<string> {
 		const existing = await this.bucket.get(depsKey);
-		return existing ? existing.text() : '';
+		return existing ? decodeUtf8PreservingBom(await existing.bytes()) : '';
 	}
 
 	async createNotebook(
@@ -740,11 +788,18 @@ export class NotebookService {
 				: NotebookId.parse(requestedId);
 		let versionId = createVersionId();
 		let now = new Date().toISOString();
-		let recoveryGeneration: string | undefined;
+		const { entryNotebook, workspaceFiles, streams } = initialWorkspace(
+			input,
+			this.workspace.limits,
+		);
+		// Multipart completion cannot use create-if-absent. Each writer gets a private generation.
+		let recoveryGeneration: string | undefined =
+			requestedId && streams.length > 0 ? ulid() : undefined;
 		const nb = paths.project(projectId).notebook(notebookId);
+		const initial: LocalPublicationVersion = { version_id: versionId };
 		const source = {
 			...localSource(versionId, input.entry_notebook),
-			publication: { generation: crypto.randomUUID(), versions: [{ version_id: versionId }] },
+			publication: { generation: crypto.randomUUID(), versions: [initial] },
 		};
 		if (requestedId) {
 			await this.assertNotebookIdNotRetired(projectId, notebookId);
@@ -752,11 +807,34 @@ export class NotebookService {
 			if (!project || project.status === 'deleted') throw new NotFoundError('Project not found');
 			if (project.notebooks.some((entry) => entry.id === notebookId))
 				throw new ConflictError('Notebook already exists');
-			const workspaceFiles = await Promise.all(
-				(input.workspaceFiles ?? []).map(async (file) => [file.path, await sha256Hex(file.bytes)]),
-			);
+			if (
+				!input.entry_notebook &&
+				!input.workspaceFiles &&
+				!input.workspaceStreams &&
+				input.deps === undefined &&
+				fitsEditorPageLimit(input.code)
+			)
+				initial.starter_sha256 = await sha256Hex(input.code);
+			const fileHashes = await mapWithConcurrency(input.workspaceFiles ?? [], 2, async (file) => [
+				file.path,
+				await sha256Hex(file.bytes),
+			]);
+			for (const file of streams) {
+				for await (const part of fileParts(file.open(), file.size))
+					file.digests.push(await sha256Hex(part));
+			}
+			const workspaceStreams = streams.map(({ path, size, digests }) => [path, size, digests]);
 			const fingerprint = await sha256Hex(
-				canonicalJson([projectId, notebookId, actor, { ...input, workspaceFiles }]),
+				canonicalJson([
+					projectId,
+					notebookId,
+					actor,
+					{
+						...input,
+						workspaceFiles: fileHashes,
+						...(streams.length > 0 ? { workspaceStreams } : {}),
+					},
+				]),
 			);
 			try {
 				await this.bucket.put(
@@ -775,20 +853,13 @@ export class NotebookService {
 			}
 		}
 
-		const meta = buildNotebookMeta({
+		const { meta, readme } = await buildNotebookMetadata({
 			notebookId,
 			projectId,
 			actor,
 			now,
 			status: 'active',
-			title: input.title,
-			description: input.description,
-			tags: input.tags,
-			runtime: input.runtime,
-			baseImage: input.base_image,
-			appBaseImage: input.app_base_image,
-			computeProfile: input.compute_profile,
-			appComputeProfile: input.app_compute_profile,
+			input,
 			securityLabels,
 		});
 
@@ -802,18 +873,25 @@ export class NotebookService {
 		});
 
 		const ver = nb.version(versionId);
-		const entryNotebook = localEntryNotebook(input);
 		const workspace = nb.workspaceAt(recoveryGeneration);
 		const codeKey = workspace.workspaceFile(entryNotebook);
-		const workspaceFiles = (input.workspaceFiles ?? []).filter(
-			(file) => file.path !== entryNotebook && file.path !== 'pyproject.toml',
-		);
+		const writeStreams = async () => {
+			for (const file of streams) {
+				await staging?.beforeWrite?.();
+				await putStreamFile(
+					this.bucket,
+					workspace.workspaceFile(file.path),
+					initialFileBytes(file, requestedId ? file.digests : undefined),
+					file.size,
+				);
+			}
+		};
 		const files: [string, string | Uint8Array][] = [
 			...workspaceFiles.map((file): [string, Uint8Array] => [
 				workspace.workspaceFile(file.path),
 				file.bytes,
 			]),
-			[nb.readme, input.readme ?? `# ${input.title}\n\n${input.description}\n`],
+			[nb.readme, readme],
 			[codeKey, input.code],
 			[workspace.workspaceFile('pyproject.toml'), input.deps ?? ''],
 			[ver.code, input.code],
@@ -835,7 +913,7 @@ export class NotebookService {
 			);
 		if (requestedId) {
 			// A delayed retry must never write into a workspace another attempt has published.
-			const prepared = recoveryGeneration && (await this.bucket.get(nb.meta));
+			let prepared = recoveryGeneration ? await this.bucket.get(nb.meta) : null;
 			if (!prepared) {
 				try {
 					await forEachConcurrentUntilFailure({
@@ -843,6 +921,7 @@ export class NotebookService {
 						concurrency: BUCKET_WRITE_CONCURRENCY,
 						run: ([key, value]) => this.putInitialFile(key, value),
 					});
+					await writeStreams();
 				} catch (error) {
 					if (recoveryGeneration) await deleteByPrefix(this.bucket, workspace.workspacePrefix);
 					throw error;
@@ -853,11 +932,15 @@ export class NotebookService {
 				} catch (error) {
 					if (!(error instanceof PreconditionFailedError)) throw error;
 					if (recoveryGeneration) await deleteByPrefix(this.bucket, workspace.workspacePrefix);
-					throw new ConflictError('Notebook already exists');
+					// The other writer may have stored metadata without publishing to the catalog.
+					prepared = await this.bucket.get(nb.meta);
+					if (!prepared) throw new ConflictError('Notebook already exists');
 				}
-			} else {
+			}
+			if (prepared) {
 				const stored = await readStored(NotebookMetaSchema, prepared, nb.meta);
 				meta.workspace_generation = stored.workspace_generation;
+				if (!stored.readme_sha256) delete meta.readme_sha256;
 				if (canonicalJson(meta) !== canonicalJson(stored))
 					throw new ConflictError('Notebook already exists');
 			}
@@ -868,11 +951,21 @@ export class NotebookService {
 				.step(
 					'write_files',
 					compensableWrite(
-						files.map(([key, value]) => async () => {
-							await staging?.beforeWrite?.();
-							return this.bucket.put(key, value);
-						}),
-						() => this.bucket.delete([nb.meta, ...files.map(([key]) => key)]),
+						[
+							...files.map(([key, value]) => async () => {
+								await staging?.beforeWrite?.();
+								return this.bucket.put(key, value);
+							}),
+							...(streams.length > 0 ? [writeStreams] : []),
+						],
+						async () => {
+							if (await this.catalog.findNotebookEntry(projectId, notebookId)) return;
+							await this.bucket.delete([
+								nb.meta,
+								...files.map(([key]) => key),
+								...streams.map((file) => workspace.workspaceFile(file.path)),
+							]);
+						},
 					),
 				)
 				.step('metadata', async () => {
@@ -924,9 +1017,22 @@ export class NotebookService {
 		actor: UserId,
 		beforeAppend?: () => Promise<void>,
 	): Promise<NotebookMeta> {
-		const meta = await this.getNotebookMeta(projectId, notebookId);
+		const [meta, source] = await Promise.all([
+			this.getNotebookMeta(projectId, notebookId, { consistency: 'validated' }),
+			this.getNotebookSource(projectId, notebookId, { consistency: 'validated' }),
+		]);
 		// A replay after the user deleted the notebook must not report it as imported.
 		if (meta.status === 'deleted') throw new NotFoundError(`Notebook ${notebookId} not found`);
+		if (source.type !== 'local') throw new ConflictError('Expected a staged local notebook');
+		const version = paths
+			.project(projectId)
+			.notebook(notebookId)
+			.version(source.current_version_id);
+		const required = await Promise.all(
+			[version.meta, version.code, version.deps].map((key) => this.bucket.head(key)),
+		);
+		if (required.some((object) => !object))
+			throw new ConflictError('Staged notebook version is incomplete');
 		await this.catalog.appendNotebookEntry(
 			'notebook.import',
 			actor,
@@ -958,11 +1064,10 @@ export class NotebookService {
 			source,
 			meta.workspace_generation,
 		);
-		const [code, depsObj] = await Promise.all([
+		const [code, deps] = await Promise.all([
 			this.readNotebookCode(notebookId, source, codeKey),
-			this.bucket.get(localDepsKey),
+			this.readDeps(localDepsKey),
 		]);
-		const deps = depsObj ? await depsObj.text() : '';
 
 		return this.createNotebookWithLabels(
 			projectId,
@@ -1158,8 +1263,9 @@ export class NotebookService {
 	): Promise<NotebookMeta> {
 		const { meta: existing } = detail;
 		let { source } = detail;
+		const updatingSource = input.code !== undefined || input.deps !== undefined;
 		const token =
-			source.type === 'local' && (input.code !== undefined || input.deps !== undefined)
+			source.type === 'local' && updatingSource
 				? await this.beginSessionCapture(projectId, notebookId)
 				: undefined;
 		if (token) {
@@ -1173,49 +1279,51 @@ export class NotebookService {
 		// Preserve stale If-Match precedence for remote-source content updates; the CAS
 		// callback repeats the authoritative check against the latest metadata.
 		assertVersionMatch(existing.updated_at, expectedVersion);
-		if (source.type !== 'local' && (input.code !== undefined || input.deps !== undefined)) {
+		if (source.type !== 'local' && updatingSource) {
 			throw new ConflictError('Remote-backed notebook source is updated only by sync');
 		}
-		if (input.code !== undefined || input.deps !== undefined)
-			await this.assertSourceUpdateAllowed(projectId, notebookId);
+		if (updatingSource) await this.assertSourceUpdateAllowed(projectId, notebookId);
 
 		const nb = paths.project(projectId).notebook(notebookId);
-		const { codeKey, localDepsKey } = resolveNotebookWorkspace(
+		const { codeKey, localDepsKey, prefix } = resolveNotebookWorkspace(
 			nb,
 			source,
 			existing.workspace_generation,
 		);
-		const readCode = () => this.readNotebookCode(notebookId, source, codeKey);
-		const [codeChanged, depsChanged, readmeChanged] = await Promise.all([
-			input.code !== undefined
-				? readCode().then((code) => forceVersion || input.code !== code)
-				: false,
-			input.deps !== undefined
-				? this.resolveDeps(localDepsKey, undefined).then((deps) => input.deps !== deps)
-				: false,
-			input.readme !== undefined
-				? this.bucket
-						.get(nb.readme)
-						.then(async (object) => input.readme !== (object ? await object.text() : ''))
-				: false,
+		const readmeChanged = input.readme !== undefined && input.readme !== (detail.readme ?? '');
+		const [currentCode, currentDeps] = await Promise.all([
+			updatingSource ? this.readNotebookCode(notebookId, source, codeKey) : undefined,
+			updatingSource ? this.readDeps(localDepsKey) : undefined,
 		]);
-		let sourceChanged = codeChanged || depsChanged;
-		if (
-			source.type === 'local' &&
-			(input.code !== undefined || input.deps !== undefined) &&
-			!sourceChanged
-		) {
-			const version = nb.version(source.current_version_id);
-			const [stored, versionMeta, code, deps] = await Promise.all([
-				this.readVersionContents(version.code, version.deps),
-				this.bucket.head(version.meta),
-				input.code ?? readCode(),
-				this.resolveDeps(localDepsKey, input.deps),
-			]);
-			// Equal workspace files can survive a partially failed version publication.
-			sourceChanged =
-				!versionMeta || !stored.complete || stored.code !== code || stored.deps !== deps;
+		let replacement: { code: string; deps: string } | undefined;
+		if (source.type === 'local' && currentCode !== undefined && currentDeps !== undefined) {
+			const code = input.code ?? currentCode;
+			const deps = input.deps ?? currentDeps;
+			let changed = forceVersion || code !== currentCode || deps !== currentDeps;
+			if (!changed) {
+				const version = nb.version(source.current_version_id);
+				const [stored, versionMeta] = await Promise.all([
+					this.readVersionContents(version.code, version.deps),
+					this.bucket.head(version.meta),
+				]);
+				// Equal workspace files can survive a partially failed version publication.
+				changed = !versionMeta || !stored.complete || stored.code !== code || stored.deps !== deps;
+			}
+			if (changed) {
+				await this.workspace.assertSourceCapacity(
+					prefix!,
+					localEntryNotebook(source),
+					byteLength(code),
+					byteLength(deps),
+					byteLength(currentCode) + byteLength(currentDeps),
+				);
+				replacement = { code, deps };
+			}
 		}
+		const readmeHash =
+			input.readme !== undefined && (readmeChanged || existing.readme_sha256)
+				? await sha256Hex(input.readme)
+				: undefined;
 		await assertWritable?.();
 		const updated = await mutateObject(
 			this.bucket,
@@ -1229,6 +1337,7 @@ export class NotebookService {
 				}
 				const next = {
 					...current,
+					readme_sha256: readmeHash ?? current.readme_sha256,
 					title: input.title ?? current.title,
 					description: input.description ?? current.description,
 					tags: input.tags ?? current.tags,
@@ -1250,7 +1359,7 @@ export class NotebookService {
 							: (input.app_compute_profile ?? current.app_compute_profile),
 				};
 				const metadataChanged = JSON.stringify(next) !== JSON.stringify(current);
-				if (!metadataChanged && !sourceChanged && !readmeChanged) return null;
+				if (!metadataChanged && !replacement && !readmeChanged) return null;
 				return {
 					...next,
 					updated_at: nextIsoTimestamp(current.updated_at, new Date().toISOString()),
@@ -1265,14 +1374,9 @@ export class NotebookService {
 			await this.bucket.put(nb.readme, input.readme);
 		}
 
-		if (sourceChanged && source.type === 'local' && token) {
-			const code = input.code ?? (await readCode());
+		if (replacement && source.type === 'local' && token) {
+			const { code, deps } = replacement;
 			const versionId = createVersionId();
-
-			// Read once, before the Promise.all, so the read does not race the write
-			// of the same key inside the batch.
-			const deps = await this.resolveDeps(localDepsKey, input.deps);
-
 			const version = buildVersion({
 				versionId,
 				notebookId,
@@ -1289,10 +1393,17 @@ export class NotebookService {
 				this.bucket.put(ver.deps, deps, { onlyIfNotExists: true }),
 				this.bucket.put(ver.meta, JSON.stringify(version), { onlyIfNotExists: true }),
 			]);
-			await publishLocalSource(this.bucket, token, versionId, [
-				{ version_id: versionId },
-				...token.versions,
-			]);
+			// Some hosts create an empty notebook and seed it in a separate PATCH.
+			const publication: LocalPublicationVersion = { version_id: versionId };
+			if (
+				!forceVersion &&
+				currentCode === '' &&
+				!deps &&
+				currentPublication(source)?.starter_sha256 &&
+				fitsEditorPageLimit(code)
+			)
+				publication.starter_sha256 = await sha256Hex(code);
+			await publishLocalSource(this.bucket, token, versionId, [publication, ...token.versions]);
 
 			// Prune old versions after the new one is written. This is best-effort
 			// and non-fatal: the save has already committed the new version above,
@@ -1338,7 +1449,7 @@ export class NotebookService {
 		}
 
 		const code = decodeUtf8PreservingBom(await codeObj.bytes());
-		const deps = await depsObj.text();
+		const deps = decodeUtf8PreservingBom(await depsObj.bytes());
 		return this.workspace.withMutation(projectId, notebookId, {}, (lease) =>
 			this.updateNotebookFrom(
 				detail,
@@ -1425,27 +1536,38 @@ export class NotebookService {
 		const now = new Date().toISOString();
 		const captureId = crypto.randomUUID();
 		const publication: LocalPublicationVersion = { ...previous, version_id: versionId };
+		delete publication.starter_sha256;
 		if (changed) publication.content_updated_at = nextIsoTimestamp(meta.updated_at, now);
 		const html = this.htmlSnapshots ? input.html : undefined;
 		let capturedHtml = html !== undefined;
 		for (const [field, content] of [
 			['html', html],
 			['session', input.session],
+			['page', await this.verifiedEditorPage(input.page, code)],
 		] as const) {
 			if (content === undefined) continue;
 			try {
-				const descriptorField = field === 'html' ? 'html_snapshot' : 'session_snapshot';
+				const descriptorField = `${field}_snapshot` as const;
 				const hash = await sha256Hex(content);
 				const size = byteLength(content);
 				const old = previous?.[descriptorField];
 				if (old) {
-					const key = publicationArtifactKey(projectId, notebookId, versionId, field, old);
+					const key =
+						field === 'page'
+							? ver.capture(old.capture_id ?? '').page
+							: publicationArtifactKey(projectId, notebookId, versionId, field, old);
 					const head = await this.bucket.head(key);
 					const same =
 						head?.size === size &&
 						(old.sha256 === hash || (!old.sha256 && (await this.artifactMatches(key, hash))));
 					if (same) {
 						this.metrics.increment('notebook.artifact_uploads_skipped');
+						// The capture time tells a later session whether the page predates it.
+						if (field === 'page')
+							publication.page_snapshot = {
+								...old,
+								captured_at: nextIsoTimestamp(old.captured_at, now),
+							};
 						continue;
 					}
 				}
@@ -1463,11 +1585,11 @@ export class NotebookService {
 					sha256: hash,
 				};
 			} catch (error) {
-				if (field !== 'html') throw error;
-				capturedHtml = false;
+				if (field === 'session') throw error;
+				if (field === 'html') capturedHtml = false;
 				logOperationalError(
-					'notebook.html_capture_failed',
-					{ operation: 'notebook.capture_html', notebook_id: notebookId },
+					`notebook.${field}_capture_failed`,
+					{ operation: `notebook.capture_${field}`, notebook_id: notebookId },
 					error,
 				);
 			}
@@ -1544,6 +1666,70 @@ export class NotebookService {
 		};
 	}
 
+	/** A page describes one source revision; one captured across an edit must not be published. */
+	private async verifiedEditorPage(
+		page: string | undefined,
+		code: string,
+	): Promise<string | undefined> {
+		if (page === undefined || !fitsEditorPageLimit(page)) return;
+		try {
+			const { source_sha256 } = EditorPageSchema.parse(JSON.parse(page));
+			if (source_sha256 === (await sha256Hex(code))) return page;
+		} catch {
+			// An unreadable page is treated like no page.
+		}
+	}
+
+	/**
+	 * The current version's editor page and saved session, for a session that is still
+	 * starting. A host may supply a trusted template for a matching starter. Reads no compute.
+	 */
+	async getEditorPage(
+		projectId: ProjectId,
+		notebookId: NotebookId,
+		hostEditorPage?: EditorPage,
+	): Promise<{ page: EditorPage; session: unknown } | null> {
+		// This read is on the path to the first paint, so it skips the README and revalidates
+		// cached records instead of downloading them.
+		const [meta, source] = await Promise.all([
+			this.getNotebookMeta(projectId, notebookId, { consistency: 'validated' }),
+			this.getNotebookSource(projectId, notebookId, { consistency: 'validated' }),
+		]);
+		if (source.type !== 'local' || meta.preview || meta.status === 'deleted') return null;
+		const versionId = source.current_version_id;
+		const published = currentPublication(source);
+		const starter = matchingStarterPage(published, hostEditorPage);
+		if (starter) return { page: starter, session: undefined };
+		const descriptor = published?.page_snapshot;
+		if (!descriptor?.capture_id || descriptor.size_bytes > MAX_EDITOR_PAGE_BYTES) return null;
+		const version = paths.project(projectId).notebook(notebookId).version(versionId);
+		const sessionDescriptor = published?.session_snapshot;
+		const [pageObject, sessionObject] = await Promise.all([
+			this.bucket.get(version.capture(descriptor.capture_id).page),
+			sessionDescriptor && sessionDescriptor.size_bytes <= MAX_EDITOR_PAGE_SESSION_BYTES
+				? this.bucket.get(
+						publicationArtifactKey(projectId, notebookId, versionId, 'session', sessionDescriptor),
+					)
+				: undefined,
+		]);
+		if (!pageObject || pageObject.size > MAX_EDITOR_PAGE_BYTES) return null;
+		let page: EditorPage;
+		try {
+			page = EditorPageSchema.parse(await pageObject.json());
+		} catch {
+			return null;
+		}
+		let session: unknown;
+		try {
+			// A descriptor can understate a replaced object; the stored size is the bound.
+			if (sessionObject && sessionObject.size <= MAX_EDITOR_PAGE_SESSION_BYTES)
+				session = EditorPageSessionSchema.parse(await sessionObject.json());
+		} catch {
+			// A page without outputs still shows the code.
+		}
+		return { page, session };
+	}
+
 	private async artifactMatches(key: string, hash: string): Promise<boolean> {
 		const body = await this.bucket.get(key);
 		return !!body && (await sha256Hex(decodeUtf8PreservingBom(await body.bytes()))) === hash;
@@ -1561,10 +1747,7 @@ export class NotebookService {
 			);
 		try {
 			if (unchanged) {
-				const snapshot = await this.catalog.getCurrentSnapshotEntry();
-				const entry = snapshot.byProjectId
-					.get(projectId)
-					?.notebooks.find((notebook) => notebook.id === notebookId);
+				const entry = await this.catalog.findNotebookEntry(projectId, notebookId);
 				if (!entry) return;
 				// Metadata can advance while the catalog lookup is in flight.
 				const patch = await loadNotebookCatalogPatch(this.bucket, projectId, notebookId, entry);
@@ -1876,26 +2059,8 @@ export class NotebookService {
 					for (const item of retained) {
 						const version = nb.version(item.version_id);
 						for (const key of [version.code, version.deps, version.meta]) references.add(key);
-						if (item.html_snapshot)
-							references.add(
-								publicationArtifactKey(
-									projectId,
-									notebookId,
-									item.version_id,
-									'html',
-									item.html_snapshot,
-								),
-							);
-						if (item.session_snapshot)
-							references.add(
-								publicationArtifactKey(
-									projectId,
-									notebookId,
-									item.version_id,
-									'session',
-									item.session_snapshot,
-								),
-							);
+						for (const key of publicationArtifactKeys(projectId, notebookId, item))
+							references.add(key);
 					}
 					const garbage = candidates.filter((key) => !references.has(key));
 					if (garbage.length === 0 && removed.size === 0) return;
@@ -1956,9 +2121,9 @@ export class NotebookService {
 	 * live notebook can never be hard-deleted by mistake.
 	 */
 	async hardDeleteNotebook(projectId: ProjectId, notebookId: NotebookId): Promise<void> {
-		const metaKey = paths.project(projectId).notebook(notebookId).meta;
-		const obj = await this.bucket.get(metaKey);
-		const meta = obj ? await readStored(NotebookMetaSchema, obj, metaKey) : null;
+		const nb = paths.project(projectId).notebook(notebookId);
+		const obj = await this.bucket.get(nb.meta);
+		const meta = obj ? await readStored(NotebookMetaSchema, obj, nb.meta) : null;
 		if (meta && meta.status !== 'deleted') {
 			throw new Error(
 				`Refusing to hard-delete notebook ${notebookId}: status is "${meta.status}", expected "deleted"`,
@@ -1970,11 +2135,10 @@ export class NotebookService {
 		}
 
 		await this.deepLinks.releaseNotebook(projectId, notebookId);
-		const markerKeys = await listAllKeys(this.bucket, paths.jobRunMarkersForProject(projectId));
-		const notebookMarkerKeys = await mapWithConcurrency(
-			markerKeys,
-			BUCKET_SCAN_CONCURRENCY,
-			async (key) => {
+		const matchingMarkers = await scanBucketRecords(
+			this.bucket,
+			paths.jobRunMarkersForProject(projectId),
+			async ({ key }) => {
 				const obj = await this.bucket.get(key);
 				if (!obj) return null;
 				try {
@@ -1990,78 +2154,99 @@ export class NotebookService {
 				}
 			},
 		);
-		const matchingMarkers = notebookMarkerKeys.filter((key): key is string => key !== null);
 		if (matchingMarkers.length > 0) await this.bucket.delete(matchingMarkers);
 		await this.bucket.delete(paths.appClaim(projectId, notebookId));
 		await this.bucket.delete(paths.editorClaim(projectId, notebookId));
 		await this.bucket.delete(paths.versionPruneCutoff(projectId, notebookId));
-		const move = await readNotebookMove(this.bucket, paths.notebookMove(notebookId));
-		// Only a completed record is the notebook's own; a pending move is another writer's.
-		if (move?.move.phase === 'complete' && move.move.destination === projectId)
-			await this.bucket.delete(paths.notebookMove(notebookId));
+		await removeCompletedNotebookMove(this.bucket, projectId, notebookId);
 		await deleteByPrefix(this.bucket, paths.jobOperationClaimsForNotebook(projectId, notebookId));
 		await deleteByPrefix(this.bucket, paths.jobDeletionClaimsForNotebook(projectId, notebookId));
 
-		const nb = paths.project(projectId).notebook(notebookId);
-		await new ResumableUploads(this.bucket, `${nb.base}/uploads/`).cancelAll();
-		await deleteByPrefix(this.bucket, `${nb.base}/`);
+		const prefix = `${nb.base}/`;
+		await new ResumableUploads(this.bucket, `${prefix}uploads/`).cancelAll();
+		// Keep the tombstone and snapshot locator available for a retention retry.
+		await deleteByPrefix(this.bucket, prefix, [nb.meta, nb.fsSnapshot]);
 	}
 
-	private async sweepNotebookArtifacts(projects: Snapshot['projects']): Promise<void> {
+	private async sweepNotebookArtifacts(projects: Snapshot['projects']): Promise<boolean> {
+		let repaired = false;
 		const cursor = await readRetentionCursor(this.bucket, NOTEBOOK_GC_CURSOR_KEY);
 		const now = Date.now();
-		if (cursor.next_at !== undefined && cursor.next_at > now) return;
-		const notebooks = projects.flatMap((project) =>
-			project.notebooks.map((notebook) => ({
-				projectId: project.id,
-				notebookId: notebook.id,
-				key: `${project.id}/${notebook.id}`,
-			})),
-		);
-		if (notebooks.length === 0) return;
-		const batchSize = Math.ceil(notebooks.length / GC_CYCLES_PER_DAY);
-		const batch = retentionBatch(notebooks, cursor.after, batchSize);
+		if (cursor.next_at !== undefined && cursor.next_at > now) return false;
+		const total = projects.reduce((count, project) => count + project.notebooks.length, 0);
+		if (total === 0) return false;
+		const batchSize = Math.ceil(total / GC_CYCLES_PER_DAY);
+		let preceding = 0;
+		function* notebooks() {
+			for (const project of projects) {
+				for (const notebook of project.notebooks) {
+					const key = `${project.id}/${notebook.id}`;
+					if (key <= cursor.after) preceding++;
+					yield { projectId: project.id, notebookId: notebook.id, status: notebook.status, key };
+				}
+			}
+		}
+		const batch = retentionBatch(notebooks(), cursor.after, batchSize);
 		const last = batch.at(-1)!.key;
-		this.metrics.gauge('notebook_gc.rotation.total', notebooks.length);
-		this.metrics.gauge(
-			'notebook_gc.rotation.position',
-			notebooks.filter((notebook) => notebook.key <= last).length,
-		);
+		this.metrics.gauge('notebook_gc.rotation.total', total);
+		this.metrics.gauge('notebook_gc.rotation.position', (preceding % total) + batch.length);
 		this.metrics.increment('notebook_gc.visited', batch.length);
-		await mapWithConcurrency(batch, BUCKET_SCAN_CONCURRENCY, async ({ projectId, notebookId }) => {
-			await this.pruneVersions(projectId, notebookId, MAX_VERSIONS);
-			await this.publicPublications
-				.pruneSuperseded(projectId, notebookId)
-				.catch((error: unknown) => {
+		await forEachWithConcurrency(
+			batch,
+			BUCKET_SCAN_CONCURRENCY,
+			async ({ projectId, notebookId, status }) => {
+				// Repair interrupted deletes in the bounded rotation instead of scanning every head.
+				if (status !== 'deleted') {
+					const key = paths.project(projectId).notebook(notebookId).meta;
+					try {
+						const meta = await this.bucket.get(key);
+						if (meta && (await readStored(NotebookMetaSchema, meta, key)).status === 'deleted') {
+							await this.deleteNotebook(projectId, notebookId, SYSTEM_ACTOR);
+							repaired = true;
+						}
+					} catch (error) {
+						logOperationalError(
+							'notebook_delete_repair_failed',
+							{ operation: 'notebook.gc', object: key },
+							error,
+						);
+					}
+				}
+				await this.pruneVersions(projectId, notebookId, MAX_VERSIONS);
+				await this.publicPublications
+					.pruneSuperseded(projectId, notebookId)
+					.catch((error: unknown) => {
+						logOperationalError(
+							'public_publication.cleanup_failed',
+							{ operation: 'prune', project_id: projectId, notebook_id: notebookId },
+							error,
+						);
+					});
+				await this.workspace.sweepUploads(projectId, notebookId).catch((error: unknown) => {
 					logOperationalError(
-						'public_publication.cleanup_failed',
+						'workspace_uploads.cleanup_failed',
 						{ operation: 'prune', project_id: projectId, notebook_id: notebookId },
 						error,
 					);
 				});
-			await this.workspace.sweepUploads(projectId, notebookId).catch((error: unknown) => {
-				logOperationalError(
-					'workspace_uploads.cleanup_failed',
-					{ operation: 'prune', project_id: projectId, notebook_id: notebookId },
-					error,
-				);
-			});
-			await this.thumbnails.prune(projectId, notebookId).catch((error: unknown) => {
-				logOperationalError(
-					'thumbnails.cleanup_failed',
-					{ operation: 'prune', project_id: projectId, notebook_id: notebookId },
-					error,
-				);
-			});
-		});
+				await this.thumbnails.prune(projectId, notebookId).catch((error: unknown) => {
+					logOperationalError(
+						'thumbnails.cleanup_failed',
+						{ operation: 'prune', project_id: projectId, notebook_id: notebookId },
+						error,
+					);
+				});
+			},
+		);
 		await writeRetentionCursor(
 			this.bucket,
 			NOTEBOOK_GC_CURSOR_KEY,
 			last,
 			cursor,
 			Math.max(cursor.next_at ?? now, now - Millis.hours(1)) +
-				Millis.days(1) / Math.ceil(notebooks.length / batchSize),
+				Millis.days(1) / Math.ceil(total / batchSize),
 		);
+		return repaired;
 	}
 
 	/**
@@ -2083,8 +2268,8 @@ export class NotebookService {
 		const snapshot = await this.catalog.getCurrentSnapshot();
 		const now = Date.now();
 
-		const projects = snapshot.projects.filter((project) => project.status !== 'deleted');
-		await mapWithConcurrency(projects, BUCKET_SCAN_CONCURRENCY, async (project) => {
+		let projects = snapshot.projects.filter((project) => project.status !== 'deleted');
+		await forEachWithConcurrency(projects, BUCKET_SCAN_CONCURRENCY, async (project) => {
 			await new ResumableUploads(this.bucket, paths.project(project.id).objectUploadsPrefix)
 				.sweep()
 				.catch((error: unknown) =>
@@ -2102,13 +2287,22 @@ export class NotebookService {
 				);
 			});
 		});
-		await this.sweepNotebookArtifacts(projects);
-		const stale = projects.flatMap((project) =>
-			project.notebooks
-				.filter((nb) => nb.status === 'deleted' && now - Date.parse(nb.updated_at) >= retentionMs)
-				.map((nb) => ({ projectId: project.id, notebookId: nb.id })),
-		);
-		if (stale.length === 0) return { purged: 0, orphanedSnapshots: [] };
+		if (await this.sweepNotebookArtifacts(projects))
+			projects = (await this.catalog.getCurrentSnapshot()).projects.filter(
+				(project) => project.status !== 'deleted',
+			);
+		const expired = (nb: SnapshotNotebookEntry) =>
+			nb.status === 'deleted' && now - Date.parse(nb.updated_at) >= retentionMs;
+		if (!projects.some((project) => project.notebooks.some(expired)))
+			return { purged: 0, orphanedSnapshots: [] };
+		function* stale() {
+			for (const project of projects) {
+				for (const nb of project.notebooks) {
+					if (expired(nb))
+						yield { projectId: project.id, notebookId: nb.id, key: `${project.id}/${nb.id}` };
+				}
+			}
+		}
 
 		const orphanedSnapshots: FsSnapshot[] = [];
 		const deadline = Date.now() + Millis.minutes(5);
@@ -2117,11 +2311,7 @@ export class NotebookService {
 		let after = cursor.after;
 		let purged = 0;
 		const jobRuns = new JobRunService(this.bucket, this.metrics);
-		for (const { projectId, notebookId, key } of retentionBatch(
-			stale.map((item) => ({ ...item, key: `${item.projectId}/${item.notebookId}` })),
-			cursor.after,
-			25,
-		)) {
+		for (const { projectId, notebookId, key } of retentionBatch(stale(), cursor.after, 25)) {
 			if (Date.now() >= deadline) break;
 			try {
 				const fs = await this.getFsSnapshot(projectId, notebookId);
@@ -2160,7 +2350,57 @@ export class NotebookService {
 	}
 }
 
-/** UTF-8 byte length of a string, for snapshot `size_bytes` descriptors. */
+function initialWorkspace(input: CreateNotebookInput, limits: WorkspaceLimits) {
+	const entryNotebook = localEntryNotebook(input);
+	const workspaceFiles = (input.workspaceFiles ?? []).filter(
+		(file) => file.path !== entryNotebook && file.path !== 'pyproject.toml',
+	);
+	const streams = (input.workspaceStreams ?? []).map((file) => ({
+		path: file.path,
+		size: file.size,
+		open: file.open.bind(file),
+		digests: [] as string[],
+	}));
+	const codeBytes = byteLength(input.code);
+	const depsBytes = byteLength(input.deps ?? '');
+	assertSourceBufferLimit(codeBytes, depsBytes);
+	const seen = new Set<string>();
+	let total = 0;
+	const count = (path: string, size: number) => {
+		normalizeWorkspaceFilePath(path);
+		if (seen.has(path)) throw new BadRequestError(`Duplicate workspace file: ${path}`);
+		seen.add(path);
+		total += size;
+		if (
+			!Number.isSafeInteger(size) ||
+			size < 0 ||
+			size > limits.maxFileBytes ||
+			total > limits.maxTotalBytes ||
+			seen.size > limits.maxFiles
+		)
+			throw new ResourceExhaustedError('Initial files exceed workspace limits');
+	};
+	count(entryNotebook, codeBytes);
+	count('pyproject.toml', depsBytes);
+	for (const file of workspaceFiles) count(file.path, file.bytes.length);
+	for (const file of streams) count(file.path, file.size);
+	assertNoFileDirectoryConflicts(seen);
+	return { entryNotebook, workspaceFiles, streams };
+}
+
+async function* initialFileBytes(file: WorkspaceStream, expected?: readonly string[]) {
+	if (!expected) {
+		yield* file.open();
+		return;
+	}
+	let index = 0;
+	for await (const part of fileParts(file.open(), file.size)) {
+		if ((await sha256Hex(part)) !== expected[index++])
+			throw new ConflictError('Initial file changed during creation');
+		yield part;
+	}
+}
+
 function byteLength(s: string): number {
 	return new TextEncoder().encode(s).length;
 }

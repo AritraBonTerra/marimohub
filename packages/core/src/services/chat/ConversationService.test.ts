@@ -82,6 +82,23 @@ describe('ConversationService', () => {
 		},
 	);
 
+	it('starts the turn lease after slow attachment uploads', async () => {
+		const bucket = new MemoryBucket();
+		let now = Date.now();
+		const service = new ConversationService(bucket, () => now, { leaseDurationMs: 60_000 });
+		const { id } = await service.create(pid, alice);
+		const prefix = paths.conversationAttachments(pid, alice, id);
+		const put = bucket.put.bind(bucket);
+		vi.spyOn(bucket, 'put').mockImplementation(async (key, bytes, options) => {
+			if (key.startsWith(prefix)) now += 65_000;
+			return put(key, bytes, options);
+		});
+		const saved = await service.send(pid, alice, id, 'Analyze', answer('Ready'), {
+			attachments: [{ name: 'data.csv', mediaType: 'text/csv', data: 'YQ==' }],
+		});
+		expect(messageText(saved.messages.at(-1)!)).toBe('Ready');
+	});
+
 	it('retains readable attachments when the conversation claim was saved but its acknowledgement was lost', async () => {
 		const bucket = new MemoryBucket();
 		const service = new ConversationService(bucket);
@@ -585,6 +602,73 @@ describe('ConversationService', () => {
 		expect(saved.continuation?.omitted_observations).toBeGreaterThan(0);
 		expect(saved.continuation?.unresolved_calls.map((call) => call.name)).toEqual(['run_job']);
 		expect(saved.continuation?.status).toBe('needs_review');
+	});
+
+	it('can continue normally after a reviewed task hits the context limit', async () => {
+		const service = new ConversationService(new MemoryBucket());
+		const { id } = await service.create(pid, alice);
+		await service.send(pid, alice, id, 'deploy', async (_messages, turn) => {
+			await turn.checkpoint({ type: 'tool_started', id: 'c1', name: 'run_job' });
+			return [text('Check the job outcome.')];
+		});
+		const reviewed = await service.resume(
+			pid,
+			alice,
+			id,
+			async (_messages, turn) => {
+				await turn.checkpoint({ type: 'paused', reason: 'context_limit' });
+				return [text('Reached the context limit.')];
+			},
+			{ acknowledgeUncertain: true },
+		);
+		expect(reviewed.continuation?.status).toBe('paused');
+		await expect(service.resume(pid, alice, id, answer('Done'))).resolves.toMatchObject({
+			messages: expect.arrayContaining([expect.objectContaining({ parts: [text('Done')] })]),
+		});
+	});
+
+	it('offers a review for stored paused tasks that still have unresolved calls', async () => {
+		const bucket = new MemoryBucket();
+		const service = new ConversationService(bucket);
+		const created = await service.create(pid, alice);
+		const paused = {
+			status: 'paused',
+			reason: 'context_limit',
+			task: 'deploy',
+			observations: [],
+			unresolved_calls: [{ id: 'turn:c1', name: 'run_job' }],
+		};
+		await bucket.put(
+			paths.conversation(pid, alice, created.id),
+			JSON.stringify({ ...created, continuation: paused }),
+		);
+
+		expect((await service.get(pid, alice, created.id)).continuation).toEqual({
+			...paused,
+			status: 'needs_review',
+		});
+	});
+
+	it('requires review when a runner disappears between a pause checkpoint and final save', async () => {
+		let now = Date.now();
+		const service = new ConversationService(new MemoryBucket(), () => now, {
+			leaseDurationMs: 60_000,
+		});
+		const { id } = await service.create(pid, alice);
+		const held = heldTurn();
+		const stale = service.send(pid, alice, id, 'deploy', held.complete);
+		const turn = await held.entered;
+		await turn.checkpoint({ type: 'tool_started', id: 'c1', name: 'run_job' });
+		await turn.checkpoint({ type: 'paused', reason: 'tool_limit' });
+		now += 61_000;
+		const recovered = await service.get(pid, alice, id);
+		held.release.resolve([text('late answer')]);
+		await expect(stale).rejects.toBeInstanceOf(PreconditionFailedError);
+		expect(recovered.continuation).toMatchObject({
+			status: 'needs_review',
+			unresolved_calls: [{ name: 'run_job' }],
+		});
+		expect(recovered.pending).toBeUndefined();
 	});
 
 	it('keeps acknowledged uncertain calls listed when the resumed turn fails too', async () => {

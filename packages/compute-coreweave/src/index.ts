@@ -49,6 +49,12 @@
  * config layer defaults it).
  */
 import {
+	DirectFileError,
+	directFiles,
+	readFileRanges,
+	writeFileRanges,
+} from '@marimo-hub/compute-commons/node';
+import {
 	CWSandboxConfigurationError,
 	CWSandboxFailedError,
 	CWSandboxNotFoundError,
@@ -93,6 +99,7 @@ import {
 	WRITE_BATCH_CONCURRENCY,
 	readBoundedFile,
 	readBoundedFiles,
+	MAX_READ_BATCH_FILES,
 	collectBoundedOutput,
 	LAUNCH_MARKER_GRACE_MS,
 	launchTimeoutResult,
@@ -327,8 +334,11 @@ const AWS_CONFIG_BOOTSTRAP =
 export function coreWeaveProfileResources(
 	resources: ComputeResources | undefined,
 	base?: ResourceOptions,
+	multiplier = 1,
 ): ResourceOptions | undefined {
 	if (!resources) return base;
+	if (!Number.isSafeInteger(multiplier) || multiplier < 1)
+		throw new RangeError('Profile limit multiplier must be a positive integer');
 	const { cpu, memoryBytes, gpu } = resources;
 	const [type, count = '1'] = gpu?.split(':') ?? [];
 	const allocation = type
@@ -337,14 +347,16 @@ export function coreWeaveProfileResources(
 	if (cpu === undefined && memoryBytes === undefined) {
 		return type ? { ...base, ...allocation } : base;
 	}
-	const values = {
-		...(cpu !== undefined && { cpu: String(cpu) }),
-		...(memoryBytes !== undefined && { memory: `${Math.ceil(memoryBytes / 1024 ** 2)}Mi` }),
-	};
+	const values = (factor: number) => ({
+		...(cpu !== undefined && { cpu: String(cpu * factor) }),
+		...(memoryBytes !== undefined && {
+			memory: `${Math.ceil((memoryBytes * factor) / 1024 ** 2)}Mi`,
+		}),
+	});
 	const { gpu: baseGpu, ...prior } = base ?? {};
 	return {
-		requests: { ...('requests' in prior ? prior.requests : prior), ...values },
-		limits: { ...('limits' in prior ? prior.limits : prior), ...values },
+		requests: { ...('requests' in prior ? prior.requests : prior), ...values(1) },
+		limits: { ...('limits' in prior ? prior.limits : prior), ...values(multiplier) },
 		...(baseGpu && { gpu: baseGpu }),
 		...allocation,
 	};
@@ -422,6 +434,9 @@ export interface CoreWeaveConfig {
 	resolveExposedUrl?: (sandbox: CoreWeaveSandbox, port: number) => Promise<string>;
 	/** Optional CPU/memory request (and limit) for each sandbox. */
 	resources?: ResourceOptions;
+	/** Multiply profile CPU and memory limits without changing placement or GPU count. */
+	profileLimitMultiplier?: number;
+	annotations?: Record<string, string>;
 	/**
 	 * Hard cap on sandbox lifetime. Belt-and-suspenders orphan protection.
 	 * The CoreWeave SDK takes seconds directly (unlike e2b, which wants ms).
@@ -604,7 +619,7 @@ async function waitUntilRunning(
 
 let PROC_SEQ = 0;
 
-function reconnectSandboxId(reference: string, hubId: SandboxId): string | undefined {
+export function reconnectSandboxId(reference: string, hubId: SandboxId): string | undefined {
 	try {
 		if (reference.length > 4096) throw new Error('Reference exceeds size limit');
 		const value: unknown = JSON.parse(reference);
@@ -639,12 +654,15 @@ const emptyCounters = {
 	status_polls: 0,
 };
 
+type InputOptions = ExecOptions & { direct?: boolean };
+
 class CoreWeaveSandboxInstance implements SandboxInstance {
 	readonly supportsBucketMount = false;
 	readonly supportsLaunchSetupOutput = true;
 	private readonly idTag: string;
 	private readonly kernelPort: number;
 	private sandbox?: CoreWeaveSandbox;
+	private reconnecting?: Promise<CoreWeaveSandbox>;
 	private readonly reconnectId?: string;
 	private readonly invalidReference: boolean = false;
 	private lastEnsureTimings?: Timings;
@@ -712,6 +730,14 @@ class CoreWeaveSandboxInstance implements SandboxInstance {
 		// the member after repeated failures.
 		this.assertValidReference();
 		if (this.sandbox) return this.sandbox;
+		if (!this.existingOnly) return this.resolveSandbox();
+		// A page read and a lifecycle probe can be the first commands on the same handle.
+		return (this.reconnecting ??= this.resolveSandbox().finally(() => {
+			this.reconnecting = undefined;
+		}));
+	}
+
+	private async resolveSandbox(): Promise<CoreWeaveSandbox> {
 		this.environment.invalidate();
 		// find = the reconnect lookup, create = the API accepting the start request,
 		// boot = reaching `running` (cold start + image pull). create and boot are
@@ -745,7 +771,7 @@ class CoreWeaveSandboxInstance implements SandboxInstance {
 			(sandbox.sandboxId !== this.reconnectId ||
 				(sandbox.tags?.length && !sandbox.tags.includes(this.idTag)))
 		) {
-			throw new NotFoundError('CoreWeave saved sandbox is no longer available');
+			throw new Error('CoreWeave saved sandbox is no longer available (identity mismatch)');
 		}
 		if (
 			(this.reconnectId && sandbox.status !== 'running') ||
@@ -787,6 +813,7 @@ class CoreWeaveSandboxInstance implements SandboxInstance {
 		logEvent(
 			{
 				event: 'coreweave_ensure',
+				backend_id: sandbox.sandboxId,
 				sandbox_id: this.id,
 				reconnected: !fresh,
 				...(this.reconnectId ? { reconnect_by_reference: true } : {}),
@@ -857,7 +884,9 @@ class CoreWeaveSandboxInstance implements SandboxInstance {
 	/** Find a live sandbox tagged with our id (tags are a request-side filter only). */
 	private async findByOurId(): Promise<SandboxInfo | undefined> {
 		// Listing is active-only by default (`showTerminated` opts in to more).
-		const { sandboxes } = await this.client.list({ tags: [this.idTag] });
+		const { sandboxes, nextPageToken } = await this.client.list({ tags: [this.idTag] });
+		// We cannot infer absence or safely choose a replacement from a partial lookup.
+		if (nextPageToken) throw new Error('Incomplete CoreWeave sandbox lookup');
 		return sandboxes.find((s) => !isDeadStatus(s.status));
 	}
 
@@ -894,6 +923,7 @@ class CoreWeaveSandboxInstance implements SandboxInstance {
 			containerImage: this.config.image ?? DEFAULT_CONTAINER_IMAGE,
 			services: this.kernelServices(),
 			tags: [this.config.ownerTag ?? DEFAULT_OWNER_TAG, this.idTag],
+			...(this.config.annotations ? { annotations: this.config.annotations } : {}),
 			// Targets the caller's CKS cluster (the SDK co-emits CKS mode).
 			// Without it a v1 create schedules on the managed serverless pool.
 			...(this.config.runnerId ? { runnerIds: [this.config.runnerId] } : {}),
@@ -931,6 +961,7 @@ class CoreWeaveSandboxInstance implements SandboxInstance {
 			...(this.config.resources ? { resources: this.config.resources } : {}),
 			services: this.kernelServices(),
 			tags: [this.config.ownerTag ?? DEFAULT_OWNER_TAG, this.idTag],
+			...(this.config.annotations ? { annotations: this.config.annotations } : {}),
 			...(this.config.runnerId ? { runnerIds: [this.config.runnerId] } : {}),
 			...(this.config.maxLifetimeSeconds
 				? { maxLifetimeSeconds: this.config.maxLifetimeSeconds }
@@ -1000,20 +1031,28 @@ class CoreWeaveSandboxInstance implements SandboxInstance {
 
 	private async runRaw(
 		cmd: string,
-		input: string | Uint8Array,
-		options?: ExecOptions,
+		input: string | Uint8Array | undefined,
+		options?: InputOptions,
 	): Promise<{ result: ExecResult; exitCode: number | undefined }> {
 		const sandbox = await this.ensure();
 		this.counters.stream_execs++;
+		// A fingerprint or cleanup can exit before the SDK receives its stdin-ready frame.
+		const needsInput = input !== undefined;
 		const process = await this.dataplane(() =>
 			sandbox.commands.start(['sh', '-c', cmd], {
-				stdin: true,
+				stdin: needsInput,
 				timeoutMs: options?.timeout ?? 10_000,
 				bufferedMaxKiB: 0,
 			}),
-		);
+		).catch((error: unknown) => {
+			if (options?.direct) throw new DirectFileError('command_start');
+			throw error;
+		});
 		try {
-			if (!process.stdin) throw new Error('Sandbox command does not support stdin');
+			if (needsInput && !process.stdin) {
+				if (options?.direct) throw new DirectFileError('stdin');
+				throw new Error('Sandbox command does not support stdin');
+			}
 			const output = collectBoundedOutput(
 				{
 					stdout: iterableToStream(process.stdout),
@@ -1025,13 +1064,19 @@ class CoreWeaveSandboxInstance implements SandboxInstance {
 			output.catch(() => {});
 			const stdin = process.stdin;
 			const sending = (async () => {
+				if (!needsInput || !stdin) return;
 				await stdin.write(input, { timeoutMs: options?.timeout ?? 10_000 });
 				await stdin.close({ timeoutMs: options?.timeout ?? 10_000 });
 			})();
 			const [, { stdout, stderr, result }] = await Promise.all([
 				sending.catch((error: unknown) => {
 					// A missing receiver can exit before the SDK accepts stdin.
-					if (process.poll() !== 127) throw error;
+					if (process.poll() === 127) return;
+					if (options?.direct)
+						throw new DirectFileError(
+							error instanceof CWSandboxTimeoutError ? 'stdin_timeout' : 'stdin',
+						);
+					throw error;
 				}),
 				output,
 			]);
@@ -1044,7 +1089,11 @@ class CoreWeaveSandboxInstance implements SandboxInstance {
 		}
 	}
 
-	async execInput(cmd: string, input: Uint8Array, options?: ExecOptions): Promise<ExecResult> {
+	async execInput(
+		cmd: string,
+		input: Uint8Array | undefined,
+		options?: InputOptions,
+	): Promise<ExecResult> {
 		await this.ensure();
 		this.execCount++;
 		const { result } = await this.runRaw(this.takeBootstrap(cmd), input, options);
@@ -1084,7 +1133,7 @@ class CoreWeaveSandboxInstance implements SandboxInstance {
 				);
 				return execResult(result.exitCode === 0, stdout, stderr);
 			} finally {
-				void cancelLaunchProcess(proc);
+				await cancelLaunchProcess(proc);
 			}
 		}
 		const command = await this.withEnv(cmd);
@@ -1104,9 +1153,21 @@ class CoreWeaveSandboxInstance implements SandboxInstance {
 		return iterableToStream(proc.stdout);
 	}
 
+	readonly directFiles = directFiles((cmd, input, options) =>
+		this.execInput(cmd, input.length > 0 ? input : undefined, { ...options, direct: true }),
+	);
+
+	readFileStream(path: string, size: number, version?: string) {
+		return readFileRanges(path, size, this.exec.bind(this), version);
+	}
+	writeFileStream(path: string, chunks: AsyncIterable<Uint8Array>, size: number) {
+		return writeFileRanges(path, chunks, size, this.execInput.bind(this));
+	}
 	async readFileBounded(path: string, options: BoundedReadOptions): Promise<ReadFileResult> {
 		return readBoundedFile(path, options, (command, limits) => this.exec(command, limits));
 	}
+
+	readonly maxReadBatchFiles = MAX_READ_BATCH_FILES;
 
 	async readFilesBounded(
 		paths: readonly string[],
@@ -1333,15 +1394,20 @@ class CoreWeaveSandboxInstance implements SandboxInstance {
 	}
 
 	async listFiles(path: string, options?: ListFilesOptions): Promise<ListFilesResult> {
-		// Best-effort: the SDK files namespace has no list, so shell out via `find`.
-		// Used by `captureWorkspace` on teardown to enumerate the working dir under
-		// PERSIST_WORKSPACE=workspace.
+		// A truncated listing would turn unseen entries into mirror deletions.
+		const end = '\0LIST_COMPLETE';
 		try {
-			const res = await this.exec(buildFindFilesCommand(path, options));
+			const res = await this.exec(
+				`${buildFindFilesCommand(path, options)} && printf '\\0LIST_COMPLETE'`,
+				{ timeout: 30000, maxOutputBytes: 16 * 1024 * 1024 },
+			);
 			if (!res.success) {
 				return listFilesFailure(classifyListFilesFailure(res));
 			}
-			return { success: true, files: parseFindFilesOutput(res.stdout, path, options) };
+			if (!res.stdout.endsWith(end)) return listFilesFailure('LIST_FAILED');
+			const listing = res.stdout.slice(0, -end.length);
+			if (listing && !listing.endsWith('\0')) return listFilesFailure('LIST_FAILED');
+			return { success: true, files: parseFindFilesOutput(listing, path, options) };
 		} catch {
 			return listFilesFailure('BACKEND_ERROR');
 		}
@@ -1669,6 +1735,24 @@ class CoreWeaveSandboxInstance implements SandboxInstance {
 		return { url };
 	}
 
+	async isAbsent(): Promise<boolean> {
+		this.assertValidReference();
+		if (!this.reconnectId) return !(await this.findByOurId());
+		try {
+			const current = await this.client.fromId(this.reconnectId);
+			if (
+				current.sandboxId !== this.reconnectId ||
+				(current.tags?.length && !current.tags.includes(this.idTag)) ||
+				!current.status
+			)
+				throw new Error('Cannot verify CoreWeave sandbox identity or status');
+			return isDeadStatus(current.status);
+		} catch (error) {
+			if (error instanceof CWSandboxNotFoundError) return true;
+			throw error;
+		}
+	}
+
 	async destroy(): Promise<void> {
 		// A late publication must settle before ingress removal.
 		await Promise.allSettled(this.exposures.values());
@@ -1805,12 +1889,22 @@ export class CoreWeaveCompute implements SandboxProvider {
 			// bootstrap would abort in-sandbox, after the boot wait.
 			throw new Error('A CoreWeave user-home template is required for personal storage');
 		}
-		const resources = coreWeaveProfileResources(options?.resources, this.config.resources);
+		const resources = coreWeaveProfileResources(
+			options?.resources,
+			this.config.resources,
+			this.config.profileLimitMultiplier,
+		);
 		const config =
-			options?.image || resources !== this.config.resources || options?.userHome
+			options?.annotations ||
+			options?.image ||
+			resources !== this.config.resources ||
+			options?.userHome
 				? {
 						...this.config,
 						...(options?.image ? { image: options.image } : {}),
+						...(options?.annotations
+							? { annotations: { ...this.config.annotations, ...options.annotations } }
+							: {}),
 						...(options?.userHome ? { templateId: this.config.userHomeTemplateId } : {}),
 						resources,
 					}

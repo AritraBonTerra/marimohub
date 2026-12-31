@@ -12,6 +12,55 @@ const metaKey = 'projects/p/notebooks/n/meta.json';
 const artifactKey = 'projects/p/notebooks/n/workspace/data.json';
 
 describe('logical storage', () => {
+	it('only signs artifact operations', async () => {
+		const directTransfers = { upload: vi.fn(), download: vi.fn() };
+		const raw = Object.assign(new MemoryBucket(), { directTransfers });
+		const { logicalBucket, artifacts } = createLogicalStorage(raw, new MemoryBucket(), {
+			namespace: 'test',
+			epoch: 1,
+		});
+		for (const bucket of [logicalBucket, artifacts]) {
+			expect(() => bucket.directTransfers!.download(metaKey, 'etag')).toThrow('artifact key');
+			expect(() =>
+				bucket.directTransfers!.upload(metaKey, 1, 'digest', undefined, async () => {}),
+			).toThrow('artifact key');
+			await bucket.directTransfers!.download(artifactKey, 'etag');
+		}
+		expect(directTransfers.download).toHaveBeenCalledTimes(2);
+		expect(directTransfers.upload).not.toHaveBeenCalled();
+	});
+
+	it('keeps host editor settings in object storage with split metadata', async () => {
+		const { raw, logicalBucket, metadata } = fixture();
+		const key = 'user-configs/user_1/marimo.toml';
+		await logicalBucket.put(key, '[display]');
+		expect(await (await logicalBucket.get(key))?.text()).toBe('[display]');
+		expect(await raw.head(key)).not.toBeNull();
+		expect(await metadata.head(key)).toBeNull();
+		expect(() => logicalBucket.get('user-configs/user_1/unknown')).toThrow('Unclassified');
+	});
+
+	it('routes only retained source for valid project and notebook IDs to artifacts', async () => {
+		const { raw, logicalBucket, metadata } = fixture();
+		const prefix = 'retained-source/proj-0123456789abcdef';
+		for (const id of ['nb_legacy', 'nb-0123456789abcdef']) {
+			const key = `${prefix}/${id}/notebook.py`;
+			await logicalBucket.put(key, 'source', { onlyIfNotExists: true });
+			expect(await (await raw.get(key))?.text()).toBe('source');
+			expect(await metadata.head(key)).toBeNull();
+			await logicalBucket.delete(key);
+			expect(await raw.head(key)).toBeNull();
+		}
+		for (const key of [
+			'retained-source/../nb_legacy/notebook.py',
+			`${prefix}/../notebook.py`,
+			`${prefix}/nb_legacy/data.csv`,
+			`${prefix}/nb_legacy/sub/notebook.py`,
+		]) {
+			expect(() => logicalBucket.get(key)).toThrow('Unclassified');
+		}
+	});
+
 	it('preserves bucket-only identity and arbitrary keys', async () => {
 		const bucket = new MemoryBucket();
 		const storage = bucketStorage(bucket);
@@ -162,7 +211,8 @@ describe('logical storage', () => {
 			complete: vi.fn(async () => raw.put(artifactKey, 'parts')),
 			abort: vi.fn(async () => {}),
 		};
-		const source = Object.assign(raw, { putStream, multipart });
+		const getStream = vi.fn(async () => null);
+		const source = Object.assign(raw, { getStream, putStream, multipart });
 		const { logicalBucket } = createLogicalStorage(source, new MemoryBucket(), {
 			namespace: 'test',
 			epoch: 1,
@@ -170,6 +220,9 @@ describe('logical storage', () => {
 		async function* chunks() {
 			yield new Uint8Array([1]);
 		}
+		await logicalBucket.getStream!(artifactKey);
+		expect(getStream).toHaveBeenCalledWith(artifactKey);
+		expect(() => logicalBucket.getStream!(metaKey)).toThrow();
 		await logicalBucket.putStream!(artifactKey, chunks(), 1);
 		expect(putStream).toHaveBeenCalledOnce();
 		expect(() => logicalBucket.putStream!(metaKey, chunks(), 1)).toThrow();

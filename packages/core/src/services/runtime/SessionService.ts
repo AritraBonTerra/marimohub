@@ -1,8 +1,18 @@
-import type { IndexedSessionRecords, MetadataTransactions } from '../../ports/metadata';
+import { compareAfter, takeOrdered } from '../../internal/selection';
+import type {
+	IndexedSessionRecords,
+	MetadataTransactions,
+	SessionRecordQuery,
+} from '../../ports/metadata';
 import { metadataScope } from '../../ports/metadata';
+import { SessionCapacity } from './lifecycleMetrics';
 import { admissionCaps, assertAdmissionRank, EditorClaimLostError } from './admission';
 import type { EditorAdmissionPolicy } from './admission';
-import { readLocalPublication, publishLocalSource } from '../content/localPublication';
+import {
+	readLocalPublication,
+	publishLocalSource,
+	PublicationConflictError,
+} from '../content/localPublication';
 import type { LocalPublicationToken } from '../content/localPublication';
 import { withAbortSignal } from '../../async';
 import { SingleFlight } from '../../cache';
@@ -17,10 +27,16 @@ import { noopMetrics } from '../../ports/metrics';
 import type { Metrics } from '../../ports/metrics';
 import { BUCKET_SCAN_CONCURRENCY, MARIMO_PORT, SANDBOX_STARTUP_PHASES } from '../../constants';
 import type { EditorSandboxSharing, SandboxStartupPhase, SessionMode } from '../../constants';
-import { KeyedSerialQueue, mapWithConcurrency } from '../../concurrency';
+import {
+	KeyedSerialQueue,
+	forEachWithConcurrency,
+	mapWithConcurrency,
+	prefetchOne,
+} from '../../concurrency';
 import { Millis, sleep } from '../../duration';
 import { EtagRecordCache } from '../../etagRecordCache';
 import {
+	ResourceExhaustedError,
 	ConflictError,
 	StartupCompletionExpiredError,
 	EditSessionChangedError,
@@ -80,7 +96,7 @@ import {
 } from './sessionState';
 import type { SessionAudience } from './sessionState';
 import { sha256Hex } from '../../internal/sha256';
-import { deleteByPrefix, listAllObjects } from '../catalog/storage';
+import { deleteByPrefix, iterateBucketPages, scanBucketRecords } from '../catalog/storage';
 import { appPoolReaders, appPoolStores } from './AppPoolStore';
 import { pullSourceRootPath, sandboxWorkspaceLayout } from './workspaceLayout';
 
@@ -155,8 +171,15 @@ function runningSession(
 	};
 }
 
+export interface InitiatorLimits {
+	maxNotebooks: number;
+	maxGpuNotebooks: number;
+}
+
 export interface CreateSessionInput {
+	initiatorLimits?: InitiatorLimits;
 	initiator_id?: UserId;
+	isolated_editor?: true;
 	origin?: Session['origin'];
 	idle_timeout_ms?: number;
 	notebook_id: NotebookId;
@@ -190,6 +213,7 @@ export interface CreateSessionInput {
 }
 
 export const SURFACE_START_LEASE_MS = Millis.minutes(3);
+const SURFACE_STOP_LEASE_MS = Millis.minutes(3);
 
 const HEARTBEAT_TTL_MS = Millis.minutes(5);
 const TERMINAL_RETENTION_MS = Millis.hours(24);
@@ -261,6 +285,11 @@ const byCapOrder = (a: Session, b: Session) =>
 	a.started_at.localeCompare(b.started_at) ||
 	a.session_id.localeCompare(b.session_id);
 
+type ScanScope = Pick<
+	SessionRecordQuery,
+	'notebookId' | 'userId' | 'initiatorId' | 'unreclaimedOnly'
+>;
+
 type CapScope = 'user' | 'project';
 
 /** `owner` fails closed only for invalid records whose raw `user_id` names that user. */
@@ -285,11 +314,27 @@ function hasUnreclaimedSandbox(session: Session): boolean {
 	return !!session.sandbox_id && !session.sandbox_reclaimed_at;
 }
 
-type StopEligibility = Pick<Session, 'status' | 'expires_at' | 'last_heartbeat'>;
+type StopEligibility = Pick<
+	Session,
+	'status' | 'expires_at' | 'last_heartbeat' | 'sandbox_id' | 'reconnect_reference'
+>;
+
+export interface SessionStopRequest {
+	key?: string;
+	requestedBy?: UserId;
+	previousId?: string;
+	force?: boolean;
+	requireWorkspace?: boolean;
+	trigger?: SessionStopAttempt['trigger'];
+	unreachableEditorGraceMs?: number;
+	eligibility?: StopEligibility;
+}
 
 function sameStopEligibility(current: Session, observed: StopEligibility): boolean {
 	return (
 		current.status === observed.status &&
+		current.sandbox_id === observed.sandbox_id &&
+		current.reconnect_reference === observed.reconnect_reference &&
 		current.last_heartbeat === observed.last_heartbeat &&
 		current.expires_at === observed.expires_at
 	);
@@ -484,6 +529,46 @@ export class SessionService {
 		return (await this.createSessionWithEtag(input)).value;
 	}
 
+	// An app and an editor for the same notebook share a slot. Count actual
+	// allocations across projects, including those still waiting for teardown.
+	async assertInitiatorCapacity(
+		input: Pick<
+			CreateSessionInput,
+			'session_id' | 'initiator_id' | 'project_id' | 'notebook_id' | 'compute_resources'
+		>,
+		limits: InitiatorLimits,
+	): Promise<void> {
+		const initiatorId = input.initiator_id;
+		if (!initiatorId) throw new ConflictError('Session initiator required');
+		const sessions = await this.scanPrefix(paths.sessionsPrefix, (s) => s, {
+			scope: { initiatorId, unreclaimedOnly: true },
+			invalidRecords: 'throw',
+			filter: (s) =>
+				s.initiator_id === initiatorId &&
+				s.session_id !== input.session_id &&
+				hasUnreclaimedSandbox(s),
+		});
+		// Another start for this target can be visible before either wins admission.
+		const target = JSON.stringify([input.project_id, input.notebook_id]);
+		const notebooks = new Set([target]);
+		const gpu = new Set<string>();
+		for (const s of sessions) {
+			const key = JSON.stringify([s.project_id, s.notebook_id]);
+			notebooks.add(key);
+			if (s.compute_resources?.gpu) gpu.add(key);
+		}
+		if (notebooks.size > limits.maxNotebooks)
+			throw new ResourceExhaustedError(
+				`Running notebook limit reached (${limits.maxNotebooks}). Stop another notebook first.`,
+				'initiator',
+			);
+		if (input.compute_resources?.gpu && gpu.add(target).size > limits.maxGpuNotebooks)
+			throw new ResourceExhaustedError(
+				`GPU notebook limit reached (${limits.maxGpuNotebooks}). Stop another GPU notebook first.`,
+				'gpu',
+			);
+	}
+
 	async createSessionWithEtag(
 		input: CreateSessionInput,
 		admission?: EditorAdmissionPolicy,
@@ -493,6 +578,9 @@ export class SessionService {
 			return this.transactions.run(
 				[
 					metadataScope('user', input.user_id),
+					...(input.initiatorLimits && input.initiator_id
+						? [metadataScope('user', input.initiator_id)]
+						: []),
 					metadataScope('project', input.project_id),
 					metadataScope('notebook', input.project_id, input.notebook_id),
 				],
@@ -526,6 +614,8 @@ export class SessionService {
 						)
 							throw new ConflictError('Session policy changed; retry admission');
 					}
+					if (input.initiatorLimits)
+						await owner.assertInitiatorCapacity(input, input.initiatorLimits);
 					const created = await owner.createSessionWithEtag(stable);
 					if (admission) {
 						for (const cap of admissionCaps('edit', admission)) {
@@ -542,7 +632,7 @@ export class SessionService {
 							input.notebook_id,
 							created.value.session_id,
 							input.editor_sandbox_sharing ?? 'shared',
-							input.user_id,
+							input.isolated_editor ? undefined : input.user_id,
 						);
 						if (!claim.claimed && claim.claim.session_id)
 							throw new EditorClaimLostError(claim.claim.session_id);
@@ -584,6 +674,7 @@ export class SessionService {
 			project_id: input.project_id,
 			user_id: input.user_id,
 			...(input.initiator_id !== undefined && { initiator_id: input.initiator_id }),
+			...(input.isolated_editor && { isolated_editor: true as const }),
 			status: 'starting',
 			status_changed_at: now,
 			started_at: now,
@@ -920,6 +1011,8 @@ export class SessionService {
 	async extendExpiry(projectId: ProjectId, id: SessionId, newExpiresAt: string): Promise<Session> {
 		return this.mutate(projectId, id, (session) => {
 			if (isTerminal(session.status) || session.status === 'terminating') return null;
+			if (session.expires_at && Date.parse(session.expires_at) >= Date.parse(newExpiresAt))
+				return null;
 			return { ...session, expires_at: newExpiresAt };
 		});
 	}
@@ -976,7 +1069,7 @@ export class SessionService {
 				await owner.assertCaptureOwnership(session, stopLease);
 				const cutoff = await owner.getVersionPruneCutoff(token.projectId, token.notebookId);
 				if (cutoff && versionId <= cutoff)
-					throw new ConflictError('Captured version has been pruned');
+					throw new PublicationConflictError('Captured version has been pruned', 'version_pruned');
 				await publishLocalSource(tx.records, token, versionId, versions);
 				await owner.recordDurableCapture(session, at, versionId);
 			},
@@ -1200,15 +1293,7 @@ export class SessionService {
 	async requestStop(
 		projectId: ProjectId,
 		id: SessionId,
-		request: {
-			key?: string;
-			requestedBy?: UserId;
-			previousId?: string;
-			force?: boolean;
-			trigger?: SessionStopAttempt['trigger'];
-			unreachableEditorGraceMs?: number;
-			eligibility?: StopEligibility;
-		} = {},
+		request: SessionStopRequest = {},
 	): Promise<Session> {
 		const attemptId = crypto.randomUUID();
 		return this.mutate(projectId, id, (current) => {
@@ -1217,9 +1302,9 @@ export class SessionService {
 			// A retained runtime can resume without changing its stop ID.
 			if (
 				request.trigger === 'reconcile' &&
-				request.requestedBy &&
 				request.previousId &&
-				(!isInactive(current.status) || previous?.id !== request.previousId)
+				((request.requestedBy && !isInactive(current.status)) ||
+					previous?.id !== request.previousId)
 			)
 				return null;
 			if (request.unreachableEditorGraceMs !== undefined) {
@@ -1270,6 +1355,10 @@ export class SessionService {
 					previous_id: request.previousId,
 					trigger: request.trigger ?? 'interactive',
 					force: !!request.force,
+					// A retry or a different worker must not weaken the original save requirement.
+					...(!request.force && (request.requireWorkspace || previous?.require_workspace)
+						? { require_workspace: true as const }
+						: {}),
 					eligible_heartbeat: current.last_heartbeat,
 					eligible_expires_at: current.expires_at,
 					requested_at: now,
@@ -1368,6 +1457,7 @@ export class SessionService {
 				| 'version_id'
 			>
 		>,
+		receiptToken?: string,
 	): Promise<Session> {
 		return this.mutate(session.project_id, session.session_id, (current) => {
 			const stop = current.stop;
@@ -1378,6 +1468,20 @@ export class SessionService {
 				Date.parse(stop.lease_expires_at ?? '') <= Date.now()
 			)
 				throw new ConflictError('The stop attempt lease is no longer owned by this request');
+			// A save can arrive while another replica reads the supervisor's journal.
+			// Check the capture pair in the same CAS that authorizes cleanup.
+			if (
+				receiptToken !== undefined &&
+				(stop.runtime_token !== receiptToken ||
+					stop.outcome !== 'durable' ||
+					stop.runtime_state !== 'paused' ||
+					!stop.captured_at ||
+					!stop.version_id ||
+					current.save_dirty ||
+					current.last_durable_capture?.at !== stop.captured_at ||
+					current.last_durable_capture.version_id !== stop.version_id)
+			)
+				throw new ConflictError('The stop receipt no longer matches the durable capture');
 			const ended = update.outcome && ['stopped', 'retained', 'uncertain'].includes(update.outcome);
 			const resumed = ended && update.outcome !== 'stopped' && update.runtime_state === 'running';
 			return {
@@ -1495,7 +1599,13 @@ export class SessionService {
 		const session = await this.mutate(projectId, id, (current) => {
 			const existing = current.surfaces?.[surface];
 			previousStatus = existing?.status;
-			transitioned = existing?.status !== 'stopping' && existing?.status !== 'stopped';
+			const now = Date.now();
+			const staleStop =
+				current.status === 'running' &&
+				existing?.attempt_started_at !== undefined &&
+				now - Date.parse(existing.attempt_started_at) >= SURFACE_STOP_LEASE_MS;
+			transitioned =
+				existing?.status !== 'stopped' && (existing?.status !== 'stopping' || staleStop);
 			if (!transitioned) return null;
 			const cancelledAttemptId =
 				existing?.status === 'starting' ? existing.attempt_id : existing?.cancelled_attempt_id;
@@ -1506,7 +1616,7 @@ export class SessionService {
 					[surface]: {
 						status: 'stopping',
 						attempt_id: attemptId,
-						attempt_started_at: new Date().toISOString(),
+						attempt_started_at: new Date(now).toISOString(),
 						...(cancelledAttemptId ? { cancelled_attempt_id: cancelledAttemptId } : {}),
 					},
 				},
@@ -1834,11 +1944,15 @@ export class SessionService {
 	}
 
 	/** Project-scoped scans cost O(that project's sessions), not O(all sessions). */
-	private async scanProject<T>(
+	private scanProject(
 		projectId: ProjectId,
-		handle: (session: Session, obj: BucketObject, etag: string) => T | Promise<T>,
-	): Promise<Awaited<T>[]> {
-		return this.scanPrefix(paths.sessionsForProject(projectId), handle);
+		filter: (session: Session) => boolean,
+		scope?: ScanScope,
+	): Promise<Session[]> {
+		return this.scanPrefix(paths.sessionsForProject(projectId), (session) => session, {
+			filter,
+			scope,
+		});
 	}
 
 	/**
@@ -1848,16 +1962,28 @@ export class SessionService {
 	private async scanPrefix<T>(
 		prefix: string,
 		handle: (session: Session, obj: BucketObject, etag: string) => T | Promise<T>,
-		invalidRecords: InvalidRecords = 'skip',
-		filter: (session: Session) => boolean = () => true,
-		signal?: AbortSignal,
-		userId?: UserId,
+		{
+			invalidRecords = 'skip',
+			filter = () => true,
+			signal,
+			scope = {},
+		}: {
+			invalidRecords?: InvalidRecords;
+			filter?: (session: Session, object: BucketObject) => boolean;
+			signal?: AbortSignal;
+			scope?: ScanScope;
+		} = {},
 	): Promise<Awaited<T>[]> {
+		const matches = (session: Session, object: BucketObject) =>
+			(scope.userId === undefined || session.user_id === scope.userId) &&
+			(scope.notebookId === undefined || session.notebook_id === scope.notebookId) &&
+			filter(session, object);
 		const indexed = this.sessionRecords;
 		const bucket = this.bucket;
 		async function* pages(): AsyncGenerator<(BucketObject | BucketObjectBody)[]> {
 			if (!indexed) {
-				yield await listAllObjects(bucket, prefix, signal);
+				for await (const page of prefetchOne(iterateBucketPages(bucket, { prefix }, signal)))
+					yield page.objects;
 				return;
 			}
 			let cursor: string | undefined;
@@ -1868,7 +1994,7 @@ export class SessionService {
 						prefix === paths.sessionsPrefix
 							? undefined
 							: ProjectId.parse(prefix.slice(paths.sessionsPrefix.length, -1)),
-					userId,
+					...scope,
 					limit: 1000,
 					cursor,
 				});
@@ -1881,7 +2007,8 @@ export class SessionService {
 			const scanned = await mapWithConcurrency(objects, BUCKET_SCAN_CONCURRENCY, async (obj) => {
 				signal?.throwIfAborted();
 				const cached = this.recordCache.get(obj.key, obj.etag);
-				if (cached) return filter(cached) ? handle(structuredClone(cached), obj, obj.etag) : SKIP;
+				if (cached)
+					return matches(cached, obj) ? handle(structuredClone(cached), obj, obj.etag) : SKIP;
 				const body = 'bytes' in obj ? obj : await this.bucket.get(obj.key);
 				signal?.throwIfAborted();
 				if (!body) {
@@ -1914,7 +2041,7 @@ export class SessionService {
 					return SKIP;
 				}
 				this.recordCache.set(obj.key, body.etag, session);
-				return filter(session) ? handle(structuredClone(session), obj, body.etag) : SKIP;
+				return matches(session, obj) ? handle(structuredClone(session), obj, body.etag) : SKIP;
 			});
 			results.push(...scanned.filter((r): r is Awaited<T> => r !== SKIP));
 		}
@@ -1922,9 +2049,8 @@ export class SessionService {
 	}
 
 	async inspectSessions(): Promise<{ sessions: Session[]; incomplete: boolean }> {
-		const objects = await listAllObjects(this.bucket, paths.sessionsPrefix);
 		let incomplete = false;
-		const records = await mapWithConcurrency(objects, BUCKET_SCAN_CONCURRENCY, async (object) => {
+		const records = await scanBucketRecords(this.bucket, paths.sessionsPrefix, async (object) => {
 			const record = await readForInspection(
 				this.bucket,
 				object.key,
@@ -1937,22 +2063,19 @@ export class SessionService {
 			}
 			return record;
 		});
-		return { sessions: records.filter((record) => record !== null), incomplete };
+		return { sessions: records, incomplete };
 	}
 
 	async listSessions(notebookId?: NotebookId): Promise<Session[]> {
-		const sessions = await this.scanSessions((session) => session);
-		return notebookId ? sessions.filter((s) => s.notebook_id === notebookId) : sessions;
+		return this.scanPrefix(paths.sessionsPrefix, (session) => session, { scope: { notebookId } });
 	}
 
 	async listByProject(projectId: ProjectId, notebookId?: NotebookId): Promise<Session[]> {
 		// Cleanup cannot prove reclamation when a session record is unreadable.
-		const sessions = await this.scanPrefix(
-			paths.sessionsForProject(projectId),
-			(session) => session,
-			'throw',
-		);
-		return notebookId ? sessions.filter((session) => session.notebook_id === notebookId) : sessions;
+		return this.scanPrefix(paths.sessionsForProject(projectId), (session) => session, {
+			invalidRecords: 'throw',
+			scope: { notebookId },
+		});
 	}
 
 	/**
@@ -1965,17 +2088,16 @@ export class SessionService {
 	 */
 	async listActiveByProject(projectId: ProjectId): Promise<Session[]> {
 		const present = PRESENT_STATUSES as readonly Session['status'][];
-		const sessions = await this.scanProject(projectId, (session) => session);
-		return sessions.filter((s) => present.includes(s.status));
+		return this.scanProject(projectId, (s) => present.includes(s.status));
 	}
 
 	async listPresentForUser(userId: UserId, projectId: ProjectId): Promise<Session[]> {
 		// Until completeness is established, an existing index may omit live sessions.
 		const index = this.indexReady() ? await this.index.read(userId) : null;
-		if (!index)
-			return (await this.listActiveByProject(projectId)).filter(
-				(session) => session.user_id === userId,
-			);
+		const present = PRESENT_STATUSES as readonly Session['status'][];
+		const scan = () =>
+			this.scanProject(projectId, (session) => present.includes(session.status), { userId });
+		if (!index) return scan();
 		let records: (Session | null)[];
 		try {
 			records = await mapWithConcurrency(
@@ -1990,11 +2112,8 @@ export class SessionService {
 				{ operation: 'session.list_present', project_id: projectId },
 				error,
 			);
-			return (await this.listActiveByProject(projectId)).filter(
-				(session) => session.user_id === userId,
-			);
+			return scan();
 		}
-		const present = PRESENT_STATUSES as readonly Session['status'][];
 		// Preserve project LIST order when reuse candidates have equal heartbeats.
 		return records
 			.filter((session): session is Session => session !== null && present.includes(session.status))
@@ -2005,17 +2124,13 @@ export class SessionService {
 		projectId: ProjectId,
 		notebookId: NotebookId,
 	): Promise<Session[]> {
-		const sessions = await this.scanPrefix(
-			paths.sessionsForProject(projectId),
-			(session) => session,
-			'throw',
-		);
-		return sessions.filter(
-			(session) =>
-				session.notebook_id === notebookId &&
+		return this.scanPrefix(paths.sessionsForProject(projectId), (session) => session, {
+			invalidRecords: 'throw',
+			scope: { notebookId },
+			filter: (session) =>
 				sessionPersistsEdits(session) &&
 				(!isTerminal(session.status) || (!!session.sandbox_id && !session.sandbox_reclaimed_at)),
-		);
+		});
 	}
 
 	async listProtectedVersionIds(
@@ -2057,14 +2172,10 @@ export class SessionService {
 		const now = Date.now();
 		const policy = MODE_POLICY[mode];
 		const userBlind = policy.reuseScope === 'per-notebook';
-		// Scoped to the project prefix; filter to the notebook in memory.
-		const sessions = await this.scanProject(projectId, (session) => session);
-		const candidates = sessions.filter(
-			(s) =>
-				s.notebook_id === notebookId &&
-				sessionMode(s) === mode &&
-				(userBlind || s.user_id === userId) &&
-				isReusableSession(s, now),
+		const candidates = await this.scanProject(
+			projectId,
+			(s) => sessionMode(s) === mode && isReusableSession(s, now),
+			{ notebookId, userId: userBlind ? undefined : userId },
 		);
 		if (policy.sharedApp) return this.claimHolderAmong(projectId, notebookId, candidates);
 		return candidates.sort(
@@ -2114,12 +2225,11 @@ export class SessionService {
 			}
 		}
 		const now = Date.now();
-		const sessions = temporary
-			? await this.listPresentForUser(userId, projectId)
-			: await this.scanProject(projectId, (session) => session);
-		const live = sessions.filter(
-			(s) => s.notebook_id === notebookId && sessionMode(s) === 'edit' && isReusableSession(s, now),
-		);
+		const reusable = (s: Session) =>
+			s.notebook_id === notebookId && sessionMode(s) === 'edit' && isReusableSession(s, now);
+		const live = temporary
+			? (await this.listPresentForUser(userId, projectId)).filter(reusable)
+			: await this.scanProject(projectId, reusable, { notebookId });
 		if (temporary) {
 			return {
 				sharing,
@@ -2223,14 +2333,11 @@ export class SessionService {
 		if (this.indexReady()) return this.listIndexedForUser(userId, capScope, onSource);
 		onSource?.('scan');
 		return (
-			await this.scanPrefix(
-				paths.sessionsPrefix,
-				(s) => s,
-				{ owner: userId },
-				(s) => s.user_id === userId && countsTowardCap(s, capScope),
-				undefined,
-				userId,
-			)
+			await this.scanPrefix(paths.sessionsPrefix, (s) => s, {
+				invalidRecords: { owner: userId },
+				filter: (s) => countsTowardCap(s, capScope),
+				scope: { userId },
+			})
 		).sort(byCapOrder);
 	}
 
@@ -2321,18 +2428,17 @@ export class SessionService {
 		signal?: AbortSignal,
 	): Promise<SessionReference[]> {
 		// Missing does not mean empty; even a sweep snapshot may predate index loss.
-		const records = await this.scanPrefix(
-			paths.sessionsPrefix,
-			(session, object) => {
+		const records = await this.scanPrefix(paths.sessionsPrefix, (session) => session, {
+			invalidRecords: { owner: userId },
+			signal,
+			scope: { userId },
+			filter: (session, object) => {
 				if (object.key !== paths.session(session.project_id, session.session_id))
 					throw new Error('Session index source mismatch');
-				return session;
+				// Retired sessions cannot become live again without a new registration.
+				return needsSessionIndexEntry(session);
 			},
-			{ owner: userId },
-			(session) => session.user_id === userId,
-			signal,
-			userId,
-		);
+		});
 		return this.liveIndexReferences(
 			userId,
 			records.sort(byCapOrder).map((session) => ({
@@ -2347,24 +2453,31 @@ export class SessionService {
 		records: readonly Session[],
 		options: { failOnError?: boolean; maxUsers?: number } = {},
 	): Promise<void> {
-		const users = new Map<UserId, SessionReference[]>();
-		for (const session of [...records].sort(byCapOrder)) {
-			const entries = users.get(session.user_id) ?? [];
-			if (needsSessionIndexEntry(session))
-				entries.push({ session_id: session.session_id, project_id: session.project_id });
-			users.set(session.user_id, entries);
+		const users = new Set<UserId>();
+		for (const session of records) users.add(session.user_id);
+		const after = this.indexRepairCursor ?? '';
+		const selected = takeOrdered(users, options.maxUsers ?? 32, (a, b) =>
+			compareAfter(a, b, after),
+		);
+		if (selected.length === 0) return;
+		this.indexRepairCursor = selected.at(-1);
+		// Include users with only retired records so their old index entries can be removed.
+		const groups = new Map<UserId, Session[]>();
+		for (const userId of selected) groups.set(userId, []);
+		for (const session of records) {
+			const group = groups.get(session.user_id);
+			if (group && needsSessionIndexEntry(session)) group.push(session);
 		}
-		const ordered = [...users].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-		const limit = options.maxUsers ?? 32;
-		const after = ordered.findIndex(
-			([userId]) => !this.indexRepairCursor || userId > this.indexRepairCursor,
-		);
-		const start = after === -1 ? 0 : after;
-		const selected = [...ordered.slice(start), ...ordered.slice(0, start)].slice(0, limit);
-		if (selected.length > 0) this.indexRepairCursor = selected[selected.length - 1][0];
-		await mapWithConcurrency(selected, BUCKET_SCAN_CONCURRENCY, ([userId, scanned]) =>
-			this.writeIndex(() => this.reconcileUserIndex(userId, scanned, true), options.failOnError),
-		);
+		await forEachWithConcurrency(selected, BUCKET_SCAN_CONCURRENCY, (userId) => {
+			const scanned = groups
+				.get(userId)!
+				.sort(byCapOrder)
+				.map(({ session_id, project_id }) => ({ session_id, project_id }));
+			return this.writeIndex(
+				() => this.reconcileUserIndex(userId, scanned, true),
+				options.failOnError,
+			);
+		});
 	}
 
 	private async reconcileUserIndex(
@@ -2434,7 +2547,9 @@ export class SessionService {
 	}
 
 	async rebuildSessionIndex(): Promise<void> {
-		const records = await this.scanPrefix(paths.sessionsPrefix, (session) => session, 'throw');
+		const records = await this.scanPrefix(paths.sessionsPrefix, (session) => session, {
+			invalidRecords: 'throw',
+		});
 		await this.reconcileSessionIndexes(records, { failOnError: true, maxUsers: Infinity });
 		const users = new Set(records.map((session) => session.user_id));
 		const orphanUsers = (await this.index.listUsers()).filter((userId) => !users.has(userId));
@@ -2450,8 +2565,10 @@ export class SessionService {
 
 	/** The sessions `countActiveAppsForProject` counts, in start order. */
 	async listActiveAppsForProject(projectId: ProjectId): Promise<Session[]> {
-		const sessions = await this.scanProject(projectId, (session) => session);
-		return sessions.filter((session) => countsTowardCap(session, 'project')).sort(byCapOrder);
+		const sessions = await this.scanProject(projectId, (session) =>
+			countsTowardCap(session, 'project'),
+		);
+		return sessions.sort(byCapOrder);
 	}
 
 	/** Live or unreclaimed public app sessions across the deployment, in start order. */
@@ -2646,16 +2763,26 @@ export class SessionService {
 		const activeStop =
 			current.stop && !['retained', 'uncertain', 'stopped'].includes(current.stop.outcome);
 		if (
-			(activeStop &&
-				(!stopLease ||
-					current.stop?.id !== stopLease.attemptId ||
-					current.stop.lease_id !== stopLease.leaseId ||
-					Date.parse(current.stop.lease_expires_at ?? '') <= Date.now())) ||
+			activeStop &&
+			(!stopLease ||
+				current.stop?.id !== stopLease.attemptId ||
+				current.stop.lease_id !== stopLease.leaseId ||
+				Date.parse(current.stop.lease_expires_at ?? '') <= Date.now())
+		)
+			throw new PublicationConflictError(
+				'The session no longer owns notebook capture',
+				'active_stop',
+				current.stop?.id,
+			);
+		if (
 			current.sandbox_id !== session.sandbox_id ||
 			current.sandbox_reclaimed_at ||
 			!(await this.ownsEditorClaim(current))
 		)
-			throw new ConflictError('The session no longer owns notebook capture');
+			throw new PublicationConflictError(
+				'The session no longer owns notebook capture',
+				'ownership_lost',
+			);
 	}
 
 	async ownsEditorClaim(session: Session): Promise<boolean> {
@@ -2666,9 +2793,9 @@ export class SessionService {
 		// Upgrade compatibility: a lone pre-claim editor remains authoritative.
 		// Multiple unreclaimed sandboxes are ambiguous, so none may persist until
 		// an operator drains them instead of letting a lifecycle race pick a winner.
-		const candidates = (await this.scanProject(session.project_id, (item) => item)).filter(
+		const candidates = await this.scanProject(
+			session.project_id,
 			(item) =>
-				item.notebook_id === session.notebook_id &&
 				sessionMode(item) === 'edit' &&
 				!item.ephemeral &&
 				!!item.sandbox_id &&
@@ -2676,6 +2803,7 @@ export class SessionService {
 				(item.session_id === session.session_id ||
 					!isTerminal(item.status) ||
 					item.status === 'expired'),
+			{ notebookId: session.notebook_id },
 		);
 		if (candidates.length !== 1 || candidates[0]?.session_id !== session.session_id) {
 			if (candidates.length > 1) this.metrics.increment('sessions.editor_claim.legacy_conflict');
@@ -3179,6 +3307,7 @@ export class SessionService {
 	}
 
 	async expireStale(): Promise<number> {
+		const capacity = new SessionCapacity();
 		const now = Date.now();
 		const poolReaders = appPoolReaders(this.bucket);
 
@@ -3186,21 +3315,26 @@ export class SessionService {
 		// PUTs are independent (each keyed by its own ETag), so the reaper pass no
 		// longer scales linearly with the session count.
 		const results = await this.scanSessions(async (session, obj, etag) => {
-			if (session.stop && session.sandbox_id && !session.sandbox_reclaimed_at)
-				return { expired: 0, live: 1 };
-			if (isTerminal(session.status)) return { expired: 0, live: 0 };
+			const stopping = !!session.stop && hasUnreclaimedSandbox(session);
+			if (isTerminal(session.status) || stopping) {
+				capacity.add(session, isTerminal(session.status) ? 'unreclaimed' : session.status);
+				return { expired: 0, live: isTerminal(session.status) ? 0 : 1 };
+			}
 			// Pool reconciliation owns idle and startup expiry for managed apps.
 			if (sessionMode(session) === 'app' && session.status !== 'terminating') {
 				const pool = await poolReaders.get(sessionAppPoolNamespace(session))!(
 					session.project_id,
 					session.notebook_id,
 				);
-				if (pool?.members.some((member) => member.session_id === session.session_id))
+				if (pool?.members.some((member) => member.session_id === session.session_id)) {
+					capacity.add(session, session.status);
 					return { expired: 0, live: 1 };
+				}
 			}
 
 			const stale = now - new Date(session.last_heartbeat).getTime() > HEARTBEAT_TTL_MS;
 			if (!stale) {
+				capacity.add(session, session.status);
 				const isLive = session.status === 'starting' || session.status === 'running';
 				return { expired: 0, live: isLive ? 1 : 0 };
 			}
@@ -3222,6 +3356,7 @@ export class SessionService {
 						onlyIfEtagMatches: etag,
 					},
 				);
+				capacity.add(session, 'unreclaimed');
 				await this.removeFinishedIndexEntry({ ...session, status: target });
 				return { expired: 1, live: 0 };
 			} catch (err) {
@@ -3233,9 +3368,9 @@ export class SessionService {
 		const expired = results.reduce((sum, r) => sum + r.expired, 0);
 		const live = results.reduce((sum, r) => sum + r.live, 0);
 
-		// `live` is the live-sandbox/session count an operator can't otherwise
-		// infer; cost should be derived from the compute provider (see operations.md).
+		// Terminal records retain capacity claims but are not live sessions.
 		this.metrics.gauge('sessions.live', live);
+		capacity.publish(this.metrics);
 		if (expired > 0) this.metrics.increment('sessions.expired', expired);
 
 		return expired;

@@ -110,11 +110,12 @@ complete app.
   Node deployment accepts jobs but leaves manual triggers queued. The Cloudflare
   reference deployment instead dispatches from its platform `scheduled()`
   handler. See [Operations](./operations.md#scaling).
-- **Exactly once, never backfilled.** Every scheduled fire claims an
-  occurrence record keyed by its UTC minute, so two replicas evaluating the same
-  schedule cannot both fire it. After an outage only the latest missed
-  occurrence within `MARIMOHUB_JOBS_CATCHUP_WINDOW_SECONDS` runs; a three-day
-  gap produces one catch-up run, not thousands.
+- **Missed and interrupted runs.** Replicas share one claim per job and UTC
+  minute. After an outage, the scheduler considers only the latest missed
+  occurrence within `MARIMOHUB_JOBS_CATCHUP_WINDOW_SECONDS`. If a previous tick
+  claimed a run but stopped before recording it, the scheduler can also finish
+  that claim within the window. It keeps the original run ID and decision to
+  run or skip.
 - **Concurrency.** `MARIMOHUB_JOBS_MAX_CONCURRENT_RUNS` bounds runs holding a
   sandbox across the deployment and `MARIMOHUB_JOBS_MAX_CONCURRENT_RUNS_PER_PROJECT`
   bounds each project's share; further runs wait in the queue, oldest first.
@@ -124,11 +125,12 @@ complete app.
   If active run records cannot be read, the scheduler pauses new scheduled fires
   and dispatches to preserve these limits. It still enforces deadlines and
   completes finalization for readable runs.
-- **Timeouts and retries.** A run past its timeout (`timeout_seconds`, default
-  `MARIMOHUB_JOBS_DEFAULT_TIMEOUT_SECONDS`, capped by
-  `MARIMOHUB_JOBS_MAX_TIMEOUT_SECONDS`) has its sandbox destroyed and lands
-  `timed_out`. A failed or timed-out run is retried up to `max_retries` times
-  after `backoff_seconds`; each attempt is its own run linked to the previous one.
+- **Timeouts and retries.** A run becomes `timed_out` after `timeout_seconds`
+  (default `MARIMOHUB_JOBS_DEFAULT_TIMEOUT_SECONDS`, capped by `MARIMOHUB_JOBS_MAX_TIMEOUT_SECONDS`).
+  If cleanup fails after a timeout, the scheduler holds the slot and retries cleanup
+  on each tick. Once cleanup succeeds, the scheduler can retry the run.
+  Failed and timed-out runs allow up to `max_retries` attempts after the first,
+  with `backoff_seconds` between attempts. Each retry links to the previous run.
 - **Retention.** Run records and outputs older than
   `MARIMOHUB_JOBS_RUN_RETENTION_DAYS` are pruned by the Node maintenance cycle;
   the Cloudflare scheduled handler prunes with its fixed 30-day retention.
@@ -200,7 +202,7 @@ events, the hub rechecks access, including PAT revocation, if 10 seconds have el
 | `running`      | The notebook is executing.                                                             |
 | `succeeded`    | Every cell ran; the rendered output is available.                                      |
 | `failed`       | A cell raised, the export could not run, or the sandbox could not be prepared.         |
-| `timed_out`    | The run exceeded its timeout and was reclaimed.                                        |
+| `timed_out`    | The run exceeded its timeout. Sandbox cleanup can still be pending.                    |
 | `cancelled`    | Stopped by its triggerer or an editor. Sandbox cleanup can still be pending.           |
 | `skipped`      | A scheduled fire declined because the previous run was still active (`forbid` policy). |
 
@@ -223,15 +225,13 @@ Admission counts all queued runs for the job, including schedules and retries.
 Scheduled fires and automatic retries can exceed the threshold. There is no
 project-wide queue limit. Lowering the threshold preserves accepted runs.
 
-Manual submissions to one job are serialized under a distributed job claim.
-A submission that waits more than about 5 seconds returns HTTP 503 `SERVICE_UNAVAILABLE`;
-retry it with the same `Idempotency-Key`. At the threshold,
-new submissions return HTTP 429 with `RESOURCE_EXHAUSTED`. An accepted request's
-`Idempotency-Key` still replays its original run.
+Across replicas, the hub admits one manual submission at a time per job.
+Retry with the same `Idempotency-Key` to retrieve an already accepted run.
 
-A caller without write access to the notebook can have at most 3 queued or running runs
-per job. The next submission returns HTTP 429 `RESOURCE_EXHAUSTED` until one of them
-finishes. This limit is fixed, so one app user cannot fill a job's queue.
+- **503 `SERVICE_UNAVAILABLE`** — The hub cannot verify the project's active runs
+  or the submission waited more than about five seconds for the job claim.
+- **429 `RESOURCE_EXHAUSTED`** — The queue reached its threshold or a caller without
+  notebook write access already has three queued or running runs for this job.
 
 Separate deployment and project caps bound provisioning and running runs;
 accepted excess stays queued. Dispatch selects eligible runs oldest first and

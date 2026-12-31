@@ -21,6 +21,7 @@ import { BatchLogRecordProcessor, LoggerProvider } from '@opentelemetry/sdk-logs
 import type { IMetricReader, ViewOptions } from '@opentelemetry/sdk-metrics';
 import {
 	AggregationType,
+	InstrumentType,
 	MeterProvider,
 	PeriodicExportingMetricReader,
 } from '@opentelemetry/sdk-metrics';
@@ -36,6 +37,7 @@ import { logEvent } from './log';
  */
 export const httpDurationView: ViewOptions = {
 	instrumentName: 'http.server.request.duration',
+	instrumentType: InstrumentType.HISTOGRAM,
 	aggregation: {
 		type: AggregationType.EXPLICIT_BUCKET_HISTOGRAM,
 		options: {
@@ -163,7 +165,7 @@ export function startOtel(version: string): OtelHandle | null {
 		const meterProvider = new MeterProvider({
 			resource,
 			readers: [reader],
-			views: [httpDurationView],
+			views: [httpDurationView, { ...httpDurationView, instrumentName: '*_seconds' }],
 		});
 		// Lights up the RED metrics the @hono/otel middleware records.
 		metricsApi.setGlobalMeterProvider(meterProvider);
@@ -181,6 +183,11 @@ export function startOtel(version: string): OtelHandle | null {
 		shutdowns.push(() => loggerProvider.shutdown());
 	}
 
+	const endpoint =
+		process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT ??
+		process.env.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT ??
+		process.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT ??
+		process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
 	logEvent({
 		level: 'info',
 		event: 'otel_started',
@@ -188,11 +195,7 @@ export function startOtel(version: string): OtelHandle | null {
 		tracing,
 		metrics: metricsKind ?? 'off',
 		logs: logsEnabled,
-		endpoint:
-			process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT ??
-			process.env.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT ??
-			process.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT ??
-			process.env.OTEL_EXPORTER_OTLP_ENDPOINT,
+		endpoint: endpoint ? URL.parse(endpoint)?.origin : undefined,
 	});
 	return {
 		tracing,

@@ -7,6 +7,37 @@ import { makeFakeSandbox } from '../../testing';
 import { RuntimeCaptureClient, RuntimeCaptureError } from './runtimeCapture';
 
 describe('runtime checkpoint client', () => {
+	it.each([
+		[
+			{ code: 0, session: 12 },
+			{ code: 0, session: 12 },
+		],
+		[undefined, undefined],
+		[{ code: -1 }, undefined],
+		[{ code: 1, html: 1.25 }, undefined],
+		[{ session: 5 }, undefined],
+		[null, undefined],
+	] as const)('accepts optional checkpoint size hints %j', async (sizes, expected) => {
+		const { instance } = makeFakeSandbox();
+		instance.requestLifecycle = async (_, request) =>
+			JSON.stringify(
+				request.action === 'status'
+					? { ok: true, generation: 1 }
+					: {
+							ok: true,
+							state: 'paused',
+							token: request.token,
+							checkpoint: '/checkpoint',
+							artifact_sizes: sizes,
+						},
+			);
+		const prepared = await new RuntimeCaptureClient(instance, createSandboxId()).prepare(
+			'/workspace',
+			'notebook.py',
+		);
+		expect(prepared.artifactSizes).toEqual(expected);
+	});
+
 	it('retains an unsupported but running editor without attempting a pause', async () => {
 		const { instance } = makeFakeSandbox();
 		const exec = vi
@@ -252,4 +283,27 @@ it('retains native runtime error codes without fallback', async () => {
 	);
 	await expect(runtime.status()).rejects.toMatchObject({ code: 'CAPTURE_BUSY' });
 	expect(exec).not.toHaveBeenCalled();
+});
+
+it('renews only on progress, coalesces readers and fails closed on ownership loss', async () => {
+	using clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+	const { instance } = makeFakeSandbox();
+	const token = crypto.randomUUID();
+	const request = vi.fn(async () => JSON.stringify({ ok: true, state: 'paused', token }));
+	instance.requestLifecycle = request;
+	const owner = vi.fn(async () => {});
+	const progress = new RuntimeCaptureClient(instance, createSandboxId()).workspaceProgress(
+		token,
+		owner,
+	);
+	await progress();
+	expect(request).not.toHaveBeenCalled();
+	clock.mockReturnValue(20000);
+	await Promise.all([progress(), progress()]);
+	expect(request).toHaveBeenCalledOnce();
+	expect(request).toHaveBeenCalledWith(expect.any(String), { action: 'renew', token });
+	owner.mockRejectedValue(new Error('lease lost'));
+	clock.mockReturnValue(40000);
+	await expect(progress()).rejects.toThrow('lease lost');
+	expect(request).toHaveBeenCalledOnce();
 });
