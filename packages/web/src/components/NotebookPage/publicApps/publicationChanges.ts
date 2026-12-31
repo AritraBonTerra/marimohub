@@ -27,9 +27,10 @@ export function publicationChanges(review: Review, chosen: ReadonlySet<string>) 
 		if (status) counts[status] += 1;
 		details.set(path, { size_bytes, status });
 	}
-	const removed = (active?.files ?? [])
-		.filter((file) => !includedPaths.has(file.path))
-		.map(({ path }) => ({ path, unchecked: available.has(path) }));
+	const removed: { path: string; unchecked: boolean }[] = [];
+	for (const { path } of active?.files ?? []) {
+		if (!includedPaths.has(path)) removed.push({ path, unchecked: available.has(path) });
+	}
 
 	return {
 		details,
