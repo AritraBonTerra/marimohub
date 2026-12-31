@@ -334,8 +334,9 @@ export function PublicLinksPanel({
 						{pendingToggle && <LinkUrl url={urlFor(pendingToggle.slug)} />}
 						Anyone with this address will be able to open and interact with this app without signing
 						in. Source code, edit mode, cloud WIF credentials, org integrations, and the rest of
-						marimohub stay inaccessible. Visitors of this notebook’s other public links must reopen
-						the app.
+						marimohub stay inaccessible.
+						{anyPublic !== false &&
+							' Visitors of this notebook’s other public links must reopen the app.'}
 					</>
 				}
 				onConfirm={() => {

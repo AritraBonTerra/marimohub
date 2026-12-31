@@ -108,7 +108,6 @@ export function RenameLinkRow({
 					setRenaming({ registration_id: link.registration_id, value });
 					rename.reset();
 				}}
-				maxLength={63}
 				error={slugProblem(renamedSlug)}
 				autoFocus
 				isDisabled={rename.isPending}

@@ -202,7 +202,6 @@ export function AppLinksDialog({
 							}}
 							placeholder="team/overview"
 							error={slugProblem(canonicalSlug)}
-							maxLength={63}
 							isDisabled={pending}
 						/>
 						<p className="text-xs text-muted-foreground">{SLUG_HELP}</p>

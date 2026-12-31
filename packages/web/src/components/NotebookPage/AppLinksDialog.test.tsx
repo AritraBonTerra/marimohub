@@ -262,6 +262,14 @@ describe('AppLinksDialog', () => {
 		const rename = screen.getByRole('textbox', { name: 'New slug for sales' });
 		await user.type(rename, '/');
 		expect(rename).toHaveAccessibleDescription(/Start and end each part/);
+
+		for (const input of [create, rename]) {
+			await user.clear(input);
+			await user.click(input);
+			await user.paste('a'.repeat(64));
+			expect(input).toHaveValue('a'.repeat(64));
+			expect(input).toHaveAccessibleDescription('Use at most 63 characters.');
+		}
 	});
 
 	it('shows a list failure and reloads aliases when retried', async () => {
@@ -1020,6 +1028,23 @@ describe('AppLinksDialog publication review', () => {
 		);
 		expect(screen.queryByText(/the last publish/)).not.toBeInTheDocument();
 	});
+
+	it.each([false, true])(
+		'mentions other visitors when making a link public only if there are some: %s',
+		async (otherPublic) => {
+			const user = setupUser();
+			const other = { ...saved, slug: 'other', registration_id: '01ARZ3NDEKTSV4RRFFQ69G5FAY' };
+			setup({
+				publication: published,
+				links: [saved, ...(otherPublic ? [{ ...other, access: { mode: 'public' } }] : [])],
+			});
+			const makePublic = await screen.findByRole('button', { name: 'Make public' });
+			await waitFor(() => expect(makePublic).toBeEnabled());
+			await user.click(makePublic);
+			const confirm = await screen.findByRole('dialog', { name: 'Make app link public?' });
+			expect(confirm.textContent.includes('other public links must reopen')).toBe(otherPublic);
+		},
+	);
 
 	it('does not claim visitors exist while no link is public', async () => {
 		const user = setupUser();

@@ -3,7 +3,11 @@ import { toast } from 'sonner';
 import { ApiRequestError } from '@/api/client';
 import { fetchPublication, usePublishNotebook, usePublishPreviewQuery } from '@/api/deepLinks';
 import { ChangeError } from './ChangeError';
-import { IntegrationsReviewSection, ReviewStatus } from './IntegrationsReviewSection';
+import {
+	BlockedIntegrationsWarning,
+	IntegrationsReviewSection,
+	ReviewStatus,
+} from './IntegrationsReviewSection';
 import { Button } from '@/components/ui/Button';
 import { Callout } from '@/components/ui/Callout';
 import { DialogModal } from '@/components/ui/Dialog';
@@ -188,6 +192,9 @@ export function PublishReviewDialog({
 							workspace reaches visitors.
 						</span>
 					</p>
+					{review && (
+						<BlockedIntegrationsWarning review={review} integrationsOptIn={integrationsOptIn} />
+					)}
 					{disconnectsVisitors && (
 						<Callout variant="info">
 							Publishing disconnects current visitors of this notebook’s public links; they reopen
