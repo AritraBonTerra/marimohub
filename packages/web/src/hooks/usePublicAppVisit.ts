@@ -37,11 +37,7 @@ function retryDelay(error: unknown, failures: number) {
 	return Math.max(retryAfter ?? 0, Math.min(30, 2 ** failures)) * 1000;
 }
 
-async function startWithRetry(
-	slug: string,
-	signal: AbortSignal,
-	onRetry: (error: PublicAppApiError) => void,
-) {
+async function startWithRetry(slug: string, signal: AbortSignal, setBusy: (busy: boolean) => void) {
 	for (let failures = 1; ; failures++) {
 		signal.throwIfAborted();
 		try {
@@ -53,8 +49,10 @@ async function startWithRetry(
 				(error.status !== 429 && error.status !== 503)
 			)
 				throw error;
-			onRetry(error);
+			setBusy(error.status === 429);
 			await pause(retryDelay(error, failures), signal);
+			// The retry can itself take a whole cold start.
+			setBusy(false);
 		}
 	}
 }
@@ -77,7 +75,7 @@ async function explainVisitError(
 export interface PublicAppVisitState {
 	sandboxUrl: string | null;
 	isProvisioning: boolean;
-	/** Startup is waiting to retry because the app or hub is at capacity. */
+	/** Startup is waiting out a 429 before it retries. */
 	isBusy: boolean;
 	/** Local time (ms) when the shared session reaches its lifetime limit. */
 	endsAt: number | null;
@@ -122,7 +120,9 @@ export function usePublicAppVisit(slug: string, defaultHeartbeatSeconds = 30): P
 			deadline = next;
 			setEndsAt(next);
 		};
-		const showBusy = (error: PublicAppApiError) => setIsBusy(error.status === 429);
+		const setBusy = (busy: boolean) => {
+			if (active) setIsBusy(busy);
+		};
 
 		let failures = 0;
 		const scheduleHeartbeat = (delayMs?: number) => {
@@ -178,9 +178,8 @@ export function usePublicAppVisit(slug: string, defaultHeartbeatSeconds = 30): P
 
 		const boot = async () => {
 			try {
-				let visit = await startWithRetry(slug, controller.signal, showBusy);
+				let visit = await startWithRetry(slug, controller.signal, setBusy);
 				if (!active) return;
-				setIsBusy(false);
 				trackDeadline(visit);
 				visitToken = visit.visit_token;
 				heartbeatIntervalRef.current = visit.heartbeat_interval_seconds;
@@ -198,12 +197,12 @@ export function usePublicAppVisit(slug: string, defaultHeartbeatSeconds = 30): P
 							throw err;
 						const waitMs = (err.retryAfterSeconds ?? 2) * 1000;
 						if (Date.now() + waitMs >= startupDeadline) throw err;
-						showBusy(err);
+						setBusy(err.status === 429);
 						await pause(waitMs, controller.signal);
+						setBusy(false);
 						continue;
 					}
 					if (!active) return;
-					setIsBusy(false);
 					trackDeadline(visit);
 					visitToken = visit.visit_token;
 					heartbeatIntervalRef.current = visit.heartbeat_interval_seconds;

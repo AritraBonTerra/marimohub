@@ -6,7 +6,7 @@ const SLUG = 'team/sales';
 const HEARTBEAT_MS = 30_000;
 const SANDBOX_URL = 'https://sb-1.sandbox.example.net/';
 
-type Reply = { status: number; data?: object; retryAfter?: number } | 'offline';
+type Reply = { status: number; data?: object; retryAfter?: number } | 'offline' | 'pending';
 type Call = 'start' | 'poll' | 'heartbeat' | 'leave' | 'resolve';
 
 const visit = (
@@ -47,6 +47,7 @@ function stubApi(script: Partial<Record<Call, Reply[]>>) {
 			calls.push({ call, token: new Headers(init?.headers).get('X-MH-Visit-Token') });
 			const replies = script[call] ?? [];
 			const reply = replies.length > 1 ? replies.shift()! : (replies[0] ?? visit('running'));
+			if (reply === 'pending') return new Promise<Response>(() => {});
 			if (reply === 'offline') throw new TypeError('Failed to fetch');
 			return Response.json(
 				reply.status === 200
@@ -212,6 +213,24 @@ describe('usePublicAppVisit', () => {
 		await advance(5_000);
 		expect(result.current).toMatchObject({ isBusy: false, sandboxUrl: SANDBOX_URL });
 	});
+
+	it.each([
+		{ request: 'start', script: { start: [{ status: 429, retryAfter: 5 }, 'pending'] } },
+		{
+			request: 'poll',
+			script: { start: [visit('starting')], poll: [{ status: 429, retryAfter: 5 }, 'pending'] },
+		},
+	] satisfies { request: string; script: Parameters<typeof stubApi>[0] }[])(
+		'stops saying busy once the $request retry is under way',
+		async ({ script }) => {
+			stubApi(script);
+			const { result } = await openApp();
+			await advance(4_999);
+			expect(result.current.isBusy).toBe(true);
+			await advance(1);
+			expect(result.current).toMatchObject({ isBusy: false, isProvisioning: true });
+		},
+	);
 
 	it.each([
 		{ secondsRemaining: 30, ended: 'expired' },
