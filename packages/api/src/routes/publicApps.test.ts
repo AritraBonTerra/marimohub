@@ -2310,6 +2310,35 @@ describe('Publication integration approval', () => {
 		expect(await services.sessions.listActivePublicApps()).toHaveLength(0);
 	});
 
+	it.each([
+		{ slug: 'late', before: 'private', after: 'inherit' },
+		{ slug: 'demo', before: 'public', after: 'public' },
+	])(
+		'leaves a $before link as it was when the label check fails during enable',
+		async ({ slug, after }) => {
+			const t = await setup();
+			const { services } = t.client.deps;
+			if (slug === 'late')
+				await expectOk(await t.client.request('POST', t.base, { slug }), 'deep-links.register');
+			const link = await services.deepLinks.resolve(slug);
+			const setAccess = services.deepLinks.setAccess.bind(services.deepLinks);
+			vi.spyOn(services.deepLinks, 'setAccess').mockImplementationOnce(async (...args) => {
+				const result = await setAccess(...args);
+				vi.spyOn(services.notebooks, 'getNotebookMeta').mockRejectedValueOnce(
+					new Error('storage unavailable'),
+				);
+				return result;
+			});
+			const response = await t.client.request('PATCH', `${t.base}/${slug}`, {
+				registration_id: link.registration_id,
+				expected_grant_id: link.access.grant_id ?? null,
+				access: { mode: 'public' },
+			});
+			expect(response.status).toBe(500);
+			expect((await services.deepLinks.resolve(slug)).access.mode).toBe(after);
+		},
+	);
+
 	it.each(['enable', 'rename'])(
 		'revokes a public grant when labels are applied during %s',
 		async (operation) => {
