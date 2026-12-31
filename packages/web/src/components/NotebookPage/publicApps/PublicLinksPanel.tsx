@@ -193,7 +193,7 @@ export function PublicLinksPanel({
 	currentLinks: Links['data'];
 	urlFor: (slug: string) => string;
 	removing: boolean;
-	onRemove: (link: PendingRemoval, onSettled: () => void) => void;
+	onRemove: (link: PendingRemoval) => void;
 }) {
 	const {
 		projectId,
@@ -405,25 +405,25 @@ export function PublicLinksPanel({
 					);
 				}}
 			/>
-			<ConfirmDialog
-				isOpen={pendingRemoval !== null}
-				onClose={() => setPendingRemoval(null)}
-				title="Remove public link?"
-				confirmLabel="Remove link"
-				pendingLabel="Removing…"
-				isPending={removing}
-				description={
-					<>
-						{pendingRemoval && <LinkUrl url={urlFor(pendingRemoval.slug)} />}
-						This address stops working right away, and visitors of all this notebook’s public links
-						are disconnected. The name becomes available to others, so the old address may later
-						open a different app.
-					</>
-				}
-				onConfirm={() => {
-					if (pendingRemoval) onRemove(pendingRemoval, () => setPendingRemoval(null));
-				}}
-			/>
+			{pendingRemoval && (
+				<ConfirmDialog
+					isOpen
+					onClose={() => setPendingRemoval(null)}
+					title="Remove public link?"
+					confirmLabel="Remove link"
+					pendingLabel="Removing…"
+					isPending={removing}
+					description={
+						<>
+							<LinkUrl url={urlFor(pendingRemoval.slug)} />
+							This address stops working right away, and visitors of all this notebook’s public
+							links are disconnected. The name becomes available to others, so the old address may
+							later open a different app.
+						</>
+					}
+					onConfirm={() => onRemove(pendingRemoval)}
+				/>
+			)}
 		</>
 	);
 }

@@ -1,5 +1,6 @@
 import { Protect } from '@/components/ui/Protect';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { Copy, Pencil, Trash2 } from 'lucide-react';
 import { useDeepLinksQuery, useRegisterDeepLink, useReleaseDeepLink } from '@/api/deepLinks';
 import {
@@ -49,6 +50,7 @@ export function AppLinksDialog({
 	const renameState = useRenameLink(projectId, notebookId, links);
 	const { rename, setRenaming } = renameState;
 	const { copy } = useCopyToClipboard();
+	const list = useRef<HTMLUListElement>(null);
 	const [slug, setSlug] = useState('');
 	const canonicalSlug = slug.trim().toLowerCase();
 	const valid = DeepLinkSlugSchema.safeParse(canonicalSlug).success;
@@ -84,7 +86,12 @@ export function AppLinksDialog({
 				{currentLinks?.length === 0 && (
 					<p className="text-sm text-muted-foreground">No app links yet.</p>
 				)}
-				<ul className="flex flex-col gap-2">
+				<ul
+					ref={list}
+					tabIndex={-1}
+					aria-label="App links"
+					className="flex flex-col gap-2 outline-none"
+				>
 					{currentLinks?.map((link) => (
 						<li
 							key={link.registration_id}
@@ -156,7 +163,13 @@ export function AppLinksDialog({
 					currentLinks={currentLinks}
 					urlFor={urlFor}
 					removing={release.isPending}
-					onRemove={removeLink}
+					onRemove={(link) =>
+						removeLink(link, () => {
+							// The confirm would hand focus back to the removed link's button.
+							flushSync(() => access.setPendingRemoval(null));
+							list.current?.focus();
+						})
+					}
 				/>
 				{release.isError && (
 					<ChangeError error={release.error} onRetry={() => removeLink(release.variables)} />
