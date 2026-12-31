@@ -170,6 +170,11 @@ components:
         startup_timeout_seconds:
           type: number
           exclusiveMinimum: 0
+        session_seconds_remaining:
+          type: integer
+          minimum: 0
+          description: Time left before the shared session reaches its lifetime limit.
+            Visitors who join a running session get less than the full lifetime.
       required:
         - slug
         - status

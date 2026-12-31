@@ -7,6 +7,7 @@ import { QueryClient, QueryClientProvider, onlineManager } from '@tanstack/react
 import { ThemeProvider } from '@/context/ThemeContext';
 import { setupUser } from '@/test/render';
 import { deepLinkKeys, prefetchAppLink } from '@/api/deepLinks';
+import { systemKeys } from '@/api/queryKeys';
 import { deferred } from '@/test/deferred';
 import { AppLinkPage } from './AppLinkPage';
 import { makeFetch, runningSession, PID, NID, sessionPosts } from './NotebookPage.testWorld';
@@ -265,6 +266,31 @@ describe('AppLinkPage', () => {
 		expect(await screen.findByRole('heading', { name: 'App link not found' })).toBeInTheDocument();
 		expect(screen.queryByTitle(notebookFrame)).toBeNull();
 		expect(sessionPosts(existing)).toHaveLength(0);
+	});
+
+	it('offers a retry when the public lookup fails for a signed-in non-member', async () => {
+		const user = setupUser();
+		const { fetch } = linkFetch({ missing: true });
+		let failing = true;
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				if (!String(input).includes('/api/public/v1/apps/')) return fetch(input, init);
+				return Response.json(
+					failing
+						? { success: false, error: { code: 'SERVICE_UNAVAILABLE', message: 'Try later' } }
+						: { success: false, error: { code: 'NOT_FOUND', message: 'App link not found' } },
+					{ status: failing ? 503 : 404 },
+				);
+			}),
+		);
+		const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		client.setQueryData(systemKeys.capabilities(), { public_app_links: { available: true } });
+		renderLink('/app/sales', '/', client);
+		expect(await screen.findByRole('alert')).toHaveTextContent('Unable to open appTry later');
+		failing = false;
+		await user.click(screen.getByRole('button', { name: 'Try again' }));
+		expect(await screen.findByRole('heading', { name: 'App link not found' })).toBeVisible();
 	});
 
 	it('shows existing app admission errors without redirecting', async () => {

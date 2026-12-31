@@ -79,8 +79,21 @@ export const PublicAppVisitSchema = z
 		visit_token: z.string(),
 		heartbeat_interval_seconds: z.number().positive(),
 		startup_timeout_seconds: z.number().positive(),
+		session_seconds_remaining: z.number().int().nonnegative().optional().openapi({
+			description:
+				'Time left before the shared session reaches its lifetime limit. Visitors who join a running session get less than the full lifetime.',
+		}),
 	})
 	.openapi('PublicAppVisit');
+
+/** Relative, so a visitor's wrong clock cannot misplace the deadline. */
+function sessionSecondsRemaining(
+	session: Pick<Session, 'authorization_expires_at'> | null,
+): number | undefined {
+	const deadline = Date.parse(session?.authorization_expires_at ?? '');
+	if (!Number.isFinite(deadline)) return undefined;
+	return Math.max(0, Math.floor((deadline - Date.now()) / 1000));
+}
 
 function publicHeartbeatIntervalSeconds(config: PublicAppsConfig): number {
 	return Math.min(APP_HEARTBEAT_INTERVAL_MS, config.poolPolicy.userLeaseMs / 4) / 1000;
@@ -511,6 +524,7 @@ app.openapi(startVisitRoute, async (c) => {
 					slug: resolved.link.slug,
 					status,
 					sandbox_url: status === 'running' ? (started.sandbox_url ?? null) : null,
+					session_seconds_remaining: sessionSecondsRemaining(session),
 					visit_token: visitToken,
 					heartbeat_interval_seconds: publicHeartbeatIntervalSeconds(config),
 					startup_timeout_seconds: publicStartupTimeoutSeconds(deps),
@@ -619,6 +633,7 @@ app.openapi(currentVisitRoute, async (c) => {
 				slug: resolved.link.slug,
 				status,
 				sandbox_url: status === 'running' ? (session.sandbox_url ?? null) : null,
+				session_seconds_remaining: sessionSecondsRemaining(session),
 				visit_token: nextToken,
 				heartbeat_interval_seconds: publicHeartbeatIntervalSeconds(config),
 				startup_timeout_seconds: publicStartupTimeoutSeconds(deps),
@@ -676,6 +691,7 @@ app.openapi(heartbeatVisitRoute, async (c) => {
 				slug: resolved.link.slug,
 				status: session.status === 'running' ? ('running' as const) : ('starting' as const),
 				sandbox_url: session.status === 'running' ? (session.sandbox_url ?? null) : null,
+				session_seconds_remaining: sessionSecondsRemaining(session),
 				visit_token: nextToken,
 				heartbeat_interval_seconds: publicHeartbeatIntervalSeconds(config),
 				startup_timeout_seconds: publicStartupTimeoutSeconds(deps),
