@@ -17,6 +17,7 @@ import {
 	PublicPublicationManifestSchema,
 	PublicPublicationHeadSchema,
 	PublicPublicationService,
+	NotFoundError,
 	StoredObjectError,
 	NotebookMetaSchema,
 	SessionId,
@@ -2182,6 +2183,49 @@ describe('Publication integration approval', () => {
 		vi.spyOn(PublicPublicationService.prototype, 'transferLegacyGrant').mockRejectedValueOnce(
 			new Error('storage unavailable'),
 		);
+		const response = await t.client.request('POST', `${t.base}/demo/rename`, {
+			new_slug: 'renamed',
+			registration_id,
+		});
+		expect(response.status).toBe(500);
+		expect(await services.sessions.listActivePublicApps()).toHaveLength(0);
+	});
+
+	it('keeps a pending public start when a rename is refused before any change', async () => {
+		const t = await setup();
+		const { services, bucket } = t.client.deps;
+		await expectOk(
+			await t.client.request('POST', t.base, { slug: 'taken' }),
+			'deep-links.register',
+		);
+		await openVisit(t.client, 'demo');
+		const pool = async () =>
+			(await bucket.get(`_system/public-app-pools/${t.pid}/${t.nid}.json`))!.text();
+		// Without its session record, the member looks like a start that has only reserved its place.
+		vi.spyOn(services.sessions, 'getSession').mockRejectedValue(new NotFoundError('Session'));
+		const before = await pool();
+		const { registration_id } = await services.deepLinks.resolvePublic('demo');
+		const response = await t.client.request('POST', `${t.base}/demo/rename`, {
+			new_slug: 'taken',
+			registration_id,
+		});
+		expect(response.status).toBe(409);
+		expect(await pool()).toBe(before);
+	});
+
+	it('retires public sandboxes when the label check fails after a rename', async () => {
+		const t = await setup();
+		await openVisit(t.client, 'demo');
+		const { services } = t.client.deps;
+		const { registration_id } = await services.deepLinks.resolvePublic('demo');
+		const rename = services.deepLinks.rename.bind(services.deepLinks);
+		vi.spyOn(services.deepLinks, 'rename').mockImplementationOnce(async (...args) => {
+			const link = await rename(...args);
+			vi.spyOn(services.notebooks, 'getNotebookMeta').mockRejectedValueOnce(
+				new Error('storage unavailable'),
+			);
+			return link;
+		});
 		const response = await t.client.request('POST', `${t.base}/demo/rename`, {
 			new_slug: 'renamed',
 			registration_id,

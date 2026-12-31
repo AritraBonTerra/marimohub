@@ -189,7 +189,11 @@ async function revokeIfLabeled(
 	const [project, meta] = await Promise.all([
 		deps.services.projects.getProject(pid, { consistency: 'validated' }),
 		deps.services.notebooks.getNotebookMeta(pid, nid, { consistency: 'validated' }),
-	]);
+	]).catch(async (error: unknown) => {
+		// The access change is already saved, so sandboxes from before it must still stop.
+		await retirePublicApps(deps, pid, { nid, requestId: c.get('requestId') }).catch(() => {});
+		throw error;
+	});
 	if (project.security_labels === undefined && meta.security_labels === undefined) return;
 	await deps.services.deepLinks
 		.setAccess(
@@ -610,8 +614,10 @@ app.openapi(
 				allowPublic: wasPublic,
 			})
 			.catch(async (error: unknown) => {
-				// The old grant may already be released, so its sandboxes must not outlive a failed rename.
-				if (wasPublic) {
+				// Sandboxes must not outlive a grant the failed rename released, but a rename refused
+				// before that must not interrupt visitors.
+				const current = await deps.services.deepLinks.resolve(slug).catch(() => null);
+				if (wasPublic && current?.registration_id !== existing.registration_id) {
 					await retirePublicApps(deps, pid, { nid, requestId: c.get('requestId') }).catch(() => {});
 				}
 				throw error;

@@ -39,6 +39,16 @@ describe('offline metadata validation', () => {
 		}
 		await auditMetadataReferences(bucket);
 	});
+	it('validates active and released app links whose slugs contain slashes', async () => {
+		const { bucket, services, project, notebook } = await fixture();
+		const target = { kind: 'app' as const, project_id: project.id, notebook_id: notebook.id };
+		const link = await services.deepLinks.register('reports/sales', target, SYSTEM_ACTOR);
+		const index = paths.project(project.id).notebook(notebook.id).deepLinkIndex('reports/sales');
+		await validateMetadataRecord((await bucket.get(paths.deepLink('reports/sales')))!);
+		await validateMetadataRecord((await bucket.get(index))!);
+		await services.deepLinks.release('reports/sales', target, link.registration_id);
+		await validateMetadataRecord((await bucket.get(paths.deepLink('reports/sales')))!);
+	});
 	it('audits project run locators and empty job indexes produced by completed runs', async () => {
 		const { bucket, services, project, notebook } = await fixture();
 		const job = await services.jobs.createJob(

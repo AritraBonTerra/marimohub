@@ -77,7 +77,12 @@ const schemas = STORED_OBJECTS.map(({ key, schema }) => ({
 		`^${key
 			.split(/(\{[^}]+\})/)
 			.map((part) =>
-				part.startsWith('{') ? '[^/]+' : part.replaceAll(/[.*+?^${}()|[\]\\]/g, '\\$&'),
+				// App link slugs can contain slashes.
+				part === '{slug}'
+					? '.+'
+					: part.startsWith('{')
+						? '[^/]+'
+						: part.replaceAll(/[.*+?^${}()|[\]\\]/g, '\\$&'),
 			)
 			.join('')}$`,
 	),
@@ -93,7 +98,7 @@ export async function validateMetadataRecord(record: BucketObjectBody): Promise<
 		return;
 	}
 	if (
-		/^projects\/[^/]+\/notebooks\/[^/]+\/(?:job-index|deep-links|jobs\/[^/]+\/run-index)\/[^/]+\.json$/.test(
+		/^projects\/[^/]+\/notebooks\/[^/]+\/(?:(?:job-index|jobs\/[^/]+\/run-index)\/[^/]+|deep-links\/.+)\.json$/.test(
 			record.key,
 		)
 	) {
