@@ -14,7 +14,7 @@ import {
 	TeardownIncompleteError,
 	ValidationError,
 } from '@marimo-hub/core';
-import type { NotebookId, ProjectId } from '@marimo-hub/core';
+import type { DeepLink, NotebookId, ProjectId } from '@marimo-hub/core';
 import type { Context } from 'hono';
 import type { HonoEnv } from '../context';
 import { describeError, logEvent } from '../log';
@@ -172,6 +172,39 @@ async function authorizePublish(
 	if (project.security_labels !== undefined || meta.security_labels !== undefined) {
 		throw new ConflictError('Notebooks or projects with security labels cannot be made public');
 	}
+}
+
+/**
+ * Labels applied after the authorization check can downgrade links before this grant exists.
+ * Reading them again after the grant is written means one side always sees the other.
+ */
+async function revokeIfLabeled(
+	c: Context<HonoEnv>,
+	pid: ProjectId,
+	nid: NotebookId,
+	link: DeepLink,
+): Promise<void> {
+	const deps = c.get('deps');
+	// Bypass the request memo, which still holds the records read before the grant.
+	const [project, meta] = await Promise.all([
+		deps.services.projects.getProject(pid, { consistency: 'validated' }),
+		deps.services.notebooks.getNotebookMeta(pid, nid, { consistency: 'validated' }),
+	]);
+	if (project.security_labels === undefined && meta.security_labels === undefined) return;
+	await deps.services.deepLinks
+		.setAccess(
+			link.slug,
+			link.target,
+			link.registration_id,
+			{ mode: 'inherit', expected_grant_id: link.access.grant_id ?? null },
+			c.get('user').id,
+		)
+		.catch((error: unknown) => {
+			// The label change already downgraded or replaced this grant.
+			if (!(error instanceof ConflictError || error instanceof NotFoundError)) throw error;
+		});
+	await retirePublicApps(deps, pid, { nid, requestId: c.get('requestId') });
+	throw new ConflictError('Notebooks or projects with security labels cannot be made public');
 }
 
 const resolve = createRoute({
@@ -400,6 +433,7 @@ app.openapi(
 				},
 				user.id,
 			);
+			await revokeIfLabeled(c, pid, nid, link);
 			if (changed) {
 				await deps.services.events
 					.append({
@@ -570,16 +604,19 @@ app.openapi(
 			await readPublicAccess(deps, pid, nid);
 		}
 		// The service refuses a link that became public after this check.
-		const link = await deps.services.deepLinks.rename(
-			slug,
-			body.new_slug,
-			target,
-			body.registration_id,
-			{
+		const link = await deps.services.deepLinks
+			.rename(slug, body.new_slug, target, body.registration_id, {
 				actor: user.id,
 				allowPublic: wasPublic,
-			},
-		);
+			})
+			.catch(async (error: unknown) => {
+				// The old grant may already be released, so its sandboxes must not outlive a failed rename.
+				if (wasPublic) {
+					await retirePublicApps(deps, pid, { nid, requestId: c.get('requestId') }).catch(() => {});
+				}
+				throw error;
+			});
+		if (link.access.mode === 'public') await revokeIfLabeled(c, pid, nid, link);
 		if (link.slug !== slug) {
 			await deps.services.events
 				.append({

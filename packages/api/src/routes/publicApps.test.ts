@@ -16,6 +16,7 @@ import {
 	PublicAdmissionStore,
 	PublicPublicationManifestSchema,
 	PublicPublicationHeadSchema,
+	PublicPublicationService,
 	StoredObjectError,
 	NotebookMetaSchema,
 	SessionId,
@@ -2171,6 +2172,66 @@ describe('Publication integration approval', () => {
 		t.body.approved_integrations[0].revision = 'stale';
 		expect((await t.publish()).status).toBe(409);
 	});
+
+	it('retires public sandboxes when a rename fails after releasing the old grant', async () => {
+		const t = await setup();
+		await openVisit(t.client, 'demo');
+		const { services } = t.client.deps;
+		expect(await services.sessions.listActivePublicApps()).toHaveLength(1);
+		const { registration_id } = await services.deepLinks.resolvePublic('demo');
+		vi.spyOn(PublicPublicationService.prototype, 'transferLegacyGrant').mockRejectedValueOnce(
+			new Error('storage unavailable'),
+		);
+		const response = await t.client.request('POST', `${t.base}/demo/rename`, {
+			new_slug: 'renamed',
+			registration_id,
+		});
+		expect(response.status).toBe(500);
+		expect(await services.sessions.listActivePublicApps()).toHaveLength(0);
+	});
+
+	it.each(['enable', 'rename'])(
+		'revokes a public grant when labels are applied during %s',
+		async (operation) => {
+			const t = await setup();
+			const { services } = t.client.deps;
+			const registered = await expectOk(
+				await t.client.request('POST', t.base, { slug: 'late' }),
+				'deep-links.register',
+			);
+			const source =
+				operation === 'rename' ? await services.deepLinks.resolvePublic('demo') : registered;
+			const method = operation === 'rename' ? 'rename' : 'setAccess';
+			const original = services.deepLinks[method].bind(services.deepLinks) as (
+				...args: unknown[]
+			) => Promise<never>;
+			vi.spyOn(services.deepLinks, method).mockImplementationOnce(async (...args: unknown[]) => {
+				const meta = await services.notebooks.getNotebookMeta(t.pid, t.nid);
+				await services.notebooks.setSecurityLabels(
+					t.pid,
+					t.nid,
+					{ classification: 'restricted', compartments: [] },
+					ACTOR,
+					meta.updated_at,
+				);
+				return original(...args);
+			});
+			const response =
+				operation === 'rename'
+					? await t.client.request('POST', `${t.base}/demo/rename`, {
+							new_slug: 'moved',
+							registration_id: source.registration_id,
+						})
+					: await t.client.request('PATCH', `${t.base}/late`, {
+							registration_id: source.registration_id,
+							expected_grant_id: null,
+							access: { mode: 'public' },
+						});
+			expect(response.status).toBe(409);
+			const slug = operation === 'rename' ? 'moved' : 'late';
+			expect((await services.deepLinks.resolve(slug)).access).toEqual({ mode: 'inherit' });
+		},
+	);
 
 	it('skips teardown on private rename and release', async () => {
 		const t = await setup();

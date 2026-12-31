@@ -56,6 +56,8 @@ describe('metadata placement manifest', () => {
 		'_system/retention-notebook_gc-lock.json',
 		'_system/retention-snapshot_expiry-lock.json',
 		'_system/retention-jobs-lock.json',
+		'_system/deep-links/reports/sales.json',
+		'projects/p/notebooks/n/deep-links/reports/sales.json',
 	])('keeps operational record %s in metadata', (key) => {
 		expect(classifyMetadataKey(key)).toBe('metadata');
 	});
