@@ -105,13 +105,13 @@ describe('usePublicAppVisit', () => {
 		expect(result.current.sandboxUrl).toBe(SANDBOX_URL);
 	});
 	it('stops after three busy starts', async () => {
-		const calls = stubApi({ start: [{ status: 503 }] });
+		const calls = stubApi({ start: [{ status: 429 }] });
 		const { result } = await openApp();
 		await advance(5_999);
 		expect(calls).toHaveLength(2);
 		await advance(60_000);
 		expect(calls).toHaveLength(3);
-		expect(result.current.error?.code).toBe('ERROR');
+		expect(result.current).toMatchObject({ isBusy: false, error: { code: 'ERROR' } });
 	});
 	it('does not retry a missing link', async () => {
 		const calls = stubApi({ start: [NOT_FOUND], resolve: [NOT_FOUND] });

@@ -258,5 +258,13 @@ export function usePublicAppVisit(slug: string, defaultHeartbeatSeconds = 30): P
 		};
 	}, [slug, attempt]);
 
-	return { sandboxUrl, isProvisioning, isBusy, endsAt, error, ended, start };
+	return {
+		sandboxUrl,
+		isProvisioning,
+		isBusy: isBusy && isProvisioning,
+		endsAt,
+		error,
+		ended,
+		start,
+	};
 }

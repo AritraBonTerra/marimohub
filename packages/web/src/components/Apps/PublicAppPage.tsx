@@ -154,7 +154,7 @@ export function PublicAppPage({ app, isSignedIn }: { app: PublicAppInfo; isSigne
 				</output>
 			) : (
 				<>
-					<SessionEndNotice key={endsAt} endsAt={endsAt} />
+					<SessionEndNotice endsAt={endsAt} />
 					<div className="min-h-0 flex-1">
 						<NotebookFrame
 							key={frameKey}
