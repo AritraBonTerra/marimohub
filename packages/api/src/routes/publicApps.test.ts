@@ -1453,6 +1453,15 @@ describe('Public access changes', () => {
 			expect(await visit()).toBe(404);
 		});
 
+		it('changes nothing for a stale If-Match', async () => {
+			const { t, path, labels, applyLabels } = await labeled();
+			await applyLabels();
+			const response = await t.client.request('DELETE', path, undefined, { 'If-Match': '"stale"' });
+			expect(response.status).toBe(412);
+			expect(await labels()).toBeDefined();
+			expect((await t.services.deepLinks.resolve('one')).access.mode).toBe('public');
+		});
+
 		it('leaves public links alone when there were none', async () => {
 			const { t, path, visit } = await labeled();
 			expect((await t.client.request('DELETE', path)).status).toBe(200);
