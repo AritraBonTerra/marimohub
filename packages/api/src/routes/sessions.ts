@@ -1,8 +1,11 @@
 import type { PublicSessionAccess } from './publicSessionPolicy';
 import { publicSessionPolicy } from './publicSessionPolicy';
+import { SessionStartMetrics } from '../sessionStartMetrics';
 import { Millis } from '@marimo-hub/core/duration';
 import { supportsSandboxPublishRequest } from './publishRequestSupport';
 import { sha256Hex } from '@marimo-hub/core/sha256';
+import { composeHostIntegrations } from '../hostIntegrations';
+import type { HostIntegration } from '../hostIntegrations';
 import { notebookCssCacheFor, notebookCssUrl } from '../notebookCss';
 import { DEFAULT_THEME_CONFIG } from '@marimo-hub/core/theme';
 import { resolveSessionLinks } from '@marimo-hub/core/session-links';
@@ -19,6 +22,7 @@ import type {
 	AuthenticatedPrincipal,
 	AuthUser,
 	EditorClaim,
+	EditorPage,
 	EditorSandboxSharing,
 	NotebookId,
 	NotebookMeta,
@@ -32,6 +36,7 @@ import type {
 	SandboxInstance,
 	SessionRender,
 	UserId,
+	InitiatorLimits,
 	WorkloadRef,
 } from '@marimo-hub/core';
 import { SANDBOX_STARTUP_PHASES, STARTUP_DETAIL_MAX_LENGTH } from '@marimo-hub/core/constants';
@@ -39,6 +44,8 @@ import {
 	PUBLISH_REQUEST_API_PATH,
 	PUBLISH_REQUEST_KEY_PREFIX,
 	EditorClaimLostError,
+	ProvisionAttempt,
+	startupFailure,
 	admissionCaps,
 	assertAdmissionRank,
 	previewAvailable,
@@ -60,6 +67,11 @@ import {
 	createKernelAuthToken,
 	createSandboxId,
 	createSessionId,
+	currentPublication,
+	matchingStarterPage,
+	editorPageGrantCookie,
+	ProxyExposure,
+	signEditorPageGrant,
 	deferOrAwait,
 	withDeadline,
 	DomainError,
@@ -742,8 +754,10 @@ export async function authorizeSessionStart(
 	mode: SessionMode,
 	deps: AuthzDeps,
 	notebookLabels: ResourceSecurityLabels | null = null,
+	isolatedEditor = false,
 ): Promise<{
 	role: Role | null;
+	isolatedEditor: boolean;
 	ephemeral: boolean;
 	profileOverrideEligible: boolean;
 	restrictedViewerCredentials: boolean;
@@ -766,6 +780,8 @@ export async function authorizeSessionStart(
 		}
 		throw new ForbiddenError(`Requires 'editor' role on project ${project.id}`);
 	}
+	if (isolatedEditor && project.owner !== user.id)
+		throw new ForbiddenError('Isolated editors require a project owner');
 	const ephemeral = role === 'viewer' && MODE_POLICY[mode].viewerSession === 'ephemeral';
 	return {
 		role,
@@ -775,7 +791,8 @@ export async function authorizeSessionStart(
 		// must provision identically no matter who starts it. Only a viewer's own
 		// ephemeral throwaway is forced onto the deployment default.
 		profileOverrideEligible: !ephemeral,
-		restrictedViewerCredentials: ephemeral,
+		isolatedEditor,
+		restrictedViewerCredentials: ephemeral || isolatedEditor,
 		...(decision.subjectContextExpiresAt !== undefined
 			? { subjectContextExpiresAt: decision.subjectContextExpiresAt }
 			: {}),
@@ -788,9 +805,16 @@ async function recheckSessionAuthorization(
 	mode: SessionMode,
 	deps: AuthzDeps,
 	labels: ResourceSecurityLabels | null,
-	expected: { ephemeral: boolean; restrictedViewerCredentials: boolean },
+	expected: { ephemeral: boolean; restrictedViewerCredentials: boolean; isolatedEditor: boolean },
 ) {
-	const current = await authorizeSessionStart(project, user, mode, deps, labels);
+	const current = await authorizeSessionStart(
+		project,
+		user,
+		mode,
+		deps,
+		labels,
+		expected.isolatedEditor,
+	);
 	if (
 		current.ephemeral !== expected.ephemeral ||
 		current.restrictedViewerCredentials !== expected.restrictedViewerCredentials
@@ -852,16 +876,22 @@ function capsFor(
 async function checkCapQueues(
 	caps: ReturnType<typeof capsFor>,
 	excludedSessionId: SessionId | undefined,
-	check: (cap: { max: number; message: string; sessions: Session[] }) => void,
+	check: (cap: {
+		max: number;
+		limit: 'principal' | 'project';
+		message: string;
+		sessions: Session[];
+	}) => void,
 ): Promise<void> {
 	const results = await Promise.allSettled(
-		caps.flatMap(({ max, message, queue }) => {
+		caps.flatMap(({ max, message, queue, scope }) => {
 			if (!max || max <= 0) return [];
 			return [
 				Promise.resolve()
 					.then(queue)
 					.then((sessions) => ({
 						max,
+						limit: scope === 'project' ? ('project' as const) : ('principal' as const),
 						message: message(max),
 						sessions: sessions.filter((session) => session.session_id !== excludedSessionId),
 					})),
@@ -884,7 +914,7 @@ async function enforceSessionCap(
 ): Promise<void> {
 	const caps = capsFor(deps, mode, pid, userId).filter((cap) => cap.preflight);
 	await checkCapQueues(caps, excludedSessionId, (cap) => {
-		if (cap.sessions.length >= cap.max) throw new ResourceExhaustedError(cap.message);
+		if (cap.sessions.length >= cap.max) throw new ResourceExhaustedError(cap.message, cap.limit);
 	});
 }
 
@@ -903,7 +933,7 @@ async function assertCapAfterCreate(
 ): Promise<void> {
 	const caps = capsFor(deps, mode, pid, userId, onSource);
 	await checkCapQueues(caps, excludedSessionId, (cap) => {
-		assertAdmissionRank(cap.sessions, sessionId, cap.max, cap.message);
+		assertAdmissionRank(cap.sessions, sessionId, cap.max, cap.message, cap.limit);
 	});
 }
 
@@ -977,9 +1007,10 @@ async function retireSelectedSession(
 	const { sessions } = deps.services;
 	const { project_id: pid, notebook_id: nid, session_id: sid } = selected;
 	if (sessionPersistsEdits(selected)) {
-		const requested = await sessions.requestStop(pid, sid);
+		const retirer = sessionRetirer(deps);
+		const requested = await retirer.requestStop(selected);
 		if (options.wait) {
-			const result = await sessionRetirer(deps).stop(requested);
+			const result = await retirer.stop(requested, { replacement: true });
 			if (result.stop?.outcome !== 'stopped' && !result.sandbox_reclaimed_at)
 				throw new SessionPersistenceRequiredError();
 		} else
@@ -987,7 +1018,7 @@ async function retireSelectedSession(
 				deps,
 				'session.stop',
 				async () => {
-					await sessionRetirer(deps).stop(requested);
+					await retirer.stop(requested, { replacement: true });
 				},
 				{ project_id: pid, session_id: sid },
 			);
@@ -1015,6 +1046,7 @@ async function retireSelectedSession(
 			}
 			await sessionRetirer(deps).retire(session, {
 				teardown: transitioned,
+				reason: 'replacement',
 				thumbnail: options.thumbnail,
 			});
 			return true;
@@ -1276,7 +1308,7 @@ export async function getEditorSessionState(
 				status: holder.status,
 				started_at: holder.started_at,
 				activity:
-					holder.user_id === user.id
+					holder.user_id === user.id || holder.isolated_editor
 						? { state: holder.status === 'starting' ? ('starting' as const) : ('unknown' as const) }
 						: (cachedEditorActivity(holder) ?? (await inspectEditorActivity(deps, holder))),
 			}
@@ -1286,7 +1318,11 @@ export async function getEditorSessionState(
 		holder: holderView,
 		...(recoverable ? { recoverable_session_id: claimedSession.session_id } : {}),
 		can_take_over:
-			sharing === 'exclusive' && !!holder && holder.user_id !== user.id && !claim?.transfer,
+			sharing === 'exclusive' &&
+			!!holder &&
+			!holder.isolated_editor &&
+			holder.user_id !== user.id &&
+			!claim?.transfer,
 		...(claim?.transfer ? { transfer: { status: claim.transfer.phase } } : {}),
 	};
 }
@@ -1430,7 +1466,12 @@ export async function takeOverNotebookEditor(input: {
 				);
 			}
 		}
-		if (holder.notebook_id !== nid || holder.user_id === user.id || holder.ephemeral) {
+		if (
+			holder.notebook_id !== nid ||
+			holder.user_id === user.id ||
+			holder.ephemeral ||
+			holder.isolated_editor
+		) {
 			await deps.services.sessions.cancelRequestedTakeover(pid, nid, body.takeover_id);
 			throw new ConflictError('The selected session cannot be taken over');
 		}
@@ -1612,6 +1653,7 @@ async function validateStartupCompletion(
 		notebook.security_labels ?? null,
 		{
 			ephemeral: false,
+			isolatedEditor: !!session.isolated_editor,
 			restrictedViewerCredentials: !!session.restricted_viewer_credentials,
 		},
 	);
@@ -1692,16 +1734,29 @@ async function completeNotebookSessionStart(
 }
 
 export interface SessionAdmission {
+	/** An authorized host may serve a captured page or its matching starter during startup. */
+	savedEditorPage?: true;
 	session_id: SessionId;
 	kernel_auth_token?: string;
 	reused: boolean;
 }
 
 export interface NotebookSessionLaunch {
+	/** A host compute switch spans the initial lookup and the replacement launch. */
+	hostStart?: { startedAt: number; replacing: boolean; replaceOnProfileMismatch: boolean };
+	/** Trusted starter template. Supply the same page to NotebookService.getEditorPage. */
+	hostEditorPage?: EditorPage;
+	/** In-process defaults for new sandboxes. Hub policy takes precedence. */
+	hostIntegrations?: readonly HostIntegration[];
 	/** Exact profile name for new compute in this mode. Requires project ownership. Reuse keeps the running profile. */
 	hostComputeProfile?: string;
 	/** Host user who initiated a new session under a shared principal. */
 	initiatorId?: UserId;
+	/** Only a trusted embedding host may set limits and creation metadata. */
+	initiatorLimits?: InitiatorLimits;
+	sandboxAnnotations?: (sessionId: SessionId) => Record<string, string>;
+	/** Dedicated local notebook per initiator. Persist its workspace without granting credentials. */
+	isolatedEditor?: boolean;
 	deps: ResolvedApiDeps;
 	user: AuthenticatedPrincipal;
 	pid: ProjectId;
@@ -1724,11 +1779,17 @@ export async function startNotebookSession(
 	input: NotebookSessionLaunch & {
 		onAdmitted?: (admission: SessionAdmission) => void;
 		onProgress?: (progress: SandboxStartupSnapshot) => void;
+		/**
+		 * The session's editor URL, once the hub can serve a saved page there before the sandbox
+		 * runs. `grant` lets the caller read that page until the session record exists.
+		 */
+		onEditorPage?: (url: string, grant?: string) => void;
 		onAuthorized?: () => void;
 		preview?: { id: PreviewId; notebook_id: NotebookId };
 	},
 ): Promise<SessionCreateResult> {
 	const startedAt = Date.now();
+	const telemetry = new SessionStartMetrics(input);
 	let authReuseMs = 0;
 	let provisionAttempted = false;
 	let stopWaitMs = 0;
@@ -1741,12 +1802,14 @@ export async function startNotebookSession(
 		user_id: input.user.id,
 		mode: input.body?.mode ?? 'edit',
 	});
-	const start = async () => {
+	const start = async (canSetGrantCookie: boolean) => {
 		const attemptStarted = Date.now();
 		let authFinishedAt: number | undefined;
 		try {
 			return await startNotebookSessionOnce(
 				input,
+				telemetry,
+				canSetGrantCookie,
 				() => {
 					provisionAttempted = true;
 					return observer;
@@ -1791,18 +1854,20 @@ export async function startNotebookSession(
 		}
 	};
 	try {
-		const result = await start().catch(async (error: unknown) => {
+		const result = await start(true).catch(async (error: unknown) => {
 			if (!(error instanceof EditSessionRetiringError)) throw error;
 			await waitForStop(error);
 			// Stop can save a new snapshot, so the retry must repeat admission and reads.
-			return start();
+			return start(false);
 		});
 		observer.tag('success', true);
+		telemetry.completed(result);
 		observer.tag('reused', result.reused);
 		observer.tag('session_id', result.session_id);
 		return result;
 	} catch (error) {
 		observer.tag('success', false);
+		telemetry.failed(error);
 		observer.tag('error', error instanceof Error ? error.name : 'unknown');
 		throw error;
 	} finally {
@@ -1815,6 +1880,8 @@ export async function startNotebookSession(
 
 async function startNotebookSessionOnce(
 	input: Parameters<typeof startNotebookSession>[0],
+	telemetry: SessionStartMetrics,
+	canSetGrantCookie: boolean,
 	observeProvision: () => ReturnType<typeof logObserver>,
 	recordAuthReuse: () => void,
 ): Promise<SessionCreateResult> {
@@ -1827,6 +1894,10 @@ async function startNotebookSessionOnce(
 		? { ...input.body, mode: policy.mode, app_visit_id: policy.visitId }
 		: input.body;
 	const mode: SessionMode = body?.mode ?? 'edit';
+	const isolatedEditor = input.isolatedEditor === true;
+	if (isolatedEditor && (!input.initiatorId || mode !== 'edit' || body?.edit_intent)) {
+		throw new BadRequestError('Isolated editors require a persistent edit and an initiator');
+	}
 	const lifetime = input.lifetime;
 	if (lifetime) {
 		const policy = deps.sandbox.sessionLifetime;
@@ -1865,7 +1936,8 @@ async function startNotebookSessionOnce(
 	}
 	policy?.assertUnlabeled(project.security_labels);
 	let authorization: Awaited<ReturnType<typeof authorizeSessionStart>> =
-		policy?.authorization ?? (await authorizeSessionStart(project, user, mode, deps));
+		policy?.authorization ??
+		(await authorizeSessionStart(project, user, mode, deps, null, isolatedEditor));
 	const appUser = authorization.role === 'app-user';
 	if (
 		appUser &&
@@ -1887,6 +1959,8 @@ async function startNotebookSessionOnce(
 	)
 		throw new NotFoundError('Notebook not found');
 	const isPreview = !!notebook.meta.preview;
+	if (isolatedEditor && (isPreview || notebook.source.type !== 'local'))
+		throw new BadRequestError('Isolated editors require a local notebook');
 	if (notebook.meta.status === 'deleted') {
 		throw new NotFoundError(`Notebook ${nid} not found`);
 	}
@@ -1898,6 +1972,7 @@ async function startNotebookSessionOnce(
 			mode,
 			deps,
 			notebook.meta.security_labels,
+			isolatedEditor,
 		);
 	}
 	const previewRecord = isPreview
@@ -1910,7 +1985,21 @@ async function startNotebookSessionOnce(
 	if (previewRecord && !previewAvailable(previewRecord))
 		throw new NotFoundError('Preview not found');
 	const initialBinding = await policy?.bind();
-	input.onAuthorized?.();
+	const existingEditorClaim = mode === 'edit' ? await sessions.getEditorClaim(pid, nid) : undefined;
+	// A transfer is reserved for another editor. Never consume it under a shared host principal.
+	if (isolatedEditor && existingEditorClaim?.transfer) throw new TakeoverInProgressError();
+	const takeoverUser = isolatedEditor ? undefined : user.id;
+	const { onEditorPage } = input;
+	const exposure = deps.sandbox.exposure;
+	const canAnnounceEditorPage =
+		onEditorPage &&
+		deps.sandbox.instantNotebookPreview &&
+		exposure instanceof ProxyExposure &&
+		mode === 'edit' &&
+		!isPreview;
+	let localPublication =
+		notebook.source.type === 'local' ? currentPublication(notebook.source) : undefined;
+
 	// Sessions must end before their credentials, security context, or preview expires.
 	const authorizationExpiresAt =
 		initialBinding?.authorizationExpiresAt ??
@@ -1921,10 +2010,35 @@ async function startNotebookSessionOnce(
 				previewRecord?.expires_at ?? undefined,
 			),
 		);
-	const existingEditorClaim = mode === 'edit' ? await sessions.getEditorClaim(pid, nid) : undefined;
-	const sharing = isPreview
-		? 'exclusive'
-		: effectiveEditorSharing(existingEditorClaim, deps.policy.editorSandboxSharing);
+	// Without a holder or transfer we know the session ID before admission writes its record.
+	let announcedSessionId: SessionId | undefined;
+	if (
+		canAnnounceEditorPage &&
+		canSetGrantCookie &&
+		localPublication?.page_snapshot &&
+		!existingEditorClaim?.session_id &&
+		!existingEditorClaim?.transfer &&
+		!authorization.ephemeral &&
+		body?.edit_intent === undefined
+	) {
+		announcedSessionId = createSessionId();
+		const route = { projectId: pid, sessionId: announcedSessionId, appBaseUrl: request.appBaseUrl };
+		onEditorPage(
+			await exposure.clientUrl(route),
+			await signEditorPageGrant(exposure.signingSecret, {
+				projectId: pid,
+				notebookId: nid,
+				sessionId: announcedSessionId,
+				userId: user.id,
+				authorizationExpiresAt: earliestDeadline(authorizationExpiresAt, user.credential.expiresAt),
+			}),
+		);
+	}
+	input.onAuthorized?.();
+	const sharing =
+		isPreview || isolatedEditor
+			? 'exclusive'
+			: effectiveEditorSharing(existingEditorClaim, deps.policy.editorSandboxSharing);
 	const replacingAfterTakeover =
 		existingEditorClaim?.transfer?.phase === 'ready' &&
 		existingEditorClaim.transfer.requested_by === user.id;
@@ -1939,6 +2053,8 @@ async function startNotebookSessionOnce(
 		throw new BadRequestError('Temporary editor sessions are only available in exclusive mode');
 	}
 	const ephemeral = authorization.ephemeral || editorTemporary || (isPreview && mode === 'edit');
+	const includeEditorDefaults = MODE_POLICY[mode].injectEditorConfig && !isolatedEditor;
+	const persistentEditor = mode === 'edit' && !ephemeral;
 	const { compute, bucket: bucketHandle, sandbox } = deps;
 	const workspacePolicy = workspaceSourcePolicy(notebook.source);
 	const syncedVersionId = workspacePolicy.persistSessionEdits
@@ -1951,6 +2067,7 @@ async function startNotebookSessionOnce(
 			: sessionGrantsFor(project, user, session, deps, notebook.meta.security_labels ?? null);
 	const surfaceGrantRead = grants({
 		mode,
+		isolated_editor: isolatedEditor || undefined,
 		ephemeral,
 		user_id: user.id,
 		editor_sandbox_sharing: sharing,
@@ -1989,6 +2106,7 @@ async function startNotebookSessionOnce(
 		// A restored filesystem boots the captured editor image.
 		!appImage &&
 		!ephemeral &&
+		!isolatedEditor &&
 		(policy?.restoreFilesystemSnapshot ?? workspacePolicy.restoreFilesystemSnapshot)
 			? resolveRestoreSnapshot(compute, notebooks, pid, nid, {
 					sharing: mode === 'edit' ? sharing : 'shared',
@@ -2013,16 +2131,20 @@ async function startNotebookSessionOnce(
 		const [projectNow, meta, failure] = await Promise.all([
 			projects.getProject(pid, { consistency: 'validated' }),
 			notebooks.getNotebookMeta(pid, nid, { consistency: 'validated' }),
-			delegatedPrincipalFailure(deps, user, { freshSuspension: true }),
+			delegatedPrincipalFailure(deps, user),
 		]);
 		if (meta.status === 'deleted' || projectNow.status === 'deleted')
 			throw new NotFoundError('Notebook not found');
 		assertStartupWorkspace(meta, notebook.meta);
 		if (failure) throw new ForbiddenError(`Session authorization is ${failure}`);
-		await recheckSessionAuthorization(projectNow, user, mode, fresh, meta.security_labels ?? null, {
-			ephemeral: authorization.ephemeral,
-			restrictedViewerCredentials: authorization.restrictedViewerCredentials,
-		});
+		await recheckSessionAuthorization(
+			projectNow,
+			user,
+			mode,
+			fresh,
+			meta.security_labels ?? null,
+			authorization,
+		);
 		const can = await sessionGrantsFor(
 			projectNow,
 			user,
@@ -2032,16 +2154,27 @@ async function startNotebookSessionOnce(
 		);
 		if (!(principalDeadline(user) > Date.now()) || isPastAuthorizationDeadline(session, Date.now()))
 			throw new ForbiddenError('Session authorization expired during admission');
+		const kernelAuthToken =
+			can.attach &&
+			!can.appReadOnly &&
+			session.user_id === user.id &&
+			!body?.replace_app_session_id &&
+			authorizationService(deps).credentialAllowsAction(user, 'session.proxy')
+				? session.kernel_auth_token
+				: undefined;
 		input.onAdmitted({
 			session_id: session.session_id,
-			kernel_auth_token:
-				can.attach &&
-				!can.appReadOnly &&
-				session.user_id === user.id &&
-				!body?.replace_app_session_id &&
-				authorizationService(deps).credentialAllowsAction(user, 'session.proxy')
-					? session.kernel_auth_token
-					: undefined,
+			kernel_auth_token: kernelAuthToken,
+			...(kernelAuthToken &&
+				deps.sandbox.instantNotebookPreview &&
+				!sourceVersionId &&
+				(localPublication?.page_snapshot ||
+					matchingStarterPage(localPublication, input.hostEditorPage)) &&
+				session.status === 'starting' &&
+				mode === 'edit' &&
+				!isPreview &&
+				!ephemeral &&
+				!session.ephemeral && { savedEditorPage: true as const }),
 			reused,
 		});
 		return can;
@@ -2057,8 +2190,8 @@ async function startNotebookSessionOnce(
 		surfaceConfig(deps, id);
 	}
 	const userHome =
+		includeEditorDefaults &&
 		!isPreview &&
-		mode === 'edit' &&
 		sharing === 'exclusive' &&
 		roleAtLeast(authorization.role, 'editor')
 			? deps.sandbox.userHome?.resolve(user)
@@ -2066,6 +2199,11 @@ async function startNotebookSessionOnce(
 	const profileOverrideEligible = authorization.profileOverrideEligible;
 	const { restrictedViewerCredentials } = authorization;
 	const authorizeReuse = (session: Session) => {
+		if (
+			!!session.isolated_editor !== isolatedEditor ||
+			(isolatedEditor && session.initiator_id !== input.initiatorId)
+		)
+			throw new ForbiddenError('The editor belongs to a different launch context');
 		assertEditorCredential(session, user);
 		return authorizationExpiresAt
 			? sessions.tightenAuthorizationDeadline(pid, session.session_id, authorizationExpiresAt)
@@ -2119,15 +2257,9 @@ async function startNotebookSessionOnce(
 		workspacePrefix,
 		localVersion:
 			!policy && notebook.source.type === 'local'
-				? notebookPaths.version(sourceVersionId ?? notebook.source.current_version_id)
+				? notebookPaths.version(notebook.source.current_version_id)
 				: undefined,
-		localCapture:
-			notebook.source.type === 'local'
-				? notebook.source.publication?.versions.find(
-						(version) =>
-							version.version_id === (sourceVersionId ?? notebook.source.current_version_id),
-					)
-				: undefined,
+		localCapture: localPublication,
 	});
 
 	const sandboxExposure = sandbox.exposure;
@@ -2324,11 +2456,13 @@ async function startNotebookSessionOnce(
 				: undefined;
 		const dead = !!kernelUrl && (await deps.kernelProbe(kernelUrl)) === 'dead';
 		if (!authorizationExpired && (!mayRetire || (!dead && !classMismatch))) {
+			if (reusable.status === 'running') telemetry.kernelReady();
 			reusable = await finalizeSurfaces(reusable, { includeEager: recoveredStartup });
 			// Probing and surface startup can overlap a stop or an authorization update.
 			if (mode === 'edit') reusable = await revalidateEditorReuse(reusable);
 			// A republish during the probe must not hand out the superseded sandbox.
 			await initialBinding?.recheckAccess();
+			telemetry.reused = reusable;
 			const currentGrants = (await accept(reusable, true)) ?? reusableGrants;
 			const response = toSessionResponse(reusable, currentGrants, deps.theme?.session_links);
 			return {
@@ -2360,8 +2494,7 @@ async function startNotebookSessionOnce(
 	}
 
 	if (
-		mode === 'edit' &&
-		!ephemeral &&
+		persistentEditor &&
 		(await sessions.isClaimRetiring(pid, nid, user.id, { claim: existingEditorClaim }))
 	) {
 		deps.metrics?.increment('sessions.editor_claim.lost', 1, { phase: 'preflight' });
@@ -2404,14 +2537,19 @@ async function startNotebookSessionOnce(
 	if (githubTokenEndpoint) validateGitHubTokenUrl(githubTokenEndpoint.url);
 
 	let sandboxId = admission?.member.sandbox_id ?? createSandboxId();
-	const sessionId = admission?.member.session_id ?? createSessionId();
+	const sessionId = admission?.member.session_id ?? announcedSessionId ?? createSessionId();
 	let warmClaim: WarmPoolClaim | undefined;
 	let warmProbe: Promise<void> | undefined;
+	let attempt: ProvisionAttempt | undefined;
+	let admitted = false;
 	let bootedSandbox: ReturnType<SandboxProvisioner['boot']> | undefined;
 	let workspacePrefetch: ReturnType<SandboxProvisioner['prefetchWorkspace']> | undefined;
-	let publicationReady = mode !== 'edit' || ephemeral || notebook.source.type !== 'local';
+	let publicationReady = !persistentEditor || notebook.source.type !== 'local';
 	const publishRequestKey =
-		mode === 'edit' && !ephemeral && !origin && supportsSandboxPublishRequest(deps, notebook.source)
+		persistentEditor &&
+		!isolatedEditor &&
+		!origin &&
+		supportsSandboxPublishRequest(deps, notebook.source)
 			? `${PUBLISH_REQUEST_KEY_PREFIX}${crypto.randomUUID()}`
 			: undefined;
 	const kernelAuthToken = sandbox.auth === 'on' ? createKernelAuthToken() : undefined;
@@ -2428,28 +2566,21 @@ async function startNotebookSessionOnce(
 			: undefined,
 	);
 	const startup = sessionStartupReporter((progress, sourceSandboxId) => {
+		if (sourceSandboxId === sandboxId) attempt?.progress(progress.phase);
 		progressStore.report({ ...progress, sandbox_id: sourceSandboxId });
 		onProgress?.(progress);
 	});
 	let createdSession: KnownObject<Session> | undefined;
 	let session: Session | undefined;
 	let sessionRecordAttempted = false;
-	const recoverableStartup =
-		mode === 'edit' &&
-		!ephemeral &&
-		!origin &&
-		!replacingAfterTakeover &&
-		compute.connectExisting !== undefined;
+	const directEditorAdmission = persistentEditor && !origin && !replacingAfterTakeover;
+	const recoverableStartup = directEditorAdmission && compute.connectExisting !== undefined;
 	let completionAttempted = false;
 	let sandboxMayExist = false;
 	let workspaceStarted = false;
-	const atomicEditorAdmission =
-		sessions.supportsAtomicMetadata &&
-		mode === 'edit' &&
-		!ephemeral &&
-		!origin &&
-		!replacingAfterTakeover;
+	const atomicEditorAdmission = directEditorAdmission && sessions.supportsAtomicMetadata;
 	const deferBootForAdmission =
+		input.initiatorLimits !== undefined ||
 		atomicEditorAdmission ||
 		Boolean(policy) ||
 		capsFor(deps, mode, pid, user.id).some(
@@ -2535,17 +2666,22 @@ async function startNotebookSessionOnce(
 				},
 			});
 
+		const host = input.hostIntegrations?.length
+			? composeHostIntegrations(input.hostIntegrations, includeEditorDefaults && !ephemeral)
+			: undefined;
 		const resolveMarimoConfigEnv = async () => {
-			const contributors: MarimoConfigContributor[] = [
-				marimoNotebookDefaults,
-				marimoSharingDisabled,
-			];
-			if (MODE_POLICY[mode].injectEditorConfig && userHome) {
+			const contributors: MarimoConfigContributor[] = [marimoNotebookDefaults];
+			if (host?.configs.length) {
+				const tables = await Promise.all(host.configs.map(async (config) => config(sessionId)));
+				for (const table of tables) contributors.push(() => table);
+			}
+			contributors.push(marimoSharingDisabled);
+			if (userHome) {
 				contributors.push(() => ({
 					file_browser: { folders: [{ path: userHome.path, name: 'Personal files' }] },
 				}));
 			}
-			if (MODE_POLICY[mode].injectEditorConfig && deps.ai) {
+			if (includeEditorDefaults && deps.ai) {
 				try {
 					const token = await mintAiSessionToken(
 						deps.ai.signingSecret,
@@ -2584,7 +2720,7 @@ async function startNotebookSessionOnce(
 				: '';
 			return mergeSessionEnv(
 				marimoConfigToSessionEnv(contributors),
-				marimoBrandDisplay(theme, css),
+				marimoBrandDisplay(theme, host?.css ? [css, host.css].filter(Boolean).join('\n') : css),
 			);
 		};
 
@@ -2627,6 +2763,7 @@ async function startNotebookSessionOnce(
 			}).then((layers) => {
 				const env = composeSessionEnv({
 					...layers,
+					hostEnv: host?.env,
 					endpointDelivery: credentialsEndpoint !== undefined,
 				});
 				// Visitors reach subdomain kernels directly, so the hub cannot strip forged job headers.
@@ -2635,7 +2772,7 @@ async function startNotebookSessionOnce(
 					: env;
 			});
 			const gitIdentity =
-				mode === 'edit' && sandbox.gitIdentity === 'user'
+				includeEditorDefaults && sandbox.gitIdentity === 'user'
 					? deps.services.identities.get(user.id).then((identity) => {
 							return {
 								name: identity?.name ?? user.name ?? user.email,
@@ -2704,6 +2841,7 @@ async function startNotebookSessionOnce(
 		};
 		const provisionOptions = (): Parameters<SandboxProvisioner['provision']>[0] => ({
 			onSandboxDestroyed: recordSandboxCleanup,
+			annotations: input.sandboxAnnotations?.(sessionId),
 			sandboxId,
 			projectId: pid,
 			userId: user.id,
@@ -2715,15 +2853,17 @@ async function startNotebookSessionOnce(
 			workspaceLimits: notebooks.workspace.limits,
 			workdir: sandbox.workdir,
 			assetUrl: sandbox.assetUrl,
+			savedEditorPage: sandbox.instantNotebookPreview,
 			htmlSnapshots: notebooks.htmlSnapshots,
 			notebookBridge: sandbox.notebookBridge,
-			runtimeCapture: mode === 'edit' && !ephemeral && notebook.source.type === 'local',
+			runtimeCapture: persistentEditor && notebook.source.type === 'local',
 			bridgeParentOrigin: new URL(appBaseUrl).origin,
 			startupTimeoutMs: sandbox.startupTimeoutMs,
 			onProgress: startup.forSandbox(sandboxId),
 			kernelAuthToken,
 			// A second editor writes the notebook file, so marimo must reload it.
-			marimoWatch: mode === 'edit' && SECONDARY_SURFACE_IDS.some((id) => sandbox.surfaces?.[id]),
+			marimoWatch:
+				includeEditorDefaults && SECONDARY_SURFACE_IDS.some((id) => sandbox.surfaces?.[id]),
 			restoreFilesystemSnapshotId: restoreFilesystemSnapshot?.snapshot_id,
 			image,
 			resources: appliedComputeProfile.resources,
@@ -2739,10 +2879,9 @@ async function startNotebookSessionOnce(
 			entryNotebook,
 			launchStrategy: envResolution!.launchStrategy,
 			launchMode: mode,
-			// Viewer sandboxes copy files: mounts expose bucket credentials and write
-			// through to the source, bypassing persistence guards and racing editors.
+			// A mount exposes bucket credentials and writes through to the source.
 			workspaceLoadMode:
-				ephemeral || MODE_POLICY[mode].workspaceLoad === 'copy-only'
+				isolatedEditor || ephemeral || MODE_POLICY[mode].workspaceLoad === 'copy-only'
 					? 'copy-only'
 					: workspacePolicy.loadMode,
 			workspacePrefix,
@@ -2751,7 +2890,17 @@ async function startNotebookSessionOnce(
 			workspaceOverlay: launchSource.workspaceOverlay,
 			workspaceRemovePaths: launchSource.workspaceRemovePaths,
 		});
+		const beginAttempt = (path: 'warm' | 'cold') => {
+			telemetry.path = path;
+			attempt = new ProvisionAttempt(deps.metrics, {
+				source: 'user',
+				gpu: !!appliedComputeProfile.resources?.gpu,
+				path,
+				attempt: attempt ? 'retry' : 'first',
+			});
+		};
 		const bootSandbox = () => {
+			beginAttempt('cold');
 			bootedSandbox = provisioner.boot(provisionOptions());
 			sandboxMayExist = true;
 		};
@@ -2825,6 +2974,18 @@ async function startNotebookSessionOnce(
 			})
 			.step('warm_sandbox', async () => {
 				if (policy?.useWarmPool === false) return;
+				// Avoid tying up a ready allocation for an already full initiator.
+				if (deps.warmPool && input.initiatorLimits) {
+					await sessions.assertInitiatorCapacity(
+						{
+							project_id: pid,
+							notebook_id: nid,
+							initiator_id: input.initiatorId,
+							compute_resources: appliedComputeProfile.record,
+						},
+						input.initiatorLimits,
+					);
+				}
 				warmClaim = await deps.warmPool?.reserve({
 					profile: requestedComputeProfile.name,
 					resources: requestedComputeProfile.resources,
@@ -2834,6 +2995,7 @@ async function startNotebookSessionOnce(
 					destination: { project_id: pid, notebook_id: nid, session_id: sessionId },
 				});
 				if (!warmClaim) return;
+				beginAttempt('warm');
 				const probeStarted = Date.now();
 				warmProbe = deps.warmPool!.probe(warmClaim).finally(() => {
 					observer.tag('warm_probe_ms', Date.now() - probeStarted);
@@ -2866,6 +3028,8 @@ async function startNotebookSessionOnce(
 							project_id: pid,
 							user_id: user.id,
 							initiator_id: input.initiatorId,
+							initiatorLimits: input.initiatorLimits,
+							isolated_editor: isolatedEditor || undefined,
 							sandbox_id: sandboxId,
 							kernel_auth_token: kernelAuthToken,
 							personal_oauth: personalOAuth ? true : undefined,
@@ -2930,6 +3094,7 @@ async function startNotebookSessionOnce(
 				// it. Rechecking after publishing means either revocation sees this start or it sees
 				// the new access and unwinds.
 				await binding?.recheckAccess();
+				if (session.initiator_id) observer.tag('initiator_id', session.initiator_id);
 				prefetchWorkspace();
 			})
 			.step('admission', {
@@ -2946,6 +3111,9 @@ async function startNotebookSessionOnce(
 							observer.tag(`${name}_ms`, Date.now() - started);
 						}
 					};
+					// Transactional stores check under the initiator lock before publication.
+					if (input.initiatorLimits && !sessions.supportsAtomicMetadata)
+						await sessions.assertInitiatorCapacity(session!, input.initiatorLimits);
 					// Settle every writer before compensation; cap errors retain precedence.
 					const checks = await allSettled({
 						cap: () =>
@@ -2969,9 +3137,15 @@ async function startNotebookSessionOnce(
 							}),
 						editor: () =>
 							timed('editor_claim', async () => {
-								if (mode !== 'edit' || ephemeral) return;
+								if (!persistentEditor) return;
 								if (!atomicEditorAdmission) {
-									const result = await sessions.claimEditor(pid, nid, sessionId, sharing, user.id);
+									const result = await sessions.claimEditor(
+										pid,
+										nid,
+										sessionId,
+										sharing,
+										takeoverUser,
+									);
 									if (!result.claimed && result.claim.session_id)
 										throw new EditorClaimLostError(result.claim.session_id);
 								}
@@ -2981,13 +3155,12 @@ async function startNotebookSessionOnce(
 										: await notebooks.fenceSessionPublications(pid, nid);
 									if (fenced.type !== 'local')
 										throw new ConflictError('Notebook source changed during admission');
+									localPublication = currentPublication(fenced);
 									launchSource = resolveNotebookLaunchSource({
 										entryNotebook: workspacePolicy.entryNotebook,
 										workspacePrefix,
 										localVersion: notebookPaths.version(fenced.current_version_id),
-										localCapture: fenced.publication?.versions.find(
-											(version) => version.version_id === fenced.current_version_id,
-										),
+										localCapture: localPublication,
 									});
 									if (envResolution)
 										envResolution.launchStrategy = resolveLaunchStrategyForSession({
@@ -3004,6 +3177,20 @@ async function startNotebookSessionOnce(
 							throw result.reason;
 						}
 					}
+					if (
+						canAnnounceEditorPage &&
+						!announcedSessionId &&
+						!sourceVersionId &&
+						!ephemeral &&
+						localPublication?.page_snapshot
+					)
+						onEditorPage(
+							await exposure.clientUrl({
+								projectId: pid,
+								sessionId: session!.session_id,
+								appBaseUrl,
+							}),
+						);
 				},
 				compensate: async () => {
 					if (session && !completionAttempted) await sessions.releaseEditorFor(session);
@@ -3011,6 +3198,8 @@ async function startNotebookSessionOnce(
 			})
 			.step('admitted_sandbox_boot', {
 				do: () => {
+					admitted = true;
+					telemetry.admit(!!(replacementTarget || reusableCandidate || replacingAfterTakeover));
 					progressStore.enable();
 					if (!warmClaim && !bootedSandbox) {
 						bootSandbox();
@@ -3034,11 +3223,14 @@ async function startNotebookSessionOnce(
 							appBaseUrl,
 							audience: policy?.poolNamespace ?? ('authenticated' as const),
 						};
-						const replaceWarmSandbox = async (reason: string) => {
+						const replaceWarmSandbox = async (reason: string, error: unknown) => {
+							attempt?.finish(reason === 'claim_expired' ? 'claim_expired' : 'probe', error);
 							const expired = warmClaim!;
 							await workspacePrefetch?.cancel();
 							workspacePrefetch = undefined;
-							await deps.warmPool!.abandon(expired).catch(() => {});
+							const retireStarted = Date.now();
+							await deps.warmPool!.retireForReplacement(expired);
+							observer.tag('warm_retire_ms', Date.now() - retireStarted);
 							// Pool cleanup must never target the cold replacement.
 							sandboxId = createSandboxId();
 							sandboxMayExist = false;
@@ -3063,6 +3255,7 @@ async function startNotebookSessionOnce(
 							} catch (error) {
 								await replaceWarmSandbox(
 									error instanceof WarmPoolClaimExpiredError ? 'claim_expired' : 'probe_failed',
+									error,
 								);
 							}
 						}
@@ -3091,8 +3284,9 @@ async function startNotebookSessionOnce(
 											session,
 											snapshot: restoreFilesystemSnapshot,
 										},
-										existingSandbox: warmClaim?.sandbox,
-										bootedSandbox,
+										bootedSandbox: warmClaim
+											? { sandbox: warmClaim.sandbox, ready: warmProbe!, timings: {} }
+											: bootedSandbox,
 										workspacePrefetch,
 										beforePrepare: this.$.handoff,
 										baseUrl,
@@ -3117,9 +3311,10 @@ async function startNotebookSessionOnce(
 						};
 						const provision = await runProvision().catch(async (error: unknown) => {
 							if (!warmClaim || !(error instanceof WarmPoolClaimExpiredError)) throw error;
-							await replaceWarmSandbox('claim_expired');
+							await replaceWarmSandbox('claim_expired', error);
 							return runProvision();
 						});
+						attempt?.finish('none');
 						({ url, usedFallback } = provision);
 						provisionedSandbox = provision.sandbox;
 						for (const [phase, ms] of Object.entries(provision.timings)) {
@@ -3243,10 +3438,11 @@ async function startNotebookSessionOnce(
 			// Deletion can miss a starting sandbox. Rechecks after mark_running close that race.
 			// The project needs a separate check because its notebooks remain readable until GC.
 			.step('running_rechecks', async () => {
+				telemetry.kernelReady();
 				if (recoverableStartup) return;
 				const rechecks = await all({
 					claim: async () => {
-						if (mode !== 'edit' || ephemeral) return;
+						if (!persistentEditor) return;
 						if (replacingAfterTakeover && existingEditorClaim?.transfer) {
 							await sessions.completeTakeover(
 								pid,
@@ -3256,7 +3452,7 @@ async function startNotebookSessionOnce(
 							);
 							return;
 						}
-						return sessions.claimEditor(pid, nid, session!.session_id, sharing, user.id);
+						return sessions.claimEditor(pid, nid, session!.session_id, sharing, takeoverUser);
 					},
 					notebook: () =>
 						(isPreview
@@ -3288,10 +3484,7 @@ async function startNotebookSessionOnce(
 					mode,
 					deps,
 					rechecks.notebook.security_labels ?? null,
-					{
-						ephemeral: authorization.ephemeral,
-						restrictedViewerCredentials,
-					},
+					authorization,
 				);
 			})
 			.step('app_pool_complete', async () => {
@@ -3303,6 +3496,7 @@ async function startNotebookSessionOnce(
 			})
 			.run();
 	} catch (err) {
+		attempt?.finish(admitted ? 'provider' : 'admission', err);
 		if (completionAttempted) {
 			observer.tag('provision_error_code', toSessionError(err).code);
 			throw err;
@@ -3361,6 +3555,7 @@ async function startNotebookSessionOnce(
 				if (sharing === 'exclusive' && winner.user_id !== user.id) {
 					throw new EditSessionOwnedError(`Editing is currently owned by ${winner.user_id}`);
 				}
+				telemetry.reused = winner;
 				const winnerGrants = (await accept(winner, true)) ?? (await grants(winner));
 				return {
 					...toSessionResponse(winner, winnerGrants, deps.theme?.session_links),
@@ -3410,6 +3605,7 @@ async function startNotebookSessionOnce(
 				(mode === 'app' &&
 					!authorizationService(deps).credentialAllowsAction(user, 'project.read')))
 		) {
+			telemetry.failureBeforeRedaction = startupFailure(err);
 			throw new UnavailableError('The app could not start. Contact its owner.');
 		}
 		throw err;
@@ -3503,11 +3699,16 @@ app.openapi(createSession, async (c) => {
 			?.split(',')
 			.some((type) => type.trim().split(';')[0] === 'text/event-stream')
 	) {
+		let grantCookie: string | undefined;
 		const stream = sessionStartupStream(
 			(callbacks) =>
 				startNotebookSession({
 					...input,
 					...callbacks,
+					onEditorPage(url, grant) {
+						if (grant) grantCookie = editorPageGrantCookie(url, grant);
+						callbacks.onEditorPage(url);
+					},
 					request: { ...input.request, signal: undefined },
 				}),
 			(error) => {
@@ -3543,6 +3744,8 @@ app.openapi(createSession, async (c) => {
 			notebook_id: nid,
 		});
 		await stream.started;
+		// A grant is issued before the stream opens, so it can travel in the response headers.
+		if (grantCookie) stream.response.headers.append('Set-Cookie', grantCookie);
 		return stream.response;
 	}
 	const data = await startNotebookSession(input);
@@ -3579,7 +3782,10 @@ app.openapi(deleteSession, async (c) => {
 	const headerKey = c.req.valid('header')['idempotency-key'];
 	if (headerKey && query.request_key && headerKey !== query.request_key)
 		throw new BadRequestError('Conflicting stop request keys');
-	const requested = await sessions.requestStop(pid, sid, {
+	const retirer = sessionRetirer(deps);
+	const replacement = deps.isReplacementStop?.(c.req.raw);
+	const requireWorkspace = query.force !== 'true' && retirer.requiresWorkspace(existing);
+	const requested = await retirer.requestStop(existing, {
 		key: headerKey ?? query.request_key,
 		requestedBy: user.id,
 		previousId: query.previous_attempt_id,
@@ -3594,19 +3800,27 @@ app.openapi(deleteSession, async (c) => {
 	}
 	let pending = !wait;
 	if (wait) {
-		const result = await sessionRetirer(deps).stop(requested);
+		const result = await retirer.stop(requested, { replacement });
 		if (
 			!result.sandbox_reclaimed_at &&
 			(result.stop?.outcome === 'retained' || result.stop?.outcome === 'uncertain')
 		)
 			throw new SessionPersistenceRequiredError();
 		pending = result.stop?.outcome !== 'stopped' && !result.sandbox_reclaimed_at;
+		// Reclamation alone (for example, a vanished provider runtime) proves no save.
+		if (
+			requireWorkspace &&
+			!pending &&
+			existing.status !== 'failed' &&
+			(!result.stop?.require_workspace || !result.stop.version_id)
+		)
+			throw new SessionPersistenceRequiredError();
 	} else {
 		await deferTeardown(
 			deps,
 			'session.stop',
 			async () => {
-				await sessionRetirer(deps).stop(requested);
+				await retirer.stop(requested, { replacement });
 			},
 			{ project_id: pid, session_id: sid },
 		);

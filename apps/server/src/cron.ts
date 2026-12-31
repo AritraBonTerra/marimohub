@@ -133,7 +133,11 @@ export function startMaintenance(
 		// Job sandboxes have no session record; without this Rule 3 would reap them.
 		deps.services.jobRuns,
 		{
+			requireWorkspaceOnStop: deps.sandbox.requireWorkspaceOnStop,
+			beforeEditorExpiry: deps.sandbox.beforeEditorExpiry,
 			automaticThumbnails: deps.sandbox.automaticThumbnails,
+			captureEditorPages: deps.sandbox.instantNotebookPreview,
+			editorPageBridgeLauncher: deps.sandbox.notebookBridge?.launcher,
 			thumbnailDeadline: deps.sandbox.thumbnailDeadline,
 			backgroundWork: deps.backgroundWork,
 			metrics: deps.metrics ?? metrics,
@@ -200,7 +204,7 @@ export function startMaintenance(
 					proposal_payloads_pruned: proposalPayloadsPruned,
 					working_branch_payloads_pruned: workingBranchPayloadsPruned,
 					invite_rows_claimed: inviteRowsClaimed,
-					orphans_reaped: reconcile.skipped ? null : reconcile.orphansReaped,
+					orphans_reaped: reconcile.orphansReaped,
 				};
 			},
 			onSuccess: (counts) => {
@@ -310,7 +314,11 @@ export function startSessionLifecycle(
 	const svc = new SessionLifecycleService(sessions, notebooks, deps.compute, deps.bucket, {
 		...lifetime,
 		persistWorkspace: deps.sandbox.persistWorkspace,
+		requireWorkspaceOnStop: deps.sandbox.requireWorkspaceOnStop,
+		beforeEditorExpiry: deps.sandbox.beforeEditorExpiry,
 		automaticThumbnails: deps.sandbox.automaticThumbnails,
+		captureEditorPages: deps.sandbox.instantNotebookPreview,
+		editorPageBridgeLauncher: deps.sandbox.notebookBridge?.launcher,
 		thumbnailDeadline: deps.sandbox.thumbnailDeadline,
 		backgroundWork: deps.backgroundWork,
 		metrics: deps.metrics,

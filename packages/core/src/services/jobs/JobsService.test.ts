@@ -1,3 +1,4 @@
+import { loseNextPutResponse } from '../../testing/loseNextPutResponse';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
 	NotFoundError,
@@ -74,7 +75,7 @@ describe('JobsService', () => {
 		expect(await env.bucket.head(paths.project(pid).notebook(nid).job(job.id).head)).not.toBeNull();
 
 		const snapshot = await env.catalog.getCurrentSnapshot();
-		expect(indexedJobs(snapshot)).toEqual([
+		expect([...indexedJobs(snapshot)]).toEqual([
 			{
 				projectId: pid,
 				notebookId: nid,
@@ -130,7 +131,7 @@ describe('JobsService', () => {
 		expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
 		expect(results.filter((result) => result.status === 'rejected')).toHaveLength(1);
 		expect(await env.jobs.listJobs(pid, nid)).toHaveLength(1);
-		expect(indexedJobs(await env.catalog.getCurrentSnapshot())).toHaveLength(1);
+		expect([...indexedJobs(await env.catalog.getCurrentSnapshot())]).toHaveLength(1);
 	});
 
 	it('paginates definitions with a keyset cursor', async () => {
@@ -175,7 +176,7 @@ describe('JobsService', () => {
 		expect(updated.retry).toEqual({ max_retries: 2, backoff_seconds: 30 });
 		expect(updated.updated_at > job.updated_at).toBe(true);
 
-		const entry = indexedJobs(await env.catalog.getCurrentSnapshot())[0].entry;
+		const entry = [...indexedJobs(await env.catalog.getCurrentSnapshot())][0].entry;
 		expect(entry).toEqual({ id: job.id, enabled: false, updated_at: updated.updated_at });
 	});
 
@@ -205,7 +206,7 @@ describe('JobsService', () => {
 		releaseFirst();
 		await older;
 
-		const entry = indexedJobs(await env.catalog.getCurrentSnapshot())[0].entry;
+		const entry = [...indexedJobs(await env.catalog.getCurrentSnapshot())][0].entry;
 		expect(entry).toMatchObject({ enabled: true, updated_at: newer.updated_at });
 	});
 
@@ -221,25 +222,75 @@ describe('JobsService', () => {
 		const jobPaths = paths.project(pid).notebook(nid).job(job.id);
 		await env.bucket.put(jobPaths.occurrence('20260902T0600Z'), '{}');
 		await env.jobs.beginDelete(pid, nid, job.id, ACTOR, job.updated_at);
-		expect(indexedJobs(await env.catalog.getCurrentSnapshot())).toEqual([]);
+		expect([...indexedJobs(await env.catalog.getCurrentSnapshot())]).toEqual([]);
 		expect(await env.jobs.isDeleting(job)).toBe(true);
 		await env.jobs.finishDelete(pid, nid, job.id);
 		expect(await env.jobs.isDeleting(job)).toBe(false);
 		expect(await env.bucket.head(jobPaths.head)).toBeNull();
 		expect(await env.bucket.head(jobPaths.occurrence('20260902T0600Z'))).toBeNull();
-		expect(indexedJobs(await env.catalog.getCurrentSnapshot())).toEqual([]);
+		expect([...indexedJobs(await env.catalog.getCurrentSnapshot())]).toEqual([]);
 		await expect(env.jobs.getJob(pid, nid, job.id)).rejects.toThrow('not found');
 	});
 
 	it('omits jobs of soft-deleted notebooks from the index view', async () => {
 		await env.jobs.createJob(pid, nid, { name: 'nightly' }, ACTOR);
 		await env.notebooks.deleteNotebook(pid, nid, ACTOR);
-		expect(indexedJobs(await env.catalog.getCurrentSnapshot())).toEqual([]);
+		expect([...indexedJobs(await env.catalog.getCurrentSnapshot())]).toEqual([]);
 	});
 
 	describe('unhappy paths', () => {
 		afterEach(() => {
 			vi.restoreAllMocks();
+		});
+
+		it('keeps the job cap in sync with listed jobs after a lost create acknowledgement', async () => {
+			const lost = loseNextPutResponse(env.bucket, paths.catalog);
+			const limits = { maxPerNotebook: 1 };
+			await env.jobs
+				.createJob(pid, nid, { name: 'nightly' }, ACTOR, limits)
+				.catch((error: unknown) => {
+					expect(error).toBe(lost);
+				});
+			if ((await env.jobs.listJobs(pid, nid)).length === 0) {
+				await env.jobs.createJob(pid, nid, { name: 'replacement' }, ACTOR, limits);
+			}
+			expect(await env.jobs.listJobs(pid, nid)).toHaveLength(1);
+		});
+
+		it('keeps the schedule index consistent after a lost update acknowledgement', async () => {
+			const job = await env.jobs.createJob(
+				pid,
+				nid,
+				{ name: 'nightly', schedule: { cron: '0 6 * * *', timezone: 'UTC' } },
+				ACTOR,
+			);
+			const lost = loseNextPutResponse(env.bucket, paths.catalog);
+			await env.jobs
+				.updateJob(pid, nid, job.id, { enabled: false }, ACTOR)
+				.catch((error: unknown) => {
+					expect(error).toBe(lost);
+				});
+
+			const head = await env.jobs.getJob(pid, nid, job.id);
+			const snapshot = await env.catalog.getCurrentSnapshot();
+			expect([...indexedJobs(snapshot)].map(({ entry }) => entry)).toEqual([jobIndexEntry(head)]);
+		});
+
+		it('allows a notebook move after losing the acknowledgement of a job head deletion', async () => {
+			const job = await env.jobs.createJob(pid, nid, { name: 'nightly' }, ACTOR);
+			await env.jobs.beginDelete(pid, nid, job.id, ACTOR);
+			const head = paths.project(pid).notebook(nid).job(job.id).head;
+			const remove = env.bucket.delete.bind(env.bucket);
+			vi.spyOn(env.bucket, 'delete').mockImplementation(async (keys) => {
+				await remove(keys);
+				if (keys === head) throw new Error('delete response lost');
+			});
+			await env.jobs.finishDelete(pid, nid, job.id).catch((error: unknown) => {
+				expect(error).toHaveProperty('message', 'delete response lost');
+			});
+
+			await expect(env.jobs.getJob(pid, nid, job.id)).rejects.toBeInstanceOf(NotFoundError);
+			await expect(env.jobs.assertReadyForMove(pid, nid)).resolves.toBeUndefined();
 		});
 
 		it('skips a corrupt definition when listing and logs it', async () => {
@@ -305,7 +356,7 @@ describe('JobsService', () => {
 				env.jobs.createJob(pid, nid, { name: 'a' }, ACTOR),
 				env.jobs.createJob(pid, nid, { name: 'b' }, ACTOR),
 			]);
-			const ids = indexedJobs(await env.catalog.getCurrentSnapshot()).map(
+			const ids = [...indexedJobs(await env.catalog.getCurrentSnapshot())].map(
 				(entry) => entry.entry.id,
 			);
 			expect(ids.sort()).toEqual([a.id, b.id].sort());
@@ -317,7 +368,7 @@ describe('JobsService', () => {
 				'catalog down',
 			);
 			expect(await env.jobs.listJobs(pid, nid)).toEqual([]);
-			expect(indexedJobs(await env.catalog.getCurrentSnapshot())).toEqual([]);
+			expect([...indexedJobs(await env.catalog.getCurrentSnapshot())]).toEqual([]);
 		});
 
 		it('removes the definition when the immutable pagination index write fails', async () => {
@@ -349,7 +400,7 @@ describe('JobsService', () => {
 			).rejects.toThrow('catalog down');
 
 			expect(await env.jobs.getJob(pid, nid, job.id)).toEqual(job);
-			expect(indexedJobs(await env.catalog.getCurrentSnapshot())[0].entry).toMatchObject({
+			expect([...indexedJobs(await env.catalog.getCurrentSnapshot())][0].entry).toMatchObject({
 				id: job.id,
 				enabled: true,
 				updated_at: job.updated_at,

@@ -56,6 +56,7 @@ export function publicSessionPolicy(
 		integrated,
 		authorization: {
 			role: 'app-user',
+			isolatedEditor: false,
 			ephemeral: false,
 			profileOverrideEligible: false,
 			restrictedViewerCredentials: true,

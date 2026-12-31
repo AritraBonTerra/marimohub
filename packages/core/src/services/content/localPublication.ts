@@ -18,6 +18,17 @@ import { listAllPrefixes } from '../catalog/storage';
 import { mapWithConcurrency } from '../../concurrency';
 import { BUCKET_SCAN_CONCURRENCY } from '../../constants';
 
+export class PublicationConflictError extends ConflictError {
+	constructor(
+		message: string,
+		readonly reason: 'active_stop' | 'ownership_lost' | 'stale_head' | 'version_pruned',
+		readonly stopAttemptId?: string,
+	) {
+		super(message);
+		this.name = 'PublicationConflictError';
+	}
+}
+
 /** NotebookService's source-head token. Acquire before reading runtime artifacts. */
 export interface LocalPublicationToken {
 	workspaceGeneration?: string;
@@ -145,12 +156,20 @@ export async function publishLocalSource(
 		);
 	} catch (error) {
 		if (error instanceof PreconditionFailedError)
-			throw new ConflictError(
+			throw new PublicationConflictError(
 				'Notebook publication changed during capture; capture again before retrying',
+				'stale_head',
 			);
 		throw error;
 	}
 	return next;
+}
+
+/** What the publication head records for the version that the source points at. */
+export function currentPublication(source: LocalSource): LocalPublicationVersion | undefined {
+	return source.publication?.versions.find(
+		(version) => version.version_id === source.current_version_id,
+	);
 }
 
 export function publishedVersion(source: LocalSource, version: Version): Version {
@@ -176,4 +195,22 @@ export function publicationArtifactKey(
 ): string {
 	const version = paths.project(projectId).notebook(notebookId).version(versionId);
 	return descriptor?.capture_id ? version.capture(descriptor.capture_id)[field] : version[field];
+}
+
+/** Every sidecar a published version references. Pages have no legacy, capture-less location. */
+export function publicationArtifactKeys(
+	projectId: ProjectId,
+	notebookId: NotebookId,
+	item: LocalPublicationVersion,
+): string[] {
+	const version = paths.project(projectId).notebook(notebookId).version(item.version_id);
+	const keys: string[] = [];
+	for (const field of ['html', 'session'] as const) {
+		const descriptor = item[`${field}_snapshot`];
+		if (descriptor)
+			keys.push(publicationArtifactKey(projectId, notebookId, item.version_id, field, descriptor));
+	}
+	if (item.page_snapshot?.capture_id)
+		keys.push(version.capture(item.page_snapshot.capture_id).page);
+	return keys;
 }

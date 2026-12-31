@@ -1,13 +1,33 @@
 import { expect, it, vi } from 'vitest';
-import { createServices, Millis, paths, SessionId } from '@marimo-hub/core';
-import { ACTOR, fakeComputeFrom, makeFakeSandbox, uid } from '@marimo-hub/core/testing';
+import type { NotebookId } from '@marimo-hub/core';
+import { sha256Hex } from '@marimo-hub/core/sha256';
+import {
+	createNotebookId,
+	createServices,
+	Millis,
+	paths,
+	SessionId,
+	WarmPoolService,
+	WarmPoolStore,
+} from '@marimo-hub/core';
+import {
+	serializedEditorPage,
+	ACTOR,
+	fakeComputeFrom,
+	makeFakeSandbox,
+	uid,
+} from '@marimo-hub/core/testing';
 import { MemoryBucket } from '@marimo-hub/core/testing/memory-bucket';
-import { createInitializedBucket, makeTestDeps } from './testing';
+import { createInitializedBucket, makeTestDeps, makeTestWif } from './testing';
 import { launchNotebookSession } from './launchNotebookSession';
-import { startNotebookSession } from './routes/sessionStart';
+import {
+	getEditorSessionState,
+	startNotebookSession,
+	takeOverNotebookEditor,
+} from './routes/sessionStart';
 
-async function fixture() {
-	const { instance } = makeFakeSandbox();
+async function fixture(requestedId?: NotebookId) {
+	const { instance, calls } = makeFakeSandbox();
 	const deps = makeTestDeps(await createInitializedBucket(), {
 		compute: fakeComputeFrom(instance),
 	});
@@ -28,6 +48,7 @@ async function fixture() {
 		project.id,
 		{ title: 'Notebook', description: '', code: 'import marimo' },
 		ACTOR,
+		requestedId,
 	);
 	const input = {
 		deps,
@@ -51,13 +72,121 @@ async function fixture() {
 			return prepare(context);
 		});
 	};
-	return { input, instance, sessions: deps.services.sessions, duringExposure };
+	return { input, instance, calls, sessions: deps.services.sessions, duringExposure };
 }
+
+async function enableSavedPage(input: Awaited<ReturnType<typeof fixture>>['input']) {
+	input.deps.sandbox.instantNotebookPreview = true;
+	const code = 'import marimo';
+	await input.deps.services.notebooks.commitSession(
+		input.pid,
+		input.nid,
+		{ code, page: await serializedEditorPage(code) },
+		ACTOR,
+	);
+}
+
+it.each(['edit', 'app', 'temporary'] as const)(
+	'applies host settings to a new %s without leaking editor preferences',
+	async (mode) => {
+		const { input, calls } = await fixture();
+		input.deps.policy.editorSandboxSharing = 'exclusive';
+		const preferences = vi.fn(async () => ({
+			display: { default_width: 'full' },
+			sharing: { html: true },
+			ai: { rules: 'overridden' },
+		}));
+		const launch = () =>
+			launchNotebookSession({
+				...input,
+				body: mode === 'temporary' ? { mode: 'edit', edit_intent: 'temporary' } : { mode },
+				hostIntegrations: [
+					{ css: '.first {}' },
+					{ env: { MARIMO_MANAGE_SCRIPT_METADATA: 'true', XDG_CONFIG_HOME: '/unexpected' } },
+					{ editor: { config: preferences } },
+					{
+						css: '.second {}',
+						editor: {
+							env: { EDITOR_ONLY: 'active' },
+							config: (id: SessionId) => ({ ai: { rules: id } }),
+						},
+					},
+				],
+			});
+		const first = await launch();
+		await first.completion;
+		const config = calls.writeFile.filter((file) => file.path.endsWith('/marimo/marimo.toml'));
+		expect(config).toHaveLength(1);
+		expect(config[0].content).toContain('html = false');
+		expect(config[0].content).toContain(
+			mode === 'edit' ? 'default_width = "full"' : 'default_width = "medium"',
+		);
+		expect(calls.setEnvVars).toContainEqual(
+			expect.objectContaining({
+				MARIMO_MANAGE_SCRIPT_METADATA: 'true',
+				XDG_CONFIG_HOME: '/tmp/marimohub-config',
+			}),
+		);
+		expect(calls.writeFile.find((file) => file.path.endsWith('/brand.css'))?.content).toContain(
+			'.first {}\n.second {}',
+		);
+		expect(config[0].content).toContain('custom_css');
+		const vars = Object.assign({}, ...calls.setEnvVars);
+		expect(vars.EDITOR_ONLY).toBe(mode === 'edit' ? 'active' : undefined);
+		if (mode === 'edit') {
+			expect(config[0].content).toContain(first.session_id);
+			const reuse = await launch();
+			await reuse.completion;
+			expect(reuse.reused).toBe(true);
+			expect(preferences).toHaveBeenCalledOnce();
+		} else expect(preferences).not.toHaveBeenCalled();
+	},
+);
+
+it.each([
+	['edit', true, 'import marimo', true],
+	['edit', true, 'other source', false],
+	['edit', false, 'import marimo', false],
+	['app', true, 'import marimo', false],
+] as const)(
+	'advertises only a matching host page for an enabled editor (%s, %s, %s)',
+	async (mode, enabled, source, expected) => {
+		const { input } = await fixture(createNotebookId());
+		input.deps.sandbox.instantNotebookPreview = enabled;
+		const admission = await launchNotebookSession({
+			...input,
+			body: { mode },
+			hostEditorPage: {
+				marimo_version: '0.26.0',
+				html: '<html/>',
+				source_sha256: await sha256Hex(source),
+			},
+		});
+		await admission.completion;
+		expect(admission.savedEditorPage).toBe(expected || undefined);
+	},
+);
+
+it('signals saved-page availability on host admission before readiness', async () => {
+	const { input, instance } = await fixture();
+	await enableSavedPage(input);
+	const gate = Promise.withResolvers<void>();
+	instance.ready = () => gate.promise;
+	const admission = await launchNotebookSession(input);
+	try {
+		expect(admission.savedEditorPage).toBe(true);
+	} finally {
+		gate.resolve();
+		await admission.completion;
+	}
+});
 
 it.each(['edit', 'app'] as const)(
 	'returns the committed %s admission while readiness is pending',
 	async (mode) => {
 		const { input, instance, sessions } = await fixture();
+		const metrics = { increment: vi.fn(), gauge: vi.fn(), histogram: vi.fn() };
+		input.deps.metrics = metrics;
 		const gate = Promise.withResolvers<void>();
 		instance.ready = () => gate.promise;
 		const launch = (actor: string) =>
@@ -77,6 +206,9 @@ it.each(['edit', 'app'] as const)(
 			const second = await launch('second');
 			expect(second).toMatchObject({ session_id: first.session_id, reused: true });
 			await second.completion;
+			expect(
+				metrics.increment.mock.calls.filter(([name]) => name === 'sessions.start'),
+			).toHaveLength(0);
 		} finally {
 			gate.resolve();
 		}
@@ -84,6 +216,14 @@ it.each(['edit', 'app'] as const)(
 			session_id: first.session_id,
 			status: 'running',
 		});
+		await expect
+			.poll(() =>
+				metrics.increment.mock.calls
+					.filter(([name]) => name === 'sessions.start')
+					.map(([, , tags]) => tags.path)
+					.sort((a: string, b: string) => a.localeCompare(b)),
+			)
+			.toEqual(['cold', 'reuse']);
 		const running = await sessions.getSession(input.pid, first.session_id);
 		expect(running.initiator_id).toBe(uid('first'));
 		expect(Date.parse(running.expires_at!)).toBeGreaterThanOrEqual(
@@ -94,6 +234,147 @@ it.each(['edit', 'app'] as const)(
 		);
 	},
 );
+
+async function addEditor(input: Awaited<ReturnType<typeof fixture>>['input']) {
+	const user = { ...input.user, id: uid('editor') };
+	await input.deps.services.projects.addMember(input.pid, { user_id: user.id }, 'editor', ACTOR);
+	return user;
+}
+
+it('keeps an isolated host workspace writable without injecting editor or project credentials', async () => {
+	const { input, calls, sessions } = await fixture();
+	const resolve = vi.fn(() => ({ key: 'personal', path: '/mnt/home' }));
+	const exchange = vi.fn(async () => ({ accessKeyId: 'AK', secretAccessKey: 'SK' }));
+	input.deps.wif = makeTestWif({ defaultEnabled: true, exchange });
+	input.deps.sandbox.userHome = { resolve };
+	const preferences = vi.fn(() => ({ display: { default_width: 'full' } }));
+	const request = {
+		...input,
+		isolatedEditor: true,
+		initiatorId: uid('first'),
+		hostIntegrations: [{ editor: { config: preferences, env: { PERSONAL: 'secret' } } }],
+	};
+	const first = await launchNotebookSession(request);
+	await first.completion;
+	const stored = await sessions.getSession(input.pid, first.session_id);
+	expect(stored).toMatchObject({
+		isolated_editor: true,
+		initiator_id: uid('first'),
+		editor_sandbox_sharing: 'exclusive',
+		restricted_viewer_credentials: true,
+	});
+	expect(stored.ephemeral).toBeFalsy();
+	expect(stored.publish_request_key_hash).toBeUndefined();
+	expect(exchange).not.toHaveBeenCalled();
+	expect(resolve).not.toHaveBeenCalled();
+	expect(preferences).not.toHaveBeenCalled();
+	expect(Object.assign({}, ...calls.setEnvVars)).not.toHaveProperty('PERSONAL');
+	await expect(
+		launchNotebookSession({ ...request, initiatorId: uid('second') }),
+	).rejects.toMatchObject({ status: 403 });
+	await expect(launchNotebookSession(input)).rejects.toMatchObject({ status: 403 });
+	const reused = await launchNotebookSession(request);
+	expect(reused).toMatchObject({ session_id: first.session_id, reused: true });
+	await reused.completion;
+});
+
+it('does not reuse an ordinary editor when an isolated host workspace is requested', async () => {
+	const { input, sessions } = await fixture();
+	const request = { ...input, initiatorId: uid('first') };
+	const first = await launchNotebookSession(request);
+	await first.completion;
+	await expect(launchNotebookSession({ ...request, isolatedEditor: true })).rejects.toMatchObject({
+		status: 403,
+	});
+	expect((await sessions.getSession(input.pid, first.session_id)).status).toBe('running');
+});
+
+it('rejects a different initiator even if its launch loses the editor claim race', async () => {
+	const { input, sessions } = await fixture();
+	const request = { ...input, isolatedEditor: true, initiatorId: uid('first') };
+	const winner = await launchNotebookSession(request);
+	await winner.completion;
+	// Both launches saw an empty notebook before the winning claim was written.
+	vi.spyOn(sessions, 'findReusableEditor').mockResolvedValueOnce({ sharing: 'exclusive' });
+	await expect(
+		launchNotebookSession({ ...request, initiatorId: uid('second') }),
+	).rejects.toMatchObject({ status: 403 });
+	expect(await sessions.getEditorClaim(input.pid, input.nid)).toMatchObject({
+		session_id: winner.session_id,
+	});
+	expect((await sessions.getSession(input.pid, winner.session_id)).status).toBe('running');
+});
+
+it('prevents another project editor from taking over an isolated host session', async () => {
+	const { input, sessions } = await fixture();
+	const user = await addEditor(input);
+	const editor = await launchNotebookSession({
+		...input,
+		isolatedEditor: true,
+		initiatorId: uid('first'),
+	});
+	await editor.completion;
+	const state = await getEditorSessionState(input.deps, user, input.pid, input.nid);
+	expect(state.can_take_over).toBe(false);
+	await expect(
+		takeOverNotebookEditor({
+			...input,
+			user,
+			body: {
+				takeover_id: 'denied',
+				expected_holder_session_id: editor.session_id,
+				expected_activity: 'unknown',
+				acknowledge_disruption: true,
+			},
+		}),
+	).rejects.toMatchObject({ status: 409 });
+	expect((await sessions.getEditorClaim(input.pid, input.nid))?.transfer).toBeUndefined();
+	expect((await sessions.getSession(input.pid, editor.session_id)).status).toBe('running');
+});
+
+it('cannot use a pending replacement to turn another notebook into an isolated editor', async () => {
+	const { input, sessions } = await fixture();
+	const user = await addEditor(input);
+	input.deps.policy.editorSandboxSharing = 'exclusive';
+	const editor = await launchNotebookSession({ ...input, user });
+	await editor.completion;
+	await sessions.reserveTakeover(input.pid, input.nid, {
+		takeoverId: 'replacement',
+		requestedBy: ACTOR,
+		expectedHolder: editor.session_id,
+		expectedActivity: 'idle',
+	});
+	await sessions.setTakeoverPhase(input.pid, input.nid, 'replacement', 'ready');
+	await expect(
+		launchNotebookSession({ ...input, isolatedEditor: true, initiatorId: uid('first') }),
+	).rejects.toMatchObject({ status: 409 });
+	expect(
+		(await sessions.getEditorClaim(input.pid, input.nid))?.transfer?.replacement_session_id,
+	).toBeUndefined();
+});
+
+it('rejects incompatible isolated launches before starting compute', async () => {
+	const { input, sessions } = await fixture();
+	const isolated = { ...input, isolatedEditor: true };
+	await expect(launchNotebookSession(isolated)).rejects.toMatchObject({ status: 400 });
+	for (const body of [{ mode: 'app' }, { edit_intent: 'temporary' }] as const) {
+		await expect(
+			launchNotebookSession({ ...isolated, body, initiatorId: uid('first') }),
+		).rejects.toMatchObject({ status: 400 });
+	}
+	await expect(
+		launchNotebookSession({
+			...isolated,
+			initiatorId: uid('first'),
+			body: { mode: 'edit', surfaces: ['opencode'] },
+		}),
+	).rejects.toMatchObject({ status: 403 });
+	const user = await addEditor(input);
+	await expect(
+		launchNotebookSession({ ...isolated, user, initiatorId: user.id }),
+	).rejects.toMatchObject({ status: 403 });
+	expect(await sessions.listSessions()).toHaveLength(0);
+});
 
 it.each(['edit', 'app'] as const)(
 	'provisions the host-selected %s profile from its allowlist',
@@ -124,8 +405,7 @@ it.each(['edit', 'app'] as const)(
 
 it('allows an editor to launch with the default profile and reserves host selection for the owner', async () => {
 	const { input, sessions } = await fixture();
-	const user = { ...input.user, id: uid('editor') };
-	await input.deps.services.projects.addMember(input.pid, { user_id: user.id }, 'editor', ACTOR);
+	const user = await addEditor(input);
 	input.deps.sandbox.computeProfiles = [{ name: 'cpu', resources: { cpu: 2 } }];
 	await expect(
 		launchNotebookSession({ ...input, user, hostComputeProfile: 'cpu' }),
@@ -174,8 +454,11 @@ it('leaves catalog initialization to a human when a service account attempts a l
 it('rejects a suspended owner before allocating a session', async () => {
 	const { input, sessions } = await fixture();
 	await input.deps.services.identities.upsert(input.user);
-	await input.deps.services.identities.setSuspension(input.user.id, true);
+	expect(await input.deps.services.identities.isSuspended(input.user.id)).toBe(false);
+	await createServices(input.deps.bucket).identities.setSuspension(input.user.id, true);
+	const prepare = vi.spyOn(input.deps.sandbox.exposure, 'prepare');
 	await expect(launchNotebookSession(input)).rejects.toThrow('suspended');
+	expect(prepare).not.toHaveBeenCalled();
 	expect(await sessions.listSessions()).toHaveLength(0);
 });
 
@@ -277,6 +560,7 @@ it.each(['session.attach', 'session.proxy'] as const)(
 	'withholds the kernel token without %s',
 	async (excluded) => {
 		const { input, sessions } = await fixture();
+		await enableSavedPage(input);
 		const actions = (
 			['session.start', 'project.read', 'session.proxy', 'session.attach'] as const
 		).filter((action) => action !== excluded);
@@ -296,6 +580,7 @@ it.each(['session.attach', 'session.proxy'] as const)(
 			},
 		});
 		expect(accepted.kernel_auth_token).toBeUndefined();
+		expect(accepted.savedEditorPage).toBeUndefined();
 		expect(
 			(await sessions.getSession(input.pid, accepted.session_id)).kernel_auth_token,
 		).toBeTruthy();
@@ -320,4 +605,158 @@ it('recovers the original deadline after the launch owner loses the completion w
 		expires_at: startup_completion!.expires_at,
 		idle_timeout_ms: input.lifetime.idleTimeoutMs,
 	});
+});
+
+it.each(['app', 'edit', 'isolated'] as const)(
+	'checks initiator capacity before boot and annotates only a new %s allocation',
+	async (mode) => {
+		const { input } = await fixture();
+		const create = vi.spyOn(input.deps.compute, 'create');
+		const request = {
+			...input,
+			body: { mode: mode === 'isolated' ? ('edit' as const) : mode },
+			isolatedEditor: mode === 'isolated',
+			initiatorId: uid('operator'),
+			initiatorLimits: { maxNotebooks: 1, maxGpuNotebooks: 1 },
+			sandboxAnnotations: (id: SessionId) => ({ 'example.org/session': id }),
+		};
+		const first = await launchNotebookSession(request);
+		await first.completion;
+		expect(create).toHaveBeenCalledWith(
+			expect.anything(),
+			expect.objectContaining({ annotations: { 'example.org/session': first.session_id } }),
+		);
+		const reuse = await launchNotebookSession(request);
+		expect(reuse.reused).toBe(true);
+		await reuse.completion;
+		const other = await input.deps.services.notebooks.createNotebook(
+			input.pid,
+			{ title: 'Other', description: '', code: 'import marimo' },
+			ACTOR,
+		);
+		create.mockClear();
+		await expect(launchNotebookSession({ ...request, nid: other.id })).rejects.toMatchObject({
+			status: 429,
+		});
+		expect(create).not.toHaveBeenCalled();
+	},
+);
+
+it('excludes an intermediate reuse when a host switches compute', async () => {
+	const { input } = await fixture();
+	input.deps.sandbox.computeProfiles = [
+		{ name: 'cpu', resources: { cpu: 1 } },
+		{ name: 'gpu', resources: { gpu: 'ANY' } },
+	];
+	await (
+		await launchNotebookSession({ ...input, hostComputeProfile: 'cpu' })
+	).completion;
+	const metrics = { increment: vi.fn(), gauge: vi.fn() };
+	input.deps.metrics = metrics;
+	const hostStart = {
+		startedAt: performance.now(),
+		replaceOnProfileMismatch: true,
+		replacing: false,
+	};
+	const lookup = await launchNotebookSession({ ...input, hostStart, hostComputeProfile: 'gpu' });
+	expect((await lookup.completion).compute_profile).toBe('cpu');
+	expect(
+		metrics.increment.mock.calls.filter(
+			([name]) => name === 'sessions.start' || name === 'sessions.admission',
+		),
+	).toEqual([]);
+	await input.deps.services.sessions.markTerminated(input.pid, lookup.session_id);
+	await input.deps.services.sessions.releaseEditorFor(
+		await input.deps.services.sessions.getSession(input.pid, lookup.session_id),
+	);
+	await (
+		await launchNotebookSession({
+			...input,
+			hostStart: { ...hostStart, replacing: true },
+			hostComputeProfile: 'gpu',
+		})
+	).completion;
+	expect(metrics.increment).toHaveBeenCalledWith('sessions.admission', 1, {
+		decision: 'replace',
+		reason: 'replacement',
+		mode: 'edit',
+	});
+	expect(metrics.increment).toHaveBeenCalledWith(
+		'sandbox.provision',
+		1,
+		expect.objectContaining({ gpu: true }),
+	);
+	expect(metrics.increment.mock.calls.filter(([name]) => name === 'sessions.start')).toHaveLength(
+		1,
+	);
+});
+
+it.each(['initiator', 'gpu'] as const)(
+	'leaves ready capacity alone at the %s limit',
+	async (reason) => {
+		const { input } = await fixture();
+		const pool = new WarmPoolService(
+			new WarmPoolStore(input.deps.bucket, 'kubernetes'),
+			input.deps.compute,
+			input.deps.services.sessions,
+			{
+				enabled: true,
+				size: 1,
+				profiles: [{ key: 'default', resources: {} }],
+				creationTimeoutMs: 300_000,
+				minimumRemainingMs: 60_000,
+			},
+		);
+		const metrics = { increment: vi.fn(), gauge: vi.fn(), histogram: vi.fn() };
+		input.deps.metrics = metrics;
+		const reserve = vi.spyOn(pool, 'reserve');
+		if (reason === 'gpu') input.deps.sandbox.resources = { gpu: 'A100' };
+		await expect(
+			launchNotebookSession({
+				...input,
+				deps: { ...input.deps, warmPool: pool },
+				initiatorId: ACTOR,
+				initiatorLimits: { maxNotebooks: reason === 'gpu' ? 1 : 0, maxGpuNotebooks: 0 },
+			}),
+		).rejects.toMatchObject({ status: 429 });
+		expect(reserve).not.toHaveBeenCalled();
+		expect(metrics.increment).toHaveBeenCalledWith('sessions.admission', 1, {
+			mode: 'edit',
+			decision: 'deny',
+			reason,
+		});
+		expect(metrics.increment).toHaveBeenCalledWith('sessions.start', 1, {
+			mode: 'edit',
+			path: 'none',
+			outcome: 'denied',
+		});
+	},
+);
+
+it('counts a cancelled launch before admission and a timeout after admission exactly once each', async () => {
+	const { input, instance } = await fixture();
+	const metrics = { increment: vi.fn(), gauge: vi.fn(), histogram: vi.fn() };
+	input.deps.metrics = metrics;
+	await expect(
+		launchNotebookSession({ ...input, request: { ...input.request, signal: AbortSignal.abort() } }),
+	).rejects.toThrow();
+	instance.ready = async () => {
+		throw new Error('provider timed out: private identifier');
+	};
+	const receipt = await launchNotebookSession(input);
+	await expect(receipt.completion).rejects.toThrow();
+	expect(
+		metrics.increment.mock.calls
+			.filter(([name]) => name === 'sessions.start')
+			.map(([, , tags]) => tags.outcome),
+	).toEqual(['cancelled', 'timeout']);
+	expect(metrics.increment).toHaveBeenCalledWith(
+		'sandbox.provision',
+		1,
+		expect.objectContaining({ phase: 'allocating', cause: 'timeout', outcome: 'timeout' }),
+	);
+	expect(JSON.stringify(metrics.increment.mock.calls)).not.toContain('private identifier');
+	expect(metrics.histogram.mock.calls.some(([name]) => name === 'sessions.ready_seconds')).toBe(
+		false,
+	);
 });

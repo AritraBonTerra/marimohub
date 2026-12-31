@@ -68,6 +68,7 @@ it.each([false, true])('isolates every public launch (integrated: %s)', async (i
 		integrated,
 		authorization: {
 			role: 'app-user',
+			isolatedEditor: false,
 			ephemeral: false,
 			profileOverrideEligible: false,
 			restrictedViewerCredentials: true,

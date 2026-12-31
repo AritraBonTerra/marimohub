@@ -44,6 +44,7 @@ type CreateOrRestoreSandboxOptions = Pick<
 	| 'maxLifetimeMs'
 	| 'deploymentSecrets'
 	| 'owner'
+	| 'annotations'
 	| 'notebook'
 	| 'onProgress'
 >;
@@ -112,6 +113,7 @@ export function createOrRestoreSandbox(
 			? { deploymentSecrets: options.deploymentSecrets }
 			: {}),
 		...(options.owner ? { owner: options.owner } : {}),
+		...(options.annotations ? { annotations: options.annotations } : {}),
 		...(options.notebook ? { notebook: options.notebook } : {}),
 	};
 	// reuse: false — this id is brand new, so the adapter's reconnect lookup can

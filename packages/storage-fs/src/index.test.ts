@@ -445,6 +445,28 @@ describe('FsStorage', () => {
 			]);
 		});
 
+		it('merges directories and files in UTF-8 key order across page boundaries', async () => {
+			const bucket = new FsStorage({ root: makeRoot() });
+			const keys = ['a.json', 'a/1', 'a/2', 'a0', 'a', 'a😀/x'];
+			for (const key of keys) await bucket.put(key, 'x');
+			let cursor: string | undefined;
+			const seen: string[] = [];
+			do {
+				const page = await bucket.list({ prefix: 'a', limit: 2, cursor });
+				seen.push(...page.objects.map((object) => object.key));
+				cursor = page.cursor;
+			} while (cursor);
+			expect(seen).toEqual(keys);
+		});
+
+		it('never descends through a prefix naming a symlink or a parent path', async () => {
+			const { bucket, external } = makeEscapingSymlink();
+			writeFileSync(path.join(external, 'secret'), 'secret');
+			for (const prefix of ['proj/', '../external/']) {
+				expect((await bucket.list({ prefix, delimiter: '/' })).objects).toEqual([]);
+			}
+		});
+
 		it('uses delimiter to group prefixes', async () => {
 			const result = await (await seeded()).list({ prefix: 'a/', delimiter: '/' });
 			expect(result.objects.map((o) => o.key)).toEqual(['a/1.json', 'a/2.json']);
@@ -472,7 +494,7 @@ describe('FsStorage', () => {
 			expect(page2.cursor).toBeUndefined();
 		});
 
-		it('startAfter is an exclusive lower bound; the larger of cursor/startAfter wins', async () => {
+		it('uses startAfter as an exclusive lower bound only on the first page', async () => {
 			const bucket = await seeded();
 			const result = await bucket.list({ startAfter: 'a/2.json' });
 			expect(result.objects.map((o) => o.key)).toEqual(['a/sub/3.json', 'b/4.json']);

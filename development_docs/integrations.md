@@ -539,3 +539,39 @@ The suite executes the generated bootstrap in real Python and marimo processes a
 It covers marimo sessions, absent and old OTel packages, typed attributes, retries, partial acceptance, and bounded shutdown.
 OTel packages are test dependencies only. Compatibility cases install OTel 1.20.0 into disposable environments.
 CI enables this suite. Without `MARIMO_INTEGRATION_PYTHON`, tests are skipped.
+
+## Embedded notebook launches
+
+A trusted embedding host can supply `hostIntegrations` to the in-process
+`launchNotebookSession` API. These are code-defined defaults for that launch.
+They have no stored version, management route or secret resolution. Use
+organization or project integrations for administrator-managed configuration.
+
+```ts
+const hostIntegrations: HostIntegration[] = [
+	{ css: notebookStyles },
+	{ env: notebookDefaults },
+	{ editor: { config: () => loadPreferences(userId) } },
+	{ editor: { env: editorDefaults, config: (sessionId) => sessionConfig(sessionId) } },
+];
+```
+
+Common CSS is appended to deployment branding before project styles. Environment
+variables and TOML tables merge in registration order, with later values winning.
+Project variables and Hub-owned environment values take precedence over host
+defaults. Hub applies its sharing, home and AI policy after host TOML.
+
+Only new, non-isolated persistent editors receive `editor` contributions.
+Reused sessions keep their original settings. Keep personal data and credentials
+out of shared CSS and environment defaults.
+
+For an isolated editor, launch as the project owner with `isolatedEditor: true`.
+Set `initiatorId` to the host user's ID. The host must assign a separate local
+notebook ID per user, authorize each access and manage retention. Hub persists
+workspace edits and checks the initiator on reuse. Isolated sessions omit
+personal homes, editor defaults, project credentials, secondary surfaces and
+filesystem snapshots.
+
+Before copying a live workspace, use `sessionCaptureCoordinator(deps).capture`
+with `includeWorkspace: 'required'`. Check for both a durable notebook and a
+captured workspace. File reads can fail even when notebook publication succeeds.

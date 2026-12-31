@@ -1,5 +1,7 @@
 import { asRecord } from '../../internal/validation';
+import type { RuntimeCheckpoint } from './runtimeCapture';
 import { CaptureTelemetry } from '../../internal/captureTelemetry';
+import { currentPublication } from '../content/localPublication';
 import type { LocalPublicationToken } from '../content/localPublication';
 import { EmailAddressSchema } from '../../schema';
 import type { Session, FsSnapshot } from '../../schema';
@@ -23,10 +25,11 @@ import { allSettled } from 'better-all';
 import { agentContextInstallFailureMessage, prepareAgentHomeFiles } from './agentContextFiles';
 import type { Attributes, Span as OtelSpan } from '@opentelemetry/api';
 import { SpanStatusCode, trace } from '@opentelemetry/api';
-import { withDeadline } from '../../async';
+import { disposable, observeRejection, withDeadline } from '../../async';
 import { ByteBudget } from './byteBudget';
 import type { NotebookBridgeRuntime } from '../../ports/notebookBridge';
 import { notebookBridgePaths, resolveBridgeLauncher } from './notebookBridgePaths';
+import { DirectTransferError } from '../../ports/bucket';
 import type { Bucket } from '../../ports/bucket';
 import { MARIMO_PORT } from '../../constants';
 import { Millis } from '../../duration';
@@ -81,6 +84,7 @@ import type { CapturePublicationAuthority, NotebookService } from '../content/No
 import {
 	SESSION_ARTIFACT_FIELDS,
 	captureWorkspace,
+	withWorkspaceCaptureLease,
 	loadWorkspaceOverlay,
 	readSessionArtifacts,
 	sessionArtifactPaths,
@@ -260,6 +264,7 @@ export interface BucketConfig {
 
 export type BootOptions = Pick<
 	ProvisionOptions,
+	| 'annotations'
 	| 'onProgress'
 	| 'sandboxId'
 	| 'projectId'
@@ -290,6 +295,7 @@ export interface WorkspacePrefetch {
 }
 
 export interface ProvisionOptions {
+	annotations?: Record<string, string>;
 	personalAgentHistory?: {
 		store: Pick<NotebookAgentHistory, 'restoreAndClaim'>;
 		snapshot?: FsSnapshot;
@@ -326,6 +332,8 @@ export interface ProvisionOptions {
 	 * Config: MARIMOHUB_COMPUTE_ASSET_URL. Omit to use the image's bundled assets.
 	 */
 	assetUrl?: string;
+	/** Launch the editor so a saved editor page can attach to it. Config: MARIMOHUB_INSTANT_NOTEBOOK_PREVIEW. */
+	savedEditorPage?: boolean;
 	htmlSnapshots?: boolean;
 	notebookBridge?: NotebookBridgeRuntime;
 	runtimeCapture?: boolean;
@@ -622,14 +630,12 @@ function drainTimingsInto(
 	phase: string,
 	span?: OtelSpan,
 ): Disposable {
-	return {
-		[Symbol.dispose]() {
-			for (const [name, ms] of Object.entries(sandbox.drainTimings?.() ?? {})) {
-				sw.timings[`${phase}_${name}`] = ms;
-				span?.setAttribute(`${name}_ms`, ms);
-			}
-		},
-	};
+	return disposable(() => {
+		for (const [name, ms] of Object.entries(sandbox.drainTimings?.() ?? {})) {
+			sw.timings[`${phase}_${name}`] = ms;
+			span?.setAttribute(`${name}_ms`, ms);
+		}
+	});
 }
 
 type TimeSandboxPhase = <T>(fn: () => Promise<T>) => Promise<T>;
@@ -700,6 +706,8 @@ class CopyWorkspaceLoadStrategy implements WorkspaceLoadStrategy {
 	readonly supportsPrefetch = true;
 
 	async load({
+		projectId,
+		notebookId,
 		defaultFiles,
 		sandbox,
 		bucketHandle,
@@ -719,6 +727,7 @@ class CopyWorkspaceLoadStrategy implements WorkspaceLoadStrategy {
 				new Error('bucket handle is required for copy-only workspace loading'),
 			);
 		}
+		const started = performance.now();
 		try {
 			const stats = await restoreWorkspace(sandbox, bucketHandle, workspacePrefix, mountPath, {
 				defaultFiles,
@@ -734,6 +743,23 @@ class CopyWorkspaceLoadStrategy implements WorkspaceLoadStrategy {
 			});
 			return { usedFallback: true, overlayApplied: true, stats };
 		} catch (err) {
+			logEvent(
+				{
+					level: 'warn',
+					event: 'workspace_copy_failed',
+					...(err instanceof DirectTransferError
+						? {
+								workspace_reason: err.operation,
+								workspace_transfer_reason: err.reason,
+								workspace_http_status: err.status,
+							}
+						: {}),
+					project_id: projectId,
+					notebook_id: notebookId,
+					duration_ms: Math.round(performance.now() - started),
+				},
+				{ channel: 'warn' },
+			);
 			throw provisionFailure('restoring the notebook workspace into the sandbox', err);
 		}
 	}
@@ -872,13 +898,13 @@ export class SandboxProvisioner {
 		const ready = this.ensureReachable(sandbox, sw).finally(() => {
 			sw.timings.boot_overlap = Date.now() - started;
 		});
-		ready.catch(() => {});
+		observeRejection(ready);
 		return { sandbox, ready, timings: sw.timings };
 	}
 
 	prefetchWorkspace(sandbox: SandboxInstance, options: ProvisionOptions): WorkspacePrefetch {
 		const gate = Promise.withResolvers<SandboxInstance['writeFiles']>();
-		gate.promise.catch(() => {});
+		observeRejection(gate.promise);
 		const { layout, prefix } = workspaceLocation(options);
 		const loaded = this.loadWorkspace(
 			sandbox,
@@ -890,7 +916,7 @@ export class SandboxProvisioner {
 			},
 			async (files) => (await gate.promise)(files),
 		);
-		loaded.catch(() => {});
+		observeRejection(loaded);
 		return {
 			consume(waitUntilReady, writeFiles = sandbox.writeFiles.bind(sandbox)) {
 				gate.resolve(waitUntilReady().then(() => writeFiles));
@@ -905,7 +931,7 @@ export class SandboxProvisioner {
 
 	async provision(options: ProvisionOptions): Promise<ProvisionResult> {
 		const provisionStart = Date.now();
-		options.beforePrepare?.catch(() => {});
+		observeRejection(options.beforePrepare);
 		// A restored sandbox boots from the snapshot image; the workspace load below
 		// still refreshes the code from the bucket cache.
 		const createStart = Date.now();
@@ -985,6 +1011,7 @@ export class SandboxProvisioner {
 					...(options.userId ? { userId: options.userId } : {}),
 				},
 				notebook: options.notebook,
+				...(options.annotations ? { annotations: options.annotations } : {}),
 			},
 		);
 	}
@@ -1042,7 +1069,7 @@ export class SandboxProvisioner {
 		exposedUrl?: string;
 	}> {
 		const launchStrategy = Promise.resolve(options.launchStrategy ?? DEFAULT_LAUNCH_STRATEGY);
-		launchStrategy.catch(() => {});
+		observeRejection(launchStrategy);
 		const { layout, prefix } = workspaceLocation(options);
 		const mountPath = layout.workdir;
 		const sw = new Stopwatch();
@@ -1238,8 +1265,7 @@ export class SandboxProvisioner {
 						mountPath,
 						startupTimeoutMs === 0 ? 10_000 : Math.min(10_000, startupTimeoutMs),
 					);
-					// Setup may fail before awaiting this read.
-					pythonPath.catch(() => {});
+					observeRejection(pythonPath);
 				}
 			},
 			async bridge(): Promise<string | undefined> {
@@ -1870,6 +1896,7 @@ export class SandboxProvisioner {
 					mode: options.launchMode,
 					jobRunner: options.jobRunner,
 					assetUrl: options.assetUrl,
+					savedEditorPage: options.savedEditorPage,
 					baseUrl: options.baseUrl,
 					cookiePartitioned: options.cookiePartitioned && publicUrl?.protocol === 'https:',
 					allowedOrigin: publicUrl?.origin,
@@ -2102,6 +2129,12 @@ export class SandboxProvisioner {
 			sandboxId?: SandboxId;
 			assertOwnership?: () => Promise<void>;
 			publicationToken?: LocalPublicationToken;
+			/** For final captures, read extra files from the paused workdir outside the checkpoint. */
+			requiredWorkspaceDir?: string;
+			workspaceProgress?: () => Promise<void> | void;
+			/** A serialized editor page captured from the live server before the checkpoint. */
+			editorPage?: string;
+			checkpointSizes?: RuntimeCheckpoint['artifactSizes'];
 			/** Runs once the artifact bytes are in memory, before publication. */
 			onArtifactsRead?: () => Promise<unknown>;
 			publicationAuthority?: CapturePublicationAuthority;
@@ -2157,13 +2190,16 @@ export class SandboxProvisioner {
 		const fingerprints = cacheKey ? await probe() : undefined;
 		const reusable = fingerprints ? reusableSessionArtifacts(fingerprints, previous) : undefined;
 		const artifactPaths = sessionArtifactPaths(mountPath, policy.entryNotebook);
+		// A frozen checkpoint supplies byte counts directly. These hints only select the
+		// read strategy; the provider and decoder still enforce the byte limits.
+		const sizes = opts?.checkpointSizes;
 		const hints =
-			fingerprints && reusable
+			sizes || (fingerprints && reusable)
 				? {
 						sizes: new Map(
 							SESSION_ARTIFACT_FIELDS.flatMap((field) => {
-								const value = fingerprints[field];
-								return value ? [[artifactPaths[field], value.size] as const] : [];
+								const bytes = sizes ? sizes[field] : fingerprints?.[field]?.size;
+								return bytes === undefined ? [] : [[artifactPaths[field], bytes] as const];
 							}),
 						),
 						reusable,
@@ -2181,21 +2217,28 @@ export class SandboxProvisioner {
 			);
 		const cache = this.artifactCache;
 		let publicationDispatched = false;
-		// The optional workspace projection cannot mask a critical publication result.
-		const { commit, workspace } = await allSettled({
-			async commit() {
-				const token =
-					opts?.publicationToken ?? (await notebooks.beginSessionCapture(projectId, notebookId));
-				await opts?.assertOwnership?.();
-				let artifacts = await telemetry.time('artifact_read', () => readArtifacts(hints));
-				let verified = fingerprints;
-				if (fingerprints && reusable && Object.keys(reusable).length > 0) {
-					verified = await probe();
-					if (!verified || !sameArtifactFingerprints(verified, fingerprints)) {
-						artifacts = await readArtifacts();
-						verified = undefined;
-					}
+		const checkpoint = (async () => {
+			const token =
+				opts?.publicationToken ?? (await notebooks.beginSessionCapture(projectId, notebookId));
+			await opts?.assertOwnership?.();
+			let artifacts = await telemetry.time('artifact_read', () => readArtifacts(hints));
+			let verified = fingerprints;
+			if (fingerprints && reusable && Object.keys(reusable).length > 0) {
+				verified = await probe();
+				if (!verified || !sameArtifactFingerprints(verified, fingerprints)) {
+					artifacts = await readArtifacts();
+					verified = undefined;
 				}
+			}
+			return { token, artifacts, verified };
+		})();
+		// The optional workspace projection cannot mask a critical publication result.
+		const { commit, workspace } = await allSettled<{
+			commit: () => Promise<CriticalCaptureResult>;
+			workspace: () => Promise<void>;
+		}>({
+			async commit() {
+				const { token, artifacts, verified } = await checkpoint;
 				await opts?.onArtifactsRead?.();
 				for (const artifact of SESSION_ARTIFACT_FIELDS) {
 					const content = artifacts[artifact];
@@ -2214,7 +2257,7 @@ export class SandboxProvisioner {
 					notebooks.commitSession(
 						projectId,
 						notebookId,
-						artifacts,
+						{ ...artifacts, page: opts?.editorPage },
 						actor,
 						token,
 						opts?.publicationAuthority,
@@ -2247,18 +2290,42 @@ export class SandboxProvisioner {
 			},
 			async workspace() {
 				if (opts?.includeWorkspace === false) return;
-				await captureWorkspace(
-					sandbox,
-					bucket,
-					projectId,
-					notebookId,
-					mountPath,
-					captureMode,
-					listing,
-					policy.entryNotebook,
-					notebooks.workspace.limits,
-					htmlSnapshots,
-					workspaceGeneration,
+				const required = opts?.requiredWorkspaceDir !== undefined;
+				const workspaceCheckpoint = async () => {
+					const { token, artifacts } = await checkpoint;
+					const previous = currentPublication(token.source)?.session_snapshot;
+					// An unchanged version inherits its previous snapshot if the checkpoint omits it.
+					if (artifacts.session === undefined && previous) {
+						const result = await this.$.commit;
+						if (result.status === 'durable' && !result.publication.newVersion)
+							return { token, artifacts, inheritedSessionBytes: previous.size_bytes };
+					}
+					return { token, artifacts };
+				};
+				await telemetry.time('workspace', () =>
+					withWorkspaceCaptureLease(
+						notebooks.workspace,
+						projectId,
+						notebookId,
+						opts?.workspaceProgress,
+						(progress) =>
+							captureWorkspace(
+								sandbox,
+								bucket,
+								projectId,
+								notebookId,
+								opts?.requiredWorkspaceDir ?? mountPath,
+								captureMode,
+								required ? undefined : listing,
+								policy.entryNotebook,
+								notebooks.workspace.limits,
+								htmlSnapshots,
+								workspaceGeneration,
+								required,
+								required ? workspaceCheckpoint : undefined,
+								progress,
+							),
+					),
 				);
 			},
 		});

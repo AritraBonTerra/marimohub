@@ -1,3 +1,6 @@
+import { asRecord } from '../internal/validation';
+import { checkedByteCount } from '../internal/byteCount';
+
 export interface BucketObject {
 	/** Metadata exposed by adapters that retain it; list results can omit these fields. */
 	httpMetadata?: BucketPutOptions['httpMetadata'];
@@ -109,8 +112,119 @@ export interface BucketMultipart {
 	abort(key: string, uploadId: string): Promise<void>;
 }
 
+export interface BucketObjectStream extends BucketObject {
+	body: ReadableStream<Uint8Array>;
+}
+
+export function exactByteCount(size: number): TransformStream<Uint8Array, Uint8Array> {
+	const count = checkedByteCount(size);
+	return new TransformStream({
+		transform(chunk, controller) {
+			const ready = count.push(chunk);
+			if (ready) controller.enqueue(ready);
+		},
+		flush(controller) {
+			const last = count.finish();
+			if (last) controller.enqueue(last);
+		},
+	});
+}
+
+/** One short-lived HTTPS request. Treat the URL and headers as secrets. */
+export interface SignedObjectRequest {
+	url: string;
+	headers: Record<string, string>;
+}
+
+const transferReasons = [
+	'command_start',
+	'stdin',
+	'stdin_timeout',
+	'command',
+	'source',
+	'dns',
+	'connect',
+	'tls',
+	'body',
+	'response',
+	'http',
+	'receipt',
+] as const;
+
+// Never attach the originating exception: provider messages can include signed URLs.
+export class DirectTransferError extends Error {
+	override readonly name = 'DirectTransferError';
+	readonly status?: number;
+	readonly reason?: (typeof transferReasons)[number];
+
+	constructor(
+		readonly operation:
+			| 'fingerprint'
+			| 'create_multipart'
+			| 'sign_upload'
+			| 'upload_part'
+			| 'list_parts'
+			| 'controller_upload'
+			| 'verify_part'
+			| 'missing_checksum'
+			| 'checksum_mismatch'
+			| 'complete_multipart'
+			| 'sign_download'
+			| 'download',
+		status?: unknown,
+		readonly abortFailed = false,
+		reason?: unknown,
+	) {
+		super(`Direct transfer failed: ${operation}`);
+		if (typeof status === 'number' && Number.isInteger(status) && status >= 100 && status < 600)
+			this.status = status;
+		if (status === undefined || this.status !== undefined)
+			this.reason = transferReasons.find((value) => value === reason);
+	}
+}
+
+export async function sandboxTransfer<T>(
+	operation: 'fingerprint' | 'upload_part' | 'download',
+	run: () => Promise<T>,
+): Promise<T> {
+	try {
+		return await run();
+	} catch (error) {
+		const failure = asRecord(error);
+		throw new DirectTransferError(
+			operation,
+			failure?.status,
+			failure?.abortFailed === true,
+			failure?.reason,
+		);
+	}
+}
+
+export interface DirectTransfers {
+	download(key: string, etag: string): Promise<SignedObjectRequest>;
+	/** Stage one part and verify its size and SHA-256 before conditional publication.
+	 * An absent ETag means create only. Rejecting send must discard the upload.
+	 */
+	upload(
+		key: string,
+		size: number,
+		sha256: string,
+		etag: string | undefined,
+		send: (request: SignedObjectRequest) => Promise<void>,
+		// Optional version-pinned reread after an aborted direct transfer.
+		// Verify the entire fingerprint again before publishing a new upload.
+		readParts?: () => AsyncIterable<Uint8Array>,
+	): Promise<BucketObject>;
+}
+
 export interface Bucket {
+	directTransfers?: DirectTransfers;
 	multipart?: BucketMultipart;
+	/**
+	 * Consume or cancel the returned body. Null means missing, undefined requests a
+	 * buffered fallback when the provider cannot supply an exact length.
+	 */
+	getStream?(key: string): Promise<BucketObjectStream | null | undefined>;
 	/**
 	 * Consumes chunks incrementally and publishes only after the entire body succeeds.
 	 * `size` is the exact byte count; reject shorter or longer streams without publishing.
@@ -131,7 +245,11 @@ export interface Bucket {
 }
 
 const encoder = new TextEncoder();
+const surrogate = /[\uD800-\uDFFF]/;
 export function compareBucketKeys(a: string, b: string): number {
+	// UTF-16 and UTF-8 sort identically for strings without surrogate code units.
+	if (a === b) return 0;
+	if (!surrogate.test(a) && !surrogate.test(b)) return a < b ? -1 : 1;
 	const x = encoder.encode(a);
 	const y = encoder.encode(b);
 	for (let i = 0; i < Math.min(x.length, y.length); i++) {

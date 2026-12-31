@@ -43,8 +43,9 @@ const ENDPOINT_DELIVERY_OWNED_ENV = [
 	...WEB_IDENTITY_AWS_CREDENTIAL_ENV,
 ];
 
-// Integrations are the base; WIF, GitHub and marimo config win collisions.
+// Project integrations override host defaults. Credentials and marimo policy win collisions.
 export function composeSessionEnv(layers: {
+	hostEnv?: Readonly<Record<string, string>>;
 	wifVars?: Record<string, string>;
 	githubVars?: Record<string, string>;
 	endpointDelivery?: boolean;
@@ -68,6 +69,7 @@ export function composeSessionEnv(layers: {
 			};
 		}
 	}
+	if (layers.hostEnv) env = { ...env, vars: { ...layers.hostEnv, ...env?.vars } };
 	// Static keys, web-identity inputs, and other container-provider inputs must not bypass
 	// or redirect endpoint delivery, even if token minting failed.
 	if (env && layers.endpointDelivery) {

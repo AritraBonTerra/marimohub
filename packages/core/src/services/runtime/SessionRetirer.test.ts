@@ -1,5 +1,5 @@
 import { RuntimeCaptureClient } from './runtimeCapture';
-import { execResult, readFileFailure } from '../../ports/sandbox';
+import { execResult, listFilesFailure, readFileFailure } from '../../ports/sandbox';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createNotebookId, createProjectId, createSandboxId, createVersionId } from '../../ids';
 import { NotFoundError, SessionPersistenceRequiredError } from '../../errors';
@@ -10,6 +10,7 @@ import {
 	ACTOR,
 	fakeComputeFrom,
 	makeFakeSandbox as makeEmptySandbox,
+	makeFsSandbox,
 	makeLocalSource,
 	makeNotebookMeta,
 	makeSession,
@@ -198,6 +199,78 @@ describe('SessionRetirer', () => {
 		);
 		expect(create).toHaveBeenCalledOnce();
 		expect(calls.destroy).toBe(1);
+	});
+
+	it.each(['retire', 'takeover'] as const)(
+		'retains the editor on an incomplete required workspace listing during %s',
+		async (operation) => {
+			const { instance, calls } = makeFsSandbox({
+				files: { 'notebook.py': '# saved', 'data.csv': 'new' },
+			});
+			vi.spyOn(instance, 'listFiles').mockResolvedValue(listFilesFailure());
+			const metrics = { increment: vi.fn(), gauge: vi.fn(), histogram: vi.fn() };
+			const service = new SessionRetirer({
+				sessions,
+				notebooks,
+				compute: fakeComputeFrom(instance),
+				bucket,
+				persistWorkspace: 'workspace',
+				requireWorkspaceOnStop: true,
+				metrics,
+			});
+			const session = await persistentSession();
+			if (operation === 'takeover') {
+				await reserveTakeover(session, 'workspace-retry');
+				await expect(
+					service.retireForTakeover(session, uid('user_01HXY00000000000000000001')),
+				).rejects.toThrow('The editor could not be saved and remains retained');
+			} else {
+				await expect(service.retire(session, { thumbnail: 'skip' })).rejects.toBeInstanceOf(
+					SessionPersistenceRequiredError,
+				);
+			}
+			expect(calls.destroy).toBe(0);
+			expect((await sessions.getSession(projectId, session.session_id)).stop).toMatchObject({
+				outcome: 'retained',
+				failure: { code: 'WORKSPACE_CAPTURE_FAILED' },
+			});
+			expect(metrics.increment).toHaveBeenCalledWith(
+				'sessions.stop',
+				1,
+				expect.objectContaining({ outcome: 'retained' }),
+			);
+			expect(metrics.histogram).not.toHaveBeenCalledWith(
+				'sessions.age_at_stop_seconds',
+				expect.anything(),
+				expect.anything(),
+			);
+		},
+	);
+
+	it.each([true, false])('records one terminal stop after a replay (force=%s)', async (force) => {
+		const metrics = { increment: vi.fn(), gauge: vi.fn(), histogram: vi.fn() };
+		const { instance } = makeFakeSandbox();
+		const service = new SessionRetirer({
+			sessions,
+			notebooks,
+			compute: fakeComputeFrom(instance),
+			bucket,
+			persistWorkspace: 'source',
+			metrics,
+		});
+		const session = await persistentSession();
+		const requested = await service.requestStop(session, { force });
+		const stopped = await service.stop(requested);
+		await service.stop(stopped);
+		const tags = { mode: 'edit', reason: 'user', outcome: force ? 'forced' : 'saved' };
+		expect(metrics.increment.mock.calls.filter(([name]) => name === 'sessions.stop')).toEqual([
+			['sessions.stop', 1, tags],
+		]);
+		expect(metrics.histogram).toHaveBeenCalledWith(
+			'sessions.age_at_stop_seconds',
+			expect.any(Number),
+			tags,
+		);
 	});
 
 	it('uses the persisted reference for capture and destruction', async () => {
@@ -469,6 +542,115 @@ describe('SessionRetirer', () => {
 		expect((await sessions.getEditorClaim(projectId, notebookId))?.session_id).toBe(
 			session.session_id,
 		);
+	});
+
+	async function retainedEditor(state: 'running' | 'unknown' = 'running') {
+		const now = new Date().toISOString();
+		return expiredEditor({
+			stop: {
+				id: crypto.randomUUID(),
+				outcome: state === 'running' ? 'retained' : 'uncertain',
+				force: false,
+				trigger: 'idle',
+				requested_at: now,
+				updated_at: now,
+				runtime_state: state,
+			},
+		});
+	}
+
+	it.each(['running', 'unknown'] as const)(
+		'rechecks expired %s stops across outages and restarts',
+		async (state) => {
+			const session = await retainedEditor(state);
+			const { instance, calls } = makeFakeSandbox();
+			const compute = fakeComputeFrom(instance);
+			instance.isAbsent = vi
+				.fn()
+				.mockRejectedValueOnce(new Error('timeout'))
+				.mockResolvedValue(true);
+			const capture = vi.spyOn(SessionCaptureCoordinator.prototype, 'capture');
+			expect((await retirer(compute).reclaim(session)).reclaimed).toBe(false);
+			expect(await sessions.ownsEditorClaim(session)).toBe(true);
+			await Promise.all([retirer(compute).reclaim(session), retirer(compute).reclaim(session)]);
+			const current = await sessions.getSession(projectId, session.session_id);
+			expect(current.stop).toMatchObject({ outcome: 'stopped', previous_id: session.stop!.id });
+			expect(current.sandbox_reclaimed_at).toBeDefined();
+			expect(await sessions.ownsEditorClaim(current)).toBe(false);
+			expect(await retirer(compute).reclaim(session)).toEqual({ reclaimed: true, saved: false });
+			expect(capture).not.toHaveBeenCalled();
+			expect(calls.destroy).toBe(0);
+		},
+	);
+
+	it('retries an idle retained capture, keeping ownership through capture and deletion failures', async () => {
+		const session = await retainedEditor();
+		const { instance, calls } = makeFakeSandbox();
+		const compute = fakeComputeFrom(instance);
+		let absent = false;
+		instance.isAbsent = async () => absent;
+		const capture = vi
+			.spyOn(SessionCaptureCoordinator.prototype, 'capture')
+			.mockResolvedValueOnce({
+				critical: {
+					status: 'failed',
+					code: 'SOURCE_UNAVAILABLE',
+					retryable: true,
+					cause: new Error('offline'),
+				},
+				workspace: { status: 'skipped' },
+				runtimeState: 'running',
+			})
+			.mockResolvedValue(captured());
+		const retry = () =>
+			new SessionRetirer({
+				sessions,
+				notebooks,
+				compute,
+				bucket,
+				persistWorkspace: 'source',
+				probe: async () => 0,
+			}).reclaim(session, { requireIdle: true });
+		expect((await retry()).reclaimed).toBe(false);
+		expect(calls.destroy).toBe(0);
+		expect(await sessions.ownsEditorClaim(session)).toBe(true);
+		await Promise.all([retry(), retry()]);
+		expect(capture).toHaveBeenCalledTimes(2);
+		expect(calls.destroy).toBe(1);
+		expect(await sessions.ownsEditorClaim(session)).toBe(true);
+		absent = true;
+		expect(await retry()).toEqual({ reclaimed: true, saved: true });
+		expect(capture).toHaveBeenCalledTimes(2);
+		expect(await sessions.ownsEditorClaim(session)).toBe(false);
+	});
+
+	it('rejects provider evidence for a previous sandbox binding', async () => {
+		const session = await retainedEditor();
+		const { instance, calls } = makeFakeSandbox();
+		const replacement = { ...session, sandbox_id: createSandboxId() };
+		instance.isAbsent = async () => {
+			await bucket.put(paths.session(projectId, session.session_id), JSON.stringify(replacement));
+			return true;
+		};
+		expect((await retirer(fakeComputeFrom(instance)).reclaim(session)).reclaimed).toBe(false);
+		const current = await sessions.getSession(projectId, session.session_id);
+		expect(current.sandbox_id).toBe(replacement.sandbox_id);
+		expect(current.sandbox_reclaimed_at).toBeUndefined();
+		expect(await sessions.ownsEditorClaim(current)).toBe(true);
+		expect(calls.destroy).toBe(0);
+	});
+
+	it('never retries a retained save over a replacement editor', async () => {
+		const session = await retainedEditor();
+		await sessions.releaseEditorFor(session);
+		const replacement = await persistentSession();
+		const { instance, calls } = makeFakeSandbox();
+		instance.isAbsent = async () => false;
+		const capture = vi.spyOn(SessionCaptureCoordinator.prototype, 'capture');
+		expect((await retirer(fakeComputeFrom(instance)).reclaim(session)).reclaimed).toBe(false);
+		expect(capture).not.toHaveBeenCalled();
+		expect(calls.destroy).toBe(0);
+		expect(await sessions.ownsEditorClaim(replacement)).toBe(true);
 	});
 
 	it.each(['retained', 'uncertain'] as const)(
@@ -1228,6 +1410,19 @@ describe('SessionRetirer', () => {
 		expect(capture).not.toHaveBeenCalled();
 		expect(calls.destroy).toBe(0);
 		expect((await sessions.getSession(projectId, session.session_id)).status).toBe('terminating');
+	});
+
+	it('saves isolated notebook edits without retaining the sandbox filesystem', async () => {
+		const { instance, calls } = makeFakeSandbox();
+		const compute = snapshotProvider(instance);
+		const snapshot = vi.spyOn(compute, 'captureSnapshot');
+		const session = await persistentSession({ isolated_editor: true, initiator_id: uid('alice') });
+		await sessions.beginTerminating(projectId, session.session_id);
+		await retirer(compute).retire(session, { thumbnail: 'skip' });
+
+		expect(notebooks.commitSession).toHaveBeenCalledOnce();
+		expect(snapshot).not.toHaveBeenCalled();
+		expect(calls.destroy).toBe(1);
 	});
 
 	it('captures an owner-scoped filesystem snapshot during takeover', async () => {

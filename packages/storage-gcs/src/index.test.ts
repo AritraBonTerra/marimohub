@@ -284,13 +284,16 @@ describe('GcsStorage auth and request mapping', () => {
 		expect(headerValue(calls[0]?.headers, 'authorization')).toBe('Bearer static-token');
 	});
 
-	it('lets getToken take precedence and omit auth when it returns undefined', async () => {
+	it('honors getToken rotation without falling back to the static token', async () => {
 		const calls: RequestInit[] = [];
 		const fetchImpl = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
 			calls.push(init ?? {});
 			return json({ items: [] });
 		});
-		const getToken = vi.fn(async (): Promise<string | undefined> => undefined);
+		const getToken = vi
+			.fn(async (): Promise<string | undefined> => undefined)
+			.mockResolvedValueOnce('first')
+			.mockResolvedValueOnce('rotated');
 		const bucket = new GcsStorage({
 			bucket: 'test',
 			accessToken: 'static-token',
@@ -299,9 +302,14 @@ describe('GcsStorage auth and request mapping', () => {
 		});
 
 		await bucket.list();
+		await bucket.list();
+		await bucket.list();
 
-		expect(getToken).toHaveBeenCalledOnce();
-		expect(headerValue(calls[0]?.headers, 'authorization')).toBeNull();
+		expect(calls.map((r) => headerValue(r.headers, 'authorization'))).toEqual([
+			'Bearer first',
+			'Bearer rotated',
+			null,
+		]);
 	});
 
 	it('throws early for malformed service account configuration', () => {
@@ -315,14 +323,15 @@ describe('GcsStorage auth and request mapping', () => {
 		).toThrow(/Invalid GCS service account key/);
 	});
 
-	it('mints and caches a service-account token for subsequent requests', async () => {
+	it('shares one service-account token exchange per refresh window', async () => {
+		using now = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
 		const tokenRequests: RequestInit[] = [];
 		const storageRequests: RequestInit[] = [];
 		const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
 			const url = String(input);
 			if (url === 'https://auth.example/token') {
 				tokenRequests.push(init ?? {});
-				return json({ access_token: 'minted-token', expires_in: 3600 });
+				return json({ access_token: `token-${tokenRequests.length}`, expires_in: 3600 });
 			}
 			storageRequests.push(init ?? {});
 			return json({ items: [] });
@@ -337,7 +346,8 @@ describe('GcsStorage auth and request mapping', () => {
 			fetchImpl,
 		});
 
-		await bucket.list();
+		await Promise.all([bucket.list(), bucket.list()]);
+		now.mockReturnValue(Date.now() + (3600 - 60) * 1000 - 1);
 		await bucket.list();
 
 		expect(joseMock.importPKCS8).toHaveBeenCalledExactlyOnceWith('line1\nline2', 'RS256');
@@ -347,14 +357,19 @@ describe('GcsStorage auth and request mapping', () => {
 			'application/x-www-form-urlencoded',
 		);
 		expect(String(tokenRequests[0]?.body)).toContain('assertion=signed-assertion');
-		expect(storageRequests).toHaveLength(2);
+		now.mockReturnValue(Date.now() + 1);
+		await Promise.all([bucket.list(), bucket.list()]);
+		expect(tokenRequests).toHaveLength(2);
 		expect(storageRequests.map((r) => headerValue(r.headers, 'authorization'))).toEqual([
-			'Bearer minted-token',
-			'Bearer minted-token',
+			'Bearer token-1',
+			'Bearer token-1',
+			'Bearer token-1',
+			'Bearer token-2',
+			'Bearer token-2',
 		]);
 	});
 
-	it('rejects a failed service-account token exchange', async () => {
+	it('allows retry after a failed service-account token exchange', async () => {
 		const fetchImpl = vi.fn(async (input: RequestInfo | URL) =>
 			String(input) === 'https://auth.example/token'
 				? new Response('bad credentials', { status: 400 })
@@ -371,6 +386,8 @@ describe('GcsStorage auth and request mapping', () => {
 		});
 
 		await expect(bucket.list()).rejects.toThrow(/GCS token exchange failed: 400 bad credentials/);
+		fetchImpl.mockResolvedValueOnce(json({ access_token: 'retry', expires_in: 3600 }));
+		await expect(bucket.list()).resolves.toMatchObject({ objects: [] });
 	});
 
 	it('rejects a malformed service-account token response', async () => {
@@ -587,6 +604,29 @@ describe('GcsStorage error propagation and edge cases', () => {
 		const res = await bucket.list();
 		expect(res.truncated).toBe(false);
 		expect(res.cursor).toBeUndefined();
+	});
+
+	it.each([1, 3])('rejects streaming a two-byte body with declared size %i', async (size) => {
+		const bucket = new GcsStorage({
+			bucket: 'test',
+			fetchImpl: async () =>
+				new Response('xy', {
+					headers: { 'x-goog-generation': '9', 'content-length': String(size) },
+				}),
+		});
+		const object = await bucket.getStream('key');
+		await expect(new Response(object!.body).arrayBuffer()).rejects.toThrow('declared size');
+	});
+
+	it('cancels an unsized download before requesting a buffered fallback', async () => {
+		const cancel = vi.fn();
+		const bucket = new GcsStorage({
+			bucket: 'test',
+			fetchImpl: async () =>
+				new Response(new ReadableStream({ cancel }), { headers: { 'x-goog-generation': '9' } }),
+		});
+		expect(await bucket.getStream('key')).toBeUndefined();
+		expect(cancel).toHaveBeenCalledOnce();
 	});
 
 	it('get falls back to bodyBytes.length when content-length is missing', async () => {

@@ -1,3 +1,5 @@
+import { recordStop } from './lifecycleMetrics';
+import { chunk } from '../../batching';
 import type { SessionRetirerDeps, ReclaimOutcome } from './SessionRetirer';
 import { WarmPoolStore } from './WarmPoolStore';
 import { THUMBNAIL_MAINTENANCE_BUDGET_MS } from './captureThumbnail';
@@ -66,7 +68,7 @@ export interface ReconcileResult {
 	/** Rule 2: live records whose sandbox had vanished, now marked terminated. */
 	markedDead: number;
 	/** Rule 3: live sandboxes with no record at all, destroyed. */
-	orphansReaped: number;
+	orphansReaped: number | null;
 	/** Ids of the orphan sandboxes destroyed by Rule 3 — surfaced for audit logging. */
 	orphanSandboxIds: string[];
 	markedDeadSessions: Session[];
@@ -98,9 +100,16 @@ export class ReconciliationService {
 		 * so without this Rule 3 would reap every run longer than the grace window.
 		 */
 		private readonly jobRuns?: ActiveSandboxSource,
-		retirementOptions?: Pick<
+		private readonly retirementOptions?: Pick<
 			SessionRetirerDeps,
-			'automaticThumbnails' | 'thumbnailDeadline' | 'backgroundWork' | 'metrics'
+			| 'captureEditorPages'
+			| 'editorPageBridgeLauncher'
+			| 'requireWorkspaceOnStop'
+			| 'beforeEditorExpiry'
+			| 'automaticThumbnails'
+			| 'thumbnailDeadline'
+			| 'backgroundWork'
+			| 'metrics'
 		>,
 	) {
 		this.diagnosticLeases = new SandboxDiagnosticLease(bucket);
@@ -207,9 +216,8 @@ export class ReconciliationService {
 			startAfter: this.claimCursors.get(prefix),
 			limit: CLAIM_CLEANUP_PAGE_SIZE,
 		});
-		for (let start = 0; start < page.objects.length; start += 8) {
+		for (const batch of chunk(page.objects, 8)) {
 			if (Date.now() >= deadline) return;
-			const batch = page.objects.slice(start, start + 8);
 			await mapWithConcurrency(batch, 8, async (listed) => {
 				try {
 					const match = /^_system\/(editors|apps)\/([^/]+)\/([^/]+)\.json$/.exec(listed.key);
@@ -263,6 +271,23 @@ export class ReconciliationService {
 	}
 
 	async reconcile(opts?: { orphanGraceMs?: number }): Promise<ReconcileResult> {
+		// Gauges retain their last sample. Publish freshness separately so a
+		// failed or incomplete scan cannot keep reporting a historical zero.
+		let timestamp = -1;
+		try {
+			const result = await this.runReconciliation(opts);
+			if (result.skipped) timestamp = 0;
+			else if (result.orphansReaped !== null) timestamp = Math.floor(Date.now() / 1000);
+			return result;
+		} finally {
+			this.retirementOptions?.metrics?.gauge(
+				'sandbox.orphan_discovery_timestamp_seconds',
+				timestamp,
+			);
+		}
+	}
+
+	private async runReconciliation(opts?: { orphanGraceMs?: number }): Promise<ReconcileResult> {
 		const thumbnailDeadlineAt = Date.now() + THUMBNAIL_MAINTENANCE_BUDGET_MS;
 		// Reclaim must run even if provider enumeration is unavailable or stalls.
 		const reclaim = await this.reclaimTerminalSessions(thumbnailDeadlineAt);
@@ -271,7 +296,7 @@ export class ReconciliationService {
 				skipped: true,
 				...reclaim,
 				markedDead: 0,
-				orphansReaped: 0,
+				orphansReaped: null,
 				orphanSandboxIds: [],
 				markedDeadSessions: [],
 			};
@@ -402,6 +427,7 @@ export class ReconciliationService {
 						session,
 					);
 					if (failed.transitioned) {
+						recordStop(this.retirementOptions?.metrics, session, 'provider_loss', 'lost');
 						markedDead++;
 						markedDeadSessions.push(session);
 						await this.sessions.releaseAppFor(session);
@@ -418,11 +444,13 @@ export class ReconciliationService {
 
 		// Ids for which we hold (or just wrote) a first-seen marker this pass, so the
 		// stale ones (reaped / recorded / vanished) can be pruned below.
+		let orphans = 0;
 		const pendingUndated = new Set<string>();
 
 		for (const sandbox of active) {
 			if (!reapOrphans) break;
 			if (ownedSandboxIds.has(sandbox.id)) continue;
+			orphans++;
 
 			// Rule 3 — a live sandbox with no record at all is an invisible orphan that
 			// leaks billable compute forever. Reap it once past the grace window.
@@ -452,13 +480,16 @@ export class ReconciliationService {
 			}
 		}
 
-		if (reapOrphans) await this.pruneOrphanMarkers(pendingUndated);
+		if (reapOrphans) {
+			await this.pruneOrphanMarkers(pendingUndated);
+			this.retirementOptions?.metrics?.gauge('sandbox.orphans', orphans - orphansReaped);
+		}
 
 		return {
 			skipped: false,
 			...reclaim,
 			markedDead,
-			orphansReaped,
+			orphansReaped: reapOrphans ? orphansReaped : null,
 			orphanSandboxIds,
 			markedDeadSessions,
 		};

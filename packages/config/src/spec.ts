@@ -53,6 +53,47 @@ export interface ConfigGroup {
 	backends: ConfigBackend[];
 }
 
+function containerNetworkVars(engine: 'Docker' | 'Podman'): ConfigVar[] {
+	const prefix = `MARIMOHUB_COMPUTE_${engine.toUpperCase()}`;
+	return [
+		{
+			id: `${prefix}_HOST`,
+			name: `${engine} kernel host`,
+			description:
+				'Hostname used by the hub in proxy mode or the browser in direct mode. Ignored with network routing.',
+			default: 'localhost',
+		},
+		{
+			id: `${prefix}_BIND_HOST`,
+			name: `${engine} bind host`,
+			description: 'Host interface for published ports. Ignored with network routing.',
+			default: '127.0.0.1',
+		},
+		{
+			id: `${prefix}_NETWORK`,
+			name: `${engine} network`,
+			description: `Attach sandboxes to this ${engine} network. Network routing requires a user-defined network with DNS shared with the hub.`,
+			example: 'marimohub',
+		},
+		{
+			id: `${prefix}_ROUTING`,
+			name: `${engine} port routing`,
+			description:
+				'Use `published` for host ports or `network` for container DNS without host ports. Network routing requires proxy exposure and shared network acknowledgement.',
+			default: 'published',
+			optIn: true,
+		},
+		{
+			id: `${prefix}_ACK_SHARED_NETWORK`,
+			name: 'Acknowledge shared network risks',
+			description:
+				'Set to `true` for network routing only after securing access between containers and to the hub. See [shared container networks](./security.md#shared-container-networks).',
+			default: 'false',
+			optIn: true,
+		},
+	];
+}
+
 const OIDC_SESSION_TTL_RANGE = '300 to 2592000 seconds (30 days)';
 
 const AUTH_ALLOWED_EMAIL_DOMAINS: ConfigVar = {
@@ -334,6 +375,13 @@ export const CONFIG_SPEC: ConfigGroup[] = [
 						description:
 							'Maximum HTTP and HTTPS connections per origin. Must be a positive safe integer.',
 						default: '256',
+					},
+					{
+						id: 'MARIMOHUB_STORAGE_S3_DIRECT_TRANSFERS',
+						name: 'Direct workspace transfers',
+						description:
+							'Use short-lived signed requests for large workspace files on supported sandboxes. Requires sandbox HTTPS access to S3, SHA-256 part checksums, ListParts and conditional multipart completion.',
+						default: 'false',
 					},
 					{
 						id: 'MARIMOHUB_STORAGE_S3_FORCE_PATH_STYLE',
@@ -976,24 +1024,7 @@ export const CONFIG_SPEC: ConfigGroup[] = [
 				description:
 					'Runs each kernel in a container on a Docker daemon (local socket or remote `DOCKER_HOST`). Uses the shared `MARIMOHUB_COMPUTE_IMAGE`.',
 				vars: [
-					{
-						id: 'MARIMOHUB_COMPUTE_DOCKER_HOST',
-						name: 'Docker kernel host',
-						description: 'Hostname the returned kernel URL points at (what the browser hits).',
-						default: 'localhost',
-					},
-					{
-						id: 'MARIMOHUB_COMPUTE_DOCKER_BIND_HOST',
-						name: 'Docker bind host',
-						description: 'Host interface the container port is published on.',
-						default: '127.0.0.1',
-					},
-					{
-						id: 'MARIMOHUB_COMPUTE_DOCKER_NETWORK',
-						name: 'Docker network',
-						description: 'Optional Docker network to attach sandboxes to.',
-						example: 'marimohub',
-					},
+					...containerNetworkVars('Docker'),
 					{
 						id: 'MARIMOHUB_COMPUTE_DOCKER_OWNER_TAG',
 						name: 'Docker owner tag',
@@ -1011,24 +1042,7 @@ export const CONFIG_SPEC: ConfigGroup[] = [
 				description:
 					'Runs each kernel in a container through the Podman CLI. Supports local, rootless, or remote Podman when the server user has a configured connection. Uses the shared `MARIMOHUB_COMPUTE_IMAGE`.',
 				vars: [
-					{
-						id: 'MARIMOHUB_COMPUTE_PODMAN_HOST',
-						name: 'Podman kernel host',
-						description: 'Hostname the returned kernel URL points at (what the browser hits).',
-						default: 'localhost',
-					},
-					{
-						id: 'MARIMOHUB_COMPUTE_PODMAN_BIND_HOST',
-						name: 'Podman bind host',
-						description: 'Host interface the container port is published on.',
-						default: '127.0.0.1',
-					},
-					{
-						id: 'MARIMOHUB_COMPUTE_PODMAN_NETWORK',
-						name: 'Podman network',
-						description: 'Optional Podman network to attach sandboxes to.',
-						example: 'marimohub',
-					},
+					...containerNetworkVars('Podman'),
 					{
 						id: 'MARIMOHUB_COMPUTE_PODMAN_OWNER_TAG',
 						name: 'Podman owner tag',
@@ -1966,6 +1980,13 @@ export const CONFIG_SPEC: ConfigGroup[] = [
 							'Time an app sandbox remains empty after its last visit assignment expires, including reconnect grace, subject to connection protection. Falls back to MARIMOHUB_SESSION_IDLE_TIMEOUT_SECONDS (1800 seconds by default). Credential and provider lifetime limits still apply.',
 					},
 					{
+						id: 'MARIMOHUB_INSTANT_NOTEBOOK_PREVIEW',
+						name: 'Instant notebook preview',
+						description:
+							'Show saved code and outputs while a persistent editor starts for a local Python notebook. Requires MARIMOHUB_SANDBOX_EXPOSURE=proxy, MARIMOHUB_COMPUTE_ASSET_URL, and marimo 0.26.0 or later in each sandbox image.',
+						default: 'false',
+					},
+					{
 						id: 'MARIMOHUB_HTML_SNAPSHOTS',
 						name: 'Notebook HTML snapshots',
 						description:
@@ -2132,7 +2153,7 @@ export const CONFIG_SPEC: ConfigGroup[] = [
 						id: 'MARIMOHUB_WORKSPACE_MAX_FILE_BYTES',
 						name: 'Workspace per-file limit',
 						description:
-							'Maximum bytes per workspace file: 1 to 67108864 (64 MiB). Single-request uploads use the smaller of this value and 25 MiB. Custom adapters without multipart or stream support buffer resumable uploads during assembly, up to the smaller of this value and 64 MiB. Higher limits increase memory use and session start time. See [Workspace limits](./editor-sessions.md#workspace-limits) for buffering and fixed limits.',
+							'Per-file limit in bytes, from 1 to 1073741824 (1 GiB). Buffered backends cap files at 64 MiB. Single-request uploads also cap at 25 MiB. See [Workspace limits](./editor-sessions.md#workspace-limits).',
 						default: '26214400',
 					},
 					{
@@ -2152,7 +2173,7 @@ export const CONFIG_SPEC: ConfigGroup[] = [
 						id: 'MARIMOHUB_PERSIST_WORKSPACE',
 						name: 'Persist workspace',
 						description:
-							'Which sandbox working-dir files survive a session (source | workspace). `source` persists only the source files: the notebook entrypoint (`notebook.py` unless imported with a different entry file) and `pyproject.toml`. In editor sessions that save edits, notebooks imported from a folder always persist their full workspace. `workspace` also captures runtime files (e.g. generated data) into the notebook workspace on teardown and restores them on the next session. This includes hidden files such as `.env` and `.gitignore`, `.git/`, and `__marimo__/`. It excludes regenerable caches such as `.venv/`, `__pycache__/`, `node_modules/`, and `.pytest_cache/`. Workspace capture also skips any directory that contains a regular `CACHEDIR.TAG` file, before size limits apply; in `workspace` mode, previously stored copies of such a directory are removed on the next capture, and a `CACHEDIR.TAG` at the working-dir root removes every previously stored workspace file. `source` mode is unaffected. Any project member with read access can read the captured files, and every later session restores them.',
+							'For persistent local editors, `source` saves the entry notebook and `pyproject.toml`. `workspace` also captures runtime files on teardown, including hidden files such as `.env`, Git metadata and `__marimo__/`. Folder imports use workspace capture in either mode. Members with notebook read access can read captured files. See [Workspace limits and exclusions](./editor-sessions.md#workspace-limits).',
 						example: 'workspace',
 						default: 'source',
 					},
@@ -3195,9 +3216,14 @@ See the [secret-source guide](./integration-secrets.md).`,
 	},
 ];
 
-/** Every env-var id the registry declares (backend vars only, no selectors). */
-export const CONFIG_VAR_IDS: ReadonlySet<string> = new Set(
-	CONFIG_SPEC.flatMap((g) => g.backends.flatMap((b) => b.vars.map((v) => v.id))),
+const configVars = CONFIG_SPEC.flatMap((group) =>
+	group.backends.flatMap((backend) => backend.vars),
+);
+
+export const CONFIG_VAR_IDS: ReadonlySet<string> = new Set(configVars.map((v) => v.id));
+
+export const CONFIG_SECRET_FILES: ReadonlyMap<string, string> = new Map(
+	configVars.filter((v) => v.secret).map((v) => [`${v.id}_FILE`, v.id]),
 );
 
 /** The `*_BACKEND` selector ids the registry declares. */
@@ -3205,11 +3231,8 @@ export const CONFIG_SELECTOR_IDS: ReadonlySet<string> = new Set(
 	CONFIG_SPEC.map((g) => g.selector).filter(Boolean),
 );
 
-/**
- * Every env-var id the docs cover — backend vars plus selectors. The drift test
- * asserts this equals the set of `MARIMOHUB_*`/`PORT` literals the wiring reads.
- */
 export const CONFIG_DOCUMENTED_IDS: ReadonlySet<string> = new Set([
 	...CONFIG_SELECTOR_IDS,
 	...CONFIG_VAR_IDS,
+	...CONFIG_SECRET_FILES.keys(),
 ]);

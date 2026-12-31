@@ -12,6 +12,7 @@ import type { Session } from '../../schema';
 import {
 	fakeComputeFrom,
 	makeFakeSandbox,
+	makeFsSandbox,
 	makeLocalSource,
 	makeSession,
 	MemoryBucket,
@@ -119,6 +120,128 @@ describe('SessionLifecycleService', () => {
 	}
 
 	const getStored = (s: Session) => sessions.getSession(s.project_id, s.session_id);
+
+	it('saves extra files for a folder import when the default is source only', async () => {
+		const { instance, calls } = makeFsSandbox({
+			files: { 'main.py': '# saved', 'data.csv': 'updated' },
+		});
+		compute = fakeComputeFrom(instance);
+		vi.mocked(notebooks.prepareSessionCapture).mockResolvedValue({
+			source: { ...makeLocalSource(), entry_notebook: 'main.py' },
+		} as never);
+		await putSession({ last_heartbeat: iso(-IDLE_TIMEOUT_MS - 1) });
+		await makeService().sweep(now);
+		const key = paths.project(projectId).notebook(notebookId).workspaceFile('data.csv');
+		expect(await (await bucket.get(key))?.text()).toBe('updated');
+		expect(calls.destroy).toBe(1);
+	});
+
+	it.each(['idle', 'lifetime', 'expired'] as const)(
+		'runs the host callback before %s editor teardown',
+		async (trigger) => {
+			const session = await putSession({
+				sandbox_url: 'https://kernel.example',
+				status: trigger === 'expired' ? 'expired' : 'running',
+				expires_at: trigger === 'lifetime' ? iso(-1) : undefined,
+				last_heartbeat: trigger === 'idle' ? iso(-IDLE_TIMEOUT_MS - 1) : iso(0),
+			});
+			let destroyed: number | undefined;
+			const beforeEditorExpiry = vi.fn(async () => {
+				destroyed = sandboxCalls.destroy;
+			});
+			await makeService({ beforeEditorExpiry }).sweep(now);
+
+			expect(beforeEditorExpiry).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({ session_id: session.session_id }),
+				expect.objectContaining({ readFile: expect.any(Function) }),
+				expect.any(AbortSignal),
+			);
+			expect(destroyed).toBe(0);
+			expect(sandboxCalls.destroy).toBe(1);
+		},
+	);
+
+	it.each([{ ephemeral: true }, { mode: 'app' as const }, { authorization_expires_at: iso(-1) }])(
+		'skips the expiry callback for %o',
+		async (attributes) => {
+			await putSession({ ...attributes, expires_at: iso(-1) });
+			const beforeEditorExpiry = vi.fn();
+			await makeService({ beforeEditorExpiry }).sweep(now);
+
+			expect(beforeEditorExpiry).not.toHaveBeenCalled();
+			expect(sandboxCalls.destroy).toBe(1);
+		},
+	);
+
+	it('resumes an explicit stop without also invoking the expiry callback', async () => {
+		const session = await putSession();
+		await sessions.requestStop(projectId, session.session_id, {});
+		const beforeEditorExpiry = vi.fn();
+		await makeService({ beforeEditorExpiry }).sweep(now);
+		expect(beforeEditorExpiry).not.toHaveBeenCalled();
+		expect(sandboxCalls.destroy).toBe(1);
+	});
+
+	it('expires the editor even when host work never resolves', async () => {
+		vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+		vi.setSystemTime(now);
+		await putSession({ expires_at: iso(-1) });
+		const beforeEditorExpiry = vi.fn(
+			(_session: Session, _sandbox: SandboxInstance, _signal: AbortSignal) =>
+				new Promise<void>(() => {}),
+		);
+		const sweep = makeService({ beforeEditorExpiry }).sweep(now);
+		await vi.advanceTimersByTimeAsync(5000);
+		await sweep;
+		expect(beforeEditorExpiry.mock.calls[0][2].aborted).toBe(true);
+		expect(sandboxCalls.destroy).toBe(1);
+	});
+
+	it.each(['idle', 'lifetime', 'expired'] as const)(
+		'retains required workspace files on %s retirement when listing fails',
+		async (trigger) => {
+			const { instance, calls } = makeFsSandbox({
+				files: { 'notebook.py': '# saved', 'data.csv': 'new' },
+			});
+			compute = fakeComputeFrom(instance);
+			const list = vi.spyOn(instance, 'listFiles').mockResolvedValue(listFilesFailure());
+			const key = paths.project(projectId).notebook(notebookId).workspaceFile('data.csv');
+			await bucket.put(key, 'old');
+			const session = await putSession({
+				sandbox_url: 'https://kernel.example',
+				status: trigger === 'expired' ? 'expired' : 'running',
+				expires_at: trigger === 'lifetime' ? iso(-1) : undefined,
+				last_heartbeat: trigger === 'idle' ? iso(-IDLE_TIMEOUT_MS - 1) : iso(0),
+			});
+			const svc = makeService({ persistWorkspace: 'workspace', requireWorkspaceOnStop: true });
+			await svc.sweep(now);
+
+			expect(calls.destroy).toBe(0);
+			expect((await getStored(session)).stop).toMatchObject({
+				outcome: 'retained',
+				failure: { code: 'WORKSPACE_CAPTURE_FAILED' },
+			});
+			expect(await (await bucket.get(key))?.text()).toBe('old');
+
+			// Terminal records need explicit recovery. Live editors retry after backoff.
+			if (trigger === 'expired') return;
+			list.mockRestore();
+			vi.setSystemTime(now + EXTENSION_MS);
+			await svc.sweep();
+			expect(await (await bucket.get(key))?.text()).toBe('new');
+			expect(calls.destroy).toBe(1);
+		},
+	);
+
+	it.each([
+		{ persistWorkspace: 'workspace', requireWorkspaceOnStop: false },
+		{ persistWorkspace: 'source', requireWorkspaceOnStop: true },
+	] as const)('still stops without a required workspace in $persistWorkspace mode', async (cfg) => {
+		const session = await putSession({ expires_at: iso(-1) });
+		await makeService(cfg).sweep(now);
+		expect((await getStored(session)).stop?.require_workspace).toBeUndefined();
+		expect(sandboxCalls.destroy).toBe(1);
+	});
 
 	it('finishes an interrupted stop after sandbox reclamation has been recorded', async () => {
 		const session = await putSession({ mode: 'app' });
@@ -297,6 +420,30 @@ describe('SessionLifecycleService', () => {
 			expect(stored.authorization_expires_at).toBe(authorizationExpiresAt);
 		});
 
+		it('keeps the later extension when two sweeps finish their connection probes out of order', async () => {
+			const s = await putSession({ expires_at: iso(-1000), last_snapshot_at: iso(0) });
+			probe.mockResolvedValue(1).mockImplementationOnce(async () => {
+				await makeService().sweep(now + 5000);
+				return 1;
+			});
+
+			await makeService().sweep(now);
+
+			expect(probe).toHaveBeenCalledTimes(2);
+			expect((await getStored(s)).expires_at).toBe(iso(EXTENSION_MS + 5000));
+		});
+
+		it('does not report a lifetime extension if the deadline write fails', async () => {
+			const s = await putSession({ expires_at: iso(-1000), last_snapshot_at: iso(0) });
+			probe.mockResolvedValue(1);
+			vi.spyOn(sessions, 'extendExpiry').mockRejectedValueOnce(new Error('Storage unavailable'));
+
+			const result = await makeService().sweep(now);
+
+			expect((await getStored(s)).expires_at).toBe(s.expires_at);
+			expect(result.extended).toBe(0);
+		});
+
 		it('destroys an entitlement-authorized kernel at its deadline despite active connections', async () => {
 			probe.mockResolvedValue(2);
 			const s = await putSession({
@@ -306,7 +453,10 @@ describe('SessionLifecycleService', () => {
 				last_snapshot_at: iso(0),
 			});
 
-			const result = await makeService().sweep(now);
+			const result = await makeService({
+				persistWorkspace: 'workspace',
+				requireWorkspaceOnStop: true,
+			}).sweep(now);
 
 			expect(probe).not.toHaveBeenCalled();
 			expect(result.extended).toBe(0);
@@ -937,7 +1087,10 @@ describe('SessionLifecycleService', () => {
 			expect(render).not.toHaveBeenCalled();
 			expect(notebooks.commitSession).toHaveBeenCalledOnce();
 			// Source-only: the workspace mirror is refreshed at teardown, not per snapshot.
-			expect(captureSpy).toHaveBeenCalledWith(s, expect.anything(), { includeWorkspace: false });
+			expect(captureSpy).toHaveBeenCalledWith(s, expect.anything(), {
+				includeWorkspace: false,
+				trigger: 'sweep',
+			});
 			expect((await getStored(s)).last_snapshot_at).toBe(iso(0));
 			expect(sandboxCalls.destroy).toBe(0);
 		});
@@ -968,6 +1121,45 @@ describe('SessionLifecycleService', () => {
 			const result = await makeService({ snapshotIntervalMs: 0 }).sweep(now);
 			expect(result.snapshotted).toBe(1);
 			expect((await getStored(s)).save_dirty).toBeUndefined();
+		});
+
+		it('reports the oldest dirty generation and clears backlog gauges on the next sweep', async () => {
+			const metrics = { increment: vi.fn(), gauge: vi.fn() };
+			const service = makeService({ metrics, snapshotIntervalMs: 0 });
+			for (const offset of [-42_000, -1_000]) {
+				const editor = await putSession({
+					notebook_id: createNotebookId(),
+					sandbox_id: createSandboxId(),
+				});
+				await sessions.acknowledgeRuntimeSave(projectId, editor.session_id, iso(offset));
+			}
+			await putSession({
+				notebook_id: createNotebookId(),
+				status: 'terminated',
+				sandbox_reclaimed_at: iso(-1),
+				save_dirty: { id: crypto.randomUUID(), acknowledged_at: iso(-50_000) },
+			});
+			expect((await service.sweep(now)).snapshotted).toBe(2);
+			expect(metrics.gauge).toHaveBeenCalledWith('sessions.save.dirty_count', 2);
+			expect(metrics.gauge).toHaveBeenCalledWith('sessions.save.dirty_age_ms', 42_000);
+			await service.sweep(now);
+			expect(metrics.gauge).toHaveBeenCalledWith('sessions.save.dirty_count', 0);
+			expect(metrics.gauge).toHaveBeenCalledWith('sessions.save.dirty_age_ms', 0);
+		});
+
+		it('drains save intent even if dirty gauges fail', async () => {
+			const gauge = vi.fn((name: string) => {
+				if (name === 'sessions.save.dirty_count') throw new Error('exporter offline');
+			});
+			const editor = await putSession();
+			await sessions.acknowledgeRuntimeSave(projectId, editor.session_id);
+			const service = makeService({
+				metrics: { gauge, increment: vi.fn() },
+				snapshotIntervalMs: 0,
+			});
+			expect((await service.sweep(now)).snapshotted).toBe(1);
+			expect(gauge).toHaveBeenCalledWith('sessions.save.dirty_count', 1);
+			expect((await getStored(editor)).save_dirty).toBeUndefined();
 		});
 
 		it('retains a failed capture through restart and retries after the persisted delay', async () => {

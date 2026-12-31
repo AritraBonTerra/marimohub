@@ -40,6 +40,7 @@ import {
 	sessionCan,
 	subjectDefaultRole,
 	ensureInitialized,
+	SessionCaptureCoordinator,
 	SessionRetirer,
 	SOURCE_TYPES,
 	EDITOR_SANDBOX_SHARING_VALUES,
@@ -118,20 +119,18 @@ export function principalDeadline(principal: AuthenticatedPrincipal): number {
 export async function delegatedPrincipalFailure(
 	deps: Pick<ApiDeps, 'services'>,
 	principal: AuthenticatedPrincipal,
-	options?: { freshSuspension?: boolean },
 ): Promise<'revoked' | 'suspended' | 'expired' | undefined> {
 	const { credential, id } = principal;
-	if (!(principalDeadline(principal) > Date.now())) return 'expired';
+	const deadline = principalDeadline(principal);
+	if (!(deadline > Date.now())) return 'expired';
 	if (
 		credential.kind === 'personal-access-token' &&
 		!(await deps.services.tokens.isActiveFor(id, credential.id))
 	)
 		return 'revoked';
-	const suspended = options?.freshSuspension
-		? (await deps.services.identities.get(id))?.suspended_at !== undefined
-		: await deps.services.identities.isSuspended(id);
-	if (suspended) return 'suspended';
-	return undefined;
+	// Another replica can suspend an account while delegated work is in flight.
+	if (await deps.services.identities.isSuspended(id, { fresh: true })) return 'suspended';
+	return deadline > Date.now() ? undefined : 'expired';
 }
 
 /** Why a principal cannot use a bearer-token-only surface, or `undefined` when it can. */
@@ -624,6 +623,22 @@ export async function deferTeardown(
 	await deferOrAwait(withInlineFallback(work), label, task, deps.metrics, context);
 }
 
+/** One capture configuration for every save path, so each of them stores the same artifacts. */
+export function sessionCaptureCoordinator(deps: ApiDeps): SessionCaptureCoordinator {
+	return new SessionCaptureCoordinator({
+		compute: deps.compute,
+		bucket: deps.bucket,
+		notebooks: deps.services.notebooks,
+		sessions: deps.services.sessions,
+		persistWorkspace: deps.sandbox.persistWorkspace,
+		workdir: deps.sandbox.workdir,
+		backgroundWork: deps.backgroundWork,
+		metrics: deps.metrics,
+		captureEditorPages: deps.sandbox.instantNotebookPreview,
+		editorPageBridgeLauncher: deps.sandbox.notebookBridge?.launcher,
+	});
+}
+
 /** The retire seam (save + destroy + terminal mark + claim release) over this request's deps. */
 export function sessionRetirer(deps: ApiDeps): SessionRetirer {
 	return new SessionRetirer({
@@ -634,7 +649,11 @@ export function sessionRetirer(deps: ApiDeps): SessionRetirer {
 		compute: deps.compute,
 		bucket: deps.bucket,
 		persistWorkspace: deps.sandbox.persistWorkspace,
+		requireWorkspaceOnStop: deps.sandbox.requireWorkspaceOnStop,
+		beforeEditorExpiry: deps.sandbox.beforeEditorExpiry,
 		automaticThumbnails: deps.sandbox.automaticThumbnails,
+		captureEditorPages: deps.sandbox.instantNotebookPreview,
+		editorPageBridgeLauncher: deps.sandbox.notebookBridge?.launcher,
 		thumbnailDeadline: deps.sandbox.thumbnailDeadline,
 		workdir: deps.sandbox.workdir,
 	});

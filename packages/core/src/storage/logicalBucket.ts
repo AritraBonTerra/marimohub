@@ -190,10 +190,29 @@ export function createLogicalStorage(
 		},
 		list,
 	};
+	if (rawArtifacts.getStream) {
+		logicalBucket.getStream = (key) => {
+			artifactKey(key);
+			return rawArtifacts.getStream!(key);
+		};
+	}
 	if (rawArtifacts.putStream) {
 		logicalBucket.putStream = (key, chunks, size, options) => {
 			artifactKey(key);
 			return rawArtifacts.putStream!(key, chunks, size, options);
+		};
+	}
+	const direct = rawArtifacts.directTransfers;
+	if (direct) {
+		logicalBucket.directTransfers = {
+			download: (key, etag) => {
+				artifactKey(key);
+				return direct.download(key, etag);
+			},
+			upload: (key, ...args) => {
+				artifactKey(key);
+				return direct.upload(key, ...args);
+			},
 		};
 	}
 	const multipart = rawArtifacts.multipart;

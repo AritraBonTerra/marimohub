@@ -116,18 +116,16 @@ export interface JobPage {
 }
 
 /** Every job the snapshot indexes, skipping soft-deleted projects and notebooks. */
-export function indexedJobs(snapshot: Snapshot): IndexedJob[] {
-	const jobs: IndexedJob[] = [];
+export function* indexedJobs(snapshot: Snapshot): Generator<IndexedJob> {
 	for (const project of snapshot.projects) {
 		if (project.status === 'deleted') continue;
 		for (const notebook of project.notebooks) {
 			if (notebook.status === 'deleted') continue;
 			for (const entry of notebook.jobs ?? []) {
-				jobs.push({ projectId: project.id, notebookId: notebook.id, entry });
+				yield { projectId: project.id, notebookId: notebook.id, entry };
 			}
 		}
 	}
-	return jobs;
 }
 
 /**
@@ -274,7 +272,7 @@ export class JobsService {
 			await this.bucket.put(indexKey, '', { onlyIfNotExists: true });
 			await this.syncIndex('job.create', actor, job, jobIndexEntry(job), limits.maxPerNotebook);
 		} catch (err) {
-			await this.bucket.delete([key, indexKey]).catch(() => {});
+			if (!(await this.isIndexed(job))) await this.bucket.delete([key, indexKey]).catch(() => {});
 			throw err;
 		}
 		return job;
@@ -322,7 +320,7 @@ export class JobsService {
 			await this.syncIndex('job.update', actor, updated, jobIndexEntry(updated));
 		} catch (err) {
 			const prior = previous;
-			if (prior) {
+			if (prior && !(await this.isIndexed(updated))) {
 				const rollback = await mutateObjectWithOutcome(
 					this.bucket,
 					key,
@@ -398,7 +396,12 @@ export class JobsService {
 			(key) => key !== job.head,
 		);
 		if (subordinate.length > 0) await this.bucket.delete(subordinate);
-		await this.bucket.delete(job.head);
+		try {
+			await this.bucket.delete(job.head);
+		} catch (error) {
+			// A lost acknowledgement can leave no head for the delete route to retry.
+			if (await this.bucket.head(job.head)) throw error;
+		}
 		await this.bucket.delete(paths.jobDeletionClaim(projectId, notebookId, jobId));
 	}
 
@@ -420,6 +423,13 @@ export class JobsService {
 				return !head || (await readStoredJobDefinition(head, key)).updated_at !== job.updated_at;
 			},
 		);
+	}
+
+	// The catalog CAS can commit even when the caller loses its response.
+	private async isIndexed(job: JobDefinition): Promise<boolean> {
+		const notebook = await this.catalog.findNotebookEntry(job.project_id, job.notebook_id);
+		const entry = notebook?.jobs?.find((candidate) => candidate.id === job.id);
+		return !!entry && (entry.updated_at ?? '') >= job.updated_at;
 	}
 
 	private async syncIndex(

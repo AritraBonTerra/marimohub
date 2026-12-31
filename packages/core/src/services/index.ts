@@ -1,3 +1,4 @@
+export { ProvisionAttempt, startupFailure } from './runtime/lifecycleMetrics';
 export { admissionCaps, assertAdmissionRank, EditorClaimLostError } from './runtime/admission';
 import type { HubStorage } from '../ports/metadata';
 export { SourceControlAccountService } from './identity/SourceControlAccountService';
@@ -404,6 +405,15 @@ export {
 	sealPublicAppVisitToken,
 } from './runtime/publicAppVisitToken';
 export type { PublicAppVisitTokenClaims } from './runtime/publicAppVisitToken';
+export { matchingStarterPage, renderEditorPage } from './runtime/editorPage';
+export {
+	editorPageGrantCookie,
+	editorPageGrantFromCookies,
+	signEditorPageGrant,
+	verifyEditorPageGrant,
+} from './runtime/editorPageGrant';
+export { currentPublication } from './content/localPublication';
+export type { EditorPage } from './runtime/editorPage';
 export { createKernelAuthToken, KERNEL_AUTH_TOKEN_FILE } from './runtime/kernelAuth';
 export {
 	buildSandboxContext,
@@ -497,6 +507,7 @@ export type { AiSessionConfig, AiTokenClaims } from './ai/aiSessionConfig';
 export { isAnthropicBedrockModel } from './ai/bedrockModels';
 export {
 	assembleMarimoToml,
+	parseMarimoToml,
 	marimoConfigToSessionEnv,
 	marimoBrandDisplay,
 	marimoNotebookDefaults,
@@ -512,6 +523,7 @@ export {
 export {
 	isPastAuthorizationDeadline,
 	SessionService,
+	type InitiatorLimits,
 	type SessionStartupStatus,
 	sessionWorkspaceDir,
 } from './runtime/SessionService';

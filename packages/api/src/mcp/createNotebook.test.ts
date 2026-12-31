@@ -14,6 +14,7 @@ import {
 	SandboxId,
 	UserId,
 	bootstrapKernel,
+	noopMetrics,
 } from '@marimo-hub/core';
 import type * as Core from '@marimo-hub/core';
 import type { AuthenticatedPrincipal, TokenGrant } from '@marimo-hub/core';
@@ -300,8 +301,7 @@ describe('session MCP tools', () => {
 					response = result;
 				});
 			try {
-				await vi.advanceTimersByTimeAsync(0);
-				expect(waitForPort).toHaveBeenCalledOnce();
+				await vi.waitFor(() => expect(waitForPort).toHaveBeenCalledOnce());
 				const starting = await deps.services.sessions.listSessions();
 				expect(starting).toHaveLength(1);
 				expect(starting[0]).toMatchObject({ status: 'starting', sandbox_id: expect.any(String) });
@@ -393,8 +393,7 @@ describe('session MCP tools', () => {
 						launch: true,
 					},
 				});
-				await vi.advanceTimersByTimeAsync(0);
-				expect(bootstrapKernel).toHaveBeenCalledOnce();
+				await vi.waitFor(() => expect(bootstrapKernel).toHaveBeenCalledOnce());
 				const heartbeats = heartbeat.mock.calls.length;
 				controller.abort();
 				expect(await pending).toMatchObject({
@@ -840,7 +839,8 @@ describe('MCP session execution readiness', () => {
 
 	it('shares the wait deadline between polling and bootstrap', async () => {
 		const { instance } = makeFakeSandbox();
-		const { deps, project } = await setup({ compute: fakeComputeFrom(instance) });
+		const metrics = { increment: vi.fn(), gauge: vi.fn(), histogram: vi.fn() };
+		const { deps, project } = await setup({ compute: fakeComputeFrom(instance), metrics });
 		const notebook = await deps.services.notebooks.createNotebook(
 			project.id,
 			{ title: 'Notebook', description: '', code: NOTEBOOK_CODE },
@@ -868,6 +868,10 @@ describe('MCP session execution readiness', () => {
 			);
 			await vi.advanceTimersByTimeAsync(1_500);
 			expect(await pending).toMatchObject({ structuredContent: { execution: { ready: true } } });
+			expect(metrics.histogram).toHaveBeenCalledWith('sessions.ready_seconds', expect.any(Number), {
+				mode: 'edit',
+				path: 'reuse',
+			});
 			expect(bootstrapKernel).toHaveBeenCalledWith(
 				instance,
 				expect.objectContaining({ timeoutMs: 1_000, inspectOnly: false }),
@@ -941,6 +945,7 @@ describe('MCP session execution readiness', () => {
 
 	it('does not read the session after the last poll sleep consumes the wait budget', async () => {
 		const { deps, project, notebook } = await pendingSession('edit');
+		deps.metrics = noopMetrics;
 		const client = await connect(deps);
 		vi.useFakeTimers();
 		try {

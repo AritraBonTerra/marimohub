@@ -3,12 +3,14 @@
  * State stays in the selected engine, so operations re-resolve containers by name
  * and teardown continues to work across server restarts.
  */
+import { readBinaryFile, writeBinaryFile } from '@marimo-hub/compute-commons/node';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { START_PROCESS, KILL_PROCESS } from './process';
 import {
 	readBoundedFile,
 	readBoundedFiles,
+	MAX_READ_BATCH_FILES,
 	buildFindFilesCommand,
 	buildGitCloneCommand,
 	buildLaunchCommand,
@@ -107,6 +109,7 @@ interface ContainerSandboxProcess extends SandboxProcess {
  * hermetic while production spawns the selected engine binary on PATH.
  */
 export interface ContainerRunner {
+	readonly binary?: string;
 	run(
 		args: string[],
 		options?: { stdin?: string | Uint8Array; timeout?: number; maxOutputBytes?: number },
@@ -115,6 +118,7 @@ export interface ContainerRunner {
 
 export function spawnContainerRunner(bin: string): ContainerRunner {
 	return {
+		binary: bin,
 		run(args, options) {
 			return new Promise((resolve) => {
 				const child = spawn(bin, args);
@@ -171,13 +175,15 @@ export function spawnContainerRunner(bin: string): ContainerRunner {
 export interface ContainerConfig {
 	/** Image with marimo + uv + python. Default `ghcr.io/marimo-team/marimo:latest`. */
 	image?: string;
-	/** Hostname the returned kernel URL points at (what the browser hits). Default `localhost`. */
+	/** Hostname for published ports. Default `localhost`. */
 	host?: string;
 	/** Host interface the container port is published on. Default `127.0.0.1`. */
 	bindHost?: string;
 	/** Optional container network to attach sandboxes to. */
 	network?: string;
-	/** Secondary ports to publish when creating each container. */
+	/** Network routing uses container DNS and never publishes ports on the host. */
+	routing?: 'published' | 'network';
+	/** Secondary ports reserved when creating each container. */
 	surfacePorts?: readonly number[];
 	/**
 	 * Labels containers `marimohub.owner=<tag>` and scopes discovery to it, so hubs
@@ -206,6 +212,9 @@ let procSeq = 0;
 class ContainerSandboxInstance implements SandboxInstance {
 	readonly supportsBucketMount = false;
 	private readonly name: string;
+	readonly readFileStream?: SandboxInstance['readFileStream'];
+	readonly writeFileStream?: SandboxInstance['writeFileStream'];
+	private started = false;
 	private readonly hostPorts = new Map<number, number>();
 
 	constructor(
@@ -216,13 +225,26 @@ class ContainerSandboxInstance implements SandboxInstance {
 		private readonly existingOnly = false,
 	) {
 		this.name = `${NAME_PREFIX}${id}`;
+		const { binary } = runner;
+		if (binary) {
+			this.readFileStream = (path, size) =>
+				readBinaryFile([binary, 'exec', this.name, 'python3'], path, size);
+			this.writeFileStream = async (path, chunks, size) => {
+				// Retrying one file in a new container would silently lose the rest of the workspace.
+				await this.ensure({ allowCreate: !this.started });
+				await writeBinaryFile([binary, 'exec', '-i', this.name, 'python3'], path, chunks, size);
+			};
+		}
 	}
 
 	/** Ensure the container exists and is running; create it (idempotently) if not. */
-	private async ensure(): Promise<void> {
+	private async ensure({ allowCreate = true } = {}): Promise<void> {
 		const inspect = await this.runner.run(['inspect', '-f', '{{.State.Running}}', this.name]);
-		if (inspect.exitCode === 0 && inspect.stdout.trim() === 'true') return;
-		if (this.existingOnly) {
+		if (inspect.exitCode === 0 && inspect.stdout.trim() === 'true') {
+			this.started = true;
+			return;
+		}
+		if (this.existingOnly || !allowCreate) {
 			throw new Error(`Existing sandbox ${this.id} is not running or cannot be inspected`);
 		}
 
@@ -244,11 +266,12 @@ class ContainerSandboxInstance implements SandboxInstance {
 			'--label',
 			`${SANDBOX_LABEL}=${this.id}`,
 			...(this.config.ownerTag ? ['--label', `${OWNER_LABEL}=${this.config.ownerTag}`] : []),
-			...[KERNEL_PORT, ...this.config.surfacePorts].flatMap((port) => [
-				'-p',
-				`${this.config.bindHost}::${port}`,
-			]),
 		];
+		if (this.config.routing === 'published') {
+			for (const port of [KERNEL_PORT, ...this.config.surfacePorts]) {
+				args.push('-p', `${this.config.bindHost}::${port}`);
+			}
+		}
 		args.push(...containerResourceArgs(this.resources));
 		if (this.config.network) args.push('--network', this.config.network);
 		args.push(this.config.image, 'sleep', 'infinity');
@@ -259,6 +282,7 @@ class ContainerSandboxInstance implements SandboxInstance {
 				`${this.config.engine} run failed for sandbox ${this.id}: ${res.stderr || res.stdout}`,
 			);
 		}
+		this.started = true;
 	}
 
 	private readonly environment = new ShellEnvironment(async (path, content) => {
@@ -314,6 +338,8 @@ class ContainerSandboxInstance implements SandboxInstance {
 	async readFileBounded(path: string, options: BoundedReadOptions): Promise<ReadFileResult> {
 		return readBoundedFile(path, options, (command, limits) => this.exec(command, limits));
 	}
+
+	readonly maxReadBatchFiles = MAX_READ_BATCH_FILES;
 
 	async readFilesBounded(
 		paths: readonly string[],
@@ -564,6 +590,9 @@ class ContainerSandboxInstance implements SandboxInstance {
 		if (port !== KERNEL_PORT && !this.config.surfacePorts.includes(port)) {
 			throw new Error(`${this.config.engine} sandbox port ${port} was not reserved at creation`);
 		}
+		if (this.config.routing === 'network') {
+			return { url: `http://${this.name}:${port}` };
+		}
 		const hostPort = await this.resolveHostPort(port);
 		return { url: `http://${this.config.host}:${hostPort}` };
 	}
@@ -583,11 +612,21 @@ export class ContainerCompute implements SandboxProvider {
 	readonly capabilities: { multiPort: boolean };
 	private readonly config: ResolvedConfig;
 
+	static isNamedNetwork(engine: string, network: string | undefined): boolean {
+		// Both CLIs also accept network modes and namespace selectors in --network.
+		if (!network || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(network)) return false;
+		if (['bridge', 'default', 'host', 'none'].includes(network)) return false;
+		return engine !== 'podman' || !['private', 'slirp4netns', 'pasta', 'podman'].includes(network);
+	}
+
 	constructor(
 		engine: string,
 		config: ContainerConfig = {},
 		private readonly runner: ContainerRunner = spawnContainerRunner(engine),
 	) {
+		if (config.routing === 'network' && !ContainerCompute.isNamedNetwork(engine, config.network)) {
+			throw new Error(`${engine} network routing requires a user-defined network`);
+		}
 		const surfacePorts = [...new Set(config.surfacePorts)].filter((port) => port !== KERNEL_PORT);
 		for (const port of surfacePorts) {
 			if (!isTcpPort(port)) {
@@ -601,6 +640,7 @@ export class ContainerCompute implements SandboxProvider {
 			host: config.host || 'localhost',
 			bindHost: config.bindHost || '127.0.0.1',
 			network: config.network,
+			routing: config.routing ?? 'published',
 			surfacePorts,
 			ownerTag: config.ownerTag || undefined,
 		};
@@ -622,7 +662,7 @@ export class ContainerCompute implements SandboxProvider {
 	}
 
 	async proxy(_request: Request): Promise<Response | null> {
-		// The browser reaches the kernel directly at http://host:port; nothing to proxy.
+		// The hub handles proxy exposure using the URL returned by exposePort.
 		return null;
 	}
 

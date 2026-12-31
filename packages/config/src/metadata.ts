@@ -18,6 +18,7 @@ import {
 import { UnavailableError } from '@marimo-hub/core/errors';
 import { createLogicalStorage } from '@marimo-hub/core/storage/logical-bucket';
 import { classifyMetadataKey } from '@marimo-hub/core/storage/metadata-keys';
+import { resolveSecretFiles } from './secretFiles';
 import { ConfigError } from './errors';
 import type { Env } from './env';
 import { parseBool, parseEnumOr, requiredVar } from './env';
@@ -77,7 +78,8 @@ export function metadataPostgresUrl(
 	variable: string,
 	required = false,
 ): string | undefined {
-	const value = required ? requiredVar(env, variable, {}) : env[variable];
+	const resolved = resolveSecretFiles(env, (id) => id === variable);
+	const value = required ? requiredVar(resolved, variable, {}) : resolved[variable];
 	if (!value) return undefined;
 	let url: URL;
 	try {
@@ -171,6 +173,7 @@ export function makeHubStorage(
 		put: async (key, value, options) => requireTarget()[which].put(key, value, options),
 		delete: async (keys) => requireTarget()[which].delete(keys),
 		list: async (options) => requireTarget()[which].list(options),
+		getStream: raw.getStream ? async (key) => requireTarget()[which].getStream!(key) : undefined,
 		...(raw.putStream
 			? {
 					putStream: (async (key, chunks, size, options) =>
@@ -179,6 +182,12 @@ export function makeHubStorage(
 					>,
 				}
 			: {}),
+		directTransfers: raw.directTransfers
+			? {
+					download: async (...args) => requireTarget()[which].directTransfers!.download(...args),
+					upload: async (...args) => requireTarget()[which].directTransfers!.upload(...args),
+				}
+			: undefined,
 		...(raw.multipart
 			? {
 					multipart: {

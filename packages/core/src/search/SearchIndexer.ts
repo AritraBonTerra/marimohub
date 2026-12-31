@@ -1,3 +1,5 @@
+import { pruneSearchObjects } from './cleanup';
+import { chunk } from '../batching';
 import type { Snapshot } from '../schema';
 import type { Metrics } from '../ports/metrics';
 import { noopMetrics } from '../ports/metrics';
@@ -47,12 +49,19 @@ type IncrementalSearchSource = SearchSource & {
 
 const MAX_TICK_STEPS = 32;
 const TICK_BUDGET_MS = 100;
-const CLEANUP_DELETE_BATCH_SIZE = 10;
+
+type Embedding = NonNullable<SearchDocument['embedding']>;
+
+interface PreviousCrawl {
+	key: string;
+	revision: string | null;
+	snapshot: SearchSnapshot | null;
+	documents: Set<SearchDocument>;
+	embeddings: Map<string, Embedding>;
+}
 
 export class SearchIndexer {
-	private previousCrawl:
-		| { key: string; revision: string | null; snapshot: SearchSnapshot | null }
-		| undefined;
+	private previousCrawl?: PreviousCrawl;
 
 	constructor(
 		private readonly bucket: Bucket,
@@ -121,13 +130,29 @@ export class SearchIndexer {
 		if (loaded.verifiedAt && Date.now() - Date.parse(loaded.verifiedAt) < this.minRecrawlIntervalMs)
 			return true;
 		const scopeKey = `${projectId}/${source.id}`;
-		let previous: SearchSnapshot | null = null;
+		let previous: PreviousCrawl | undefined;
 		if (loaded.verifiedAt && ((this.embeddings && source.embeddable) || source.incremental)) {
-			previous =
-				this.previousCrawl?.key === scopeKey && this.previousCrawl.revision === loaded.revision
-					? this.previousCrawl.snapshot
-					: (await this.index.read(scope, signal)).snapshot;
-			this.previousCrawl = { key: scopeKey, revision: loaded.revision, snapshot: previous };
+			if (this.previousCrawl?.key === scopeKey && this.previousCrawl.revision === loaded.revision) {
+				previous = this.previousCrawl;
+			} else {
+				const { snapshot } = await this.index.read(scope, signal);
+				const embeddings = new Map<string, Embedding>();
+				if (this.embeddings && source.embeddable && snapshot) {
+					for (const doc of snapshot.documents) {
+						if (doc.embedding?.space === this.embeddings.space)
+							embeddings.set(doc.text, doc.embedding);
+					}
+				}
+				previous = {
+					key: scopeKey,
+					revision: loaded.revision,
+					// Scope weakly memoized source lookups to this crawl, even if the store caches the snapshot.
+					snapshot: snapshot && { ...snapshot },
+					documents: new Set(snapshot?.documents),
+					embeddings,
+				};
+				this.previousCrawl = previous;
+			}
 		}
 		const initial = () => emptyCheckpoint(loaded.revision, build);
 		// Oversized legacy checkpoints restart without parsing their unbounded bodies.
@@ -143,14 +168,11 @@ export class SearchIndexer {
 			state = initial();
 		let checkpointEtag = stored?.etag;
 		if (!state.ready) {
-			const page = await source.page(
-				project,
-				state.cursor,
-				signal,
-				loaded.verifiedAt ? previous : null,
-			);
-			const oldDocuments = new Set(previous?.documents);
-			const reused = page.documents.filter((document) => oldDocuments.has(document)).length;
+			const page = await source.page(project, state.cursor, signal, previous?.snapshot ?? null);
+			let reused = 0;
+			if (previous) {
+				for (const document of page.documents) if (previous.documents.has(document)) reused++;
+			}
 			this.metrics.increment('search.documents.reused', reused, { source: source.id });
 			this.metrics.increment('search.documents.read', page.documents.length - reused, {
 				source: source.id,
@@ -171,7 +193,7 @@ export class SearchIndexer {
 			page.documents = valid;
 			if (this.embeddings && source.embeddable)
 				page.partial =
-					(await this.embed(page.documents, previous?.documents ?? [], signal)) || page.partial;
+					(await this.embed(page.documents, previous?.embeddings, signal)) || page.partial;
 			const documents: SearchDocument[] = [];
 			let bytes = state.bytes;
 			for (const document of page.documents) {
@@ -239,8 +261,8 @@ export class SearchIndexer {
 			await forEachConcurrentUntilFailure({
 				items: state.pages,
 				concurrency: 8,
+				signal,
 				run: async (id, position) => {
-					signal.throwIfAborted();
 					const body = await this.bucket.get(paths.page(id));
 					signal.throwIfAborted();
 					if (!body) throw missingPage;
@@ -266,7 +288,9 @@ export class SearchIndexer {
 			}
 			return false;
 		}
-		const documents = [...new Map(pages.flat().map((d) => [d.id, d])).values()];
+		const byId = new Map<string, SearchDocument>();
+		for (const page of pages) for (const document of page) byId.set(document.id, document);
+		const documents = [...byId.values()];
 		const current = await this.liveProject(projectId);
 		const revision = state.revision;
 		const digest = await searchSnapshotDigest({ partial: state.partial, documents });
@@ -345,32 +369,33 @@ export class SearchIndexer {
 	}
 	private async embed(
 		documents: SearchDocument[],
-		previous: SearchDocument[],
+		previous: ReadonlyMap<string, Embedding> | undefined,
 		signal: AbortSignal,
 	): Promise<boolean> {
 		const provider = this.embeddings!;
-		const reusable = new Map(
-			previous
-				.filter((d) => d.embedding?.space === provider.space)
-				.map((d) => [d.text, d.embedding!]),
-		);
-		const missing = [...new Set(documents.filter((d) => !reusable.has(d.text)).map((d) => d.text))];
+		const pending = new Map<string, SearchDocument[]>();
+		for (const doc of documents) {
+			doc.embedding = previous?.get(doc.text);
+			if (doc.embedding) continue;
+			const group = pending.get(doc.text);
+			if (group) group.push(doc);
+			else pending.set(doc.text, [doc]);
+		}
 		let partial = false;
-		for (let offset = 0; offset < missing.length; offset += MAX_EMBEDDING_BATCH_SIZE) {
+		for (const batch of chunk(pending.keys(), MAX_EMBEDDING_BATCH_SIZE)) {
 			signal.throwIfAborted();
-			const batch = missing.slice(offset, offset + MAX_EMBEDDING_BATCH_SIZE);
 			try {
 				const vectors = await embedWithDeadline(provider, batch, { timeoutMs: 2000, signal });
-				batch.forEach((text, i) =>
-					reusable.set(text, { space: provider.space, vector: vectors[i] }),
-				);
+				batch.forEach((text, i) => {
+					const embedding = { space: provider.space, vector: vectors[i] };
+					for (const doc of pending.get(text)!) doc.embedding = embedding;
+				});
 			} catch {
 				signal.throwIfAborted();
 				partial = true;
 				break;
 			}
 		}
-		for (const document of documents) document.embedding = reusable.get(document.text);
 		return partial;
 	}
 	async tick(signal: AbortSignal) {
@@ -476,32 +501,18 @@ export class SearchIndexer {
 		await this.index.prune?.(scope, signal);
 		signal.throwIfAborted();
 		if (!object || !state) return;
-		const pages = await this.bucket.list({ prefix: paths.pages, limit: 100 });
-		signal.throwIfAborted();
-		const expired = pages.objects.filter(
-			(page) =>
-				Date.now() - page.uploaded.getTime() > 24 * 3_600_000 &&
-				!state.pages.some((id) => page.key === paths.page(id)),
-		);
-		if (expired.length === 0) return;
-		signal.throwIfAborted();
-		try {
-			await this.bucket.put(
-				paths.checkpoint,
-				encodeCheckpoint({ ...state, generation: crypto.randomUUID() }),
-				{ onlyIfEtagMatches: object.etag },
-			);
-		} catch (error) {
-			if (error instanceof PreconditionFailedError) return;
-			throw error;
-		}
-		for (let offset = 0; offset < expired.length; offset += CLEANUP_DELETE_BATCH_SIZE) {
-			signal.throwIfAborted();
-			await this.bucket.delete(
-				expired.slice(offset, offset + CLEANUP_DELETE_BATCH_SIZE).map((page) => page.key),
-			);
-		}
-		signal.throwIfAborted();
+		await pruneSearchObjects({
+			bucket: this.bucket,
+			prefix: paths.pages,
+			retain: null,
+			signal,
+			fence: () =>
+				this.bucket.put(
+					paths.checkpoint,
+					encodeCheckpoint({ ...state, generation: crypto.randomUUID() }),
+					{ onlyIfEtagMatches: object.etag },
+				),
+		});
 	}
 }
 

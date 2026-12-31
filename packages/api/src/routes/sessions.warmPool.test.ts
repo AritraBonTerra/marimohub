@@ -34,6 +34,7 @@ async function setup(
 		images,
 	}: { providerLifetimeMs?: number; mode?: 'edit' | 'app'; images?: string[] } = {},
 ) {
+	const metrics = { increment: vi.fn(), gauge: vi.fn(), histogram: vi.fn() };
 	const bucket = await createInitializedBucket();
 	const services = createServices(bucket);
 	const project = await services.projects.createProject({ name: 'Warm', description: '' }, ACTOR);
@@ -67,6 +68,7 @@ async function setup(
 			minimumRemainingMs: 60_000,
 			providerLifetimeMs,
 		},
+		metrics,
 	);
 	const sandbox: Partial<SandboxConfig> = mode
 		? {
@@ -78,6 +80,7 @@ async function setup(
 		bucket,
 		compute,
 		deps: {
+			metrics,
 			warmPool,
 			...(mode || images
 				? {
@@ -94,7 +97,19 @@ async function setup(
 		},
 	});
 	const path = `/projects/${project.id}/notebooks/${notebook.id}/sessions`;
-	return { bucket, services, project, notebook, fake, create, compute, warmPool, api, path };
+	return {
+		metrics,
+		bucket,
+		services,
+		project,
+		notebook,
+		fake,
+		create,
+		compute,
+		warmPool,
+		api,
+		path,
+	};
 }
 
 async function setupWarmReplacement() {
@@ -526,6 +541,19 @@ describe('session warm sandbox assignment', () => {
 			const reused = await expectCreatedSession(await w.api.request('POST', w.path, { mode }));
 			expect(reused.session_id).toBe(session.session_id);
 			expect(reused.reused).toBe(true);
+			expect(w.metrics.increment.mock.calls.filter(([name]) => name === 'sessions.start')).toEqual(
+				['warm', 'reuse'].map((path) => ['sessions.start', 1, { mode, path, outcome: 'success' }]),
+			);
+			expect(w.metrics.increment).toHaveBeenCalledWith(
+				'sandbox.provision',
+				1,
+				expect.objectContaining({ source: 'pool', outcome: 'success' }),
+			);
+			expect(w.metrics.histogram).toHaveBeenCalledWith(
+				'sessions.ready_seconds',
+				expect.any(Number),
+				{ mode, path: 'reuse' },
+			);
 			expect(claim).not.toHaveBeenCalled();
 		},
 	);
@@ -550,6 +578,17 @@ describe('session warm sandbox assignment', () => {
 			const response = await expectCreatedSession(await w.api.request('POST', w.path, { mode }));
 			const session = await w.services.sessions.getSession(w.project.id, response.session_id);
 			expect(session.sandbox_id).not.toBe(oldId);
+			expect(w.metrics.increment.mock.calls.filter(([name]) => name === 'sessions.start')).toEqual([
+				['sessions.start', 1, { mode, path: 'cold', outcome: 'success' }],
+			]);
+			expect(
+				w.metrics.increment.mock.calls
+					.filter(([name, , tags]) => name === 'sandbox.provision' && tags.source === 'user')
+					.map(([, , tags]) => tags),
+			).toEqual([
+				expect.objectContaining({ attempt: 'first', outcome: 'failure', path: 'warm' }),
+				expect.objectContaining({ attempt: 'retry', outcome: 'success', path: 'cold' }),
+			]);
 			expect(session.status).toBe('running');
 			expect(session.sandbox_reclaimed_at).toBeUndefined();
 			expect(w.fake.calls.writeFiles).toEqual([]);
@@ -1151,4 +1190,136 @@ describe('session warm sandbox assignment', () => {
 		expect(w.fake.calls.setEnvVars).toEqual([]);
 		expect(w.fake.calls.destroy).toBeGreaterThan(0);
 	});
+});
+
+it('falls back once after a stalled warm reconnect and fences late cleanup', async () => {
+	const w = await setupWarmReplacement();
+	const late = Promise.withResolvers<void>();
+	const deleted = Promise.withResolvers<void>();
+	w.fake.instance.ready = () => late.promise;
+	const exec = vi.spyOn(w.fake.instance, 'exec');
+	const destroy = vi
+		.spyOn(w.fake.instance, 'destroy')
+		.mockImplementationOnce(() => deleted.promise);
+	const port = Promise.withResolvers<void>();
+	const launch = w.cold.instance.startProcess.bind(w.cold.instance);
+	w.cold.instance.startProcess = async (...args) => ({
+		...(await launch(...args)),
+		waitForPort: () => port.promise,
+	});
+	vi.useFakeTimers();
+	try {
+		let done = false;
+		const request = Promise.resolve(w.api.request('POST', w.path)).finally(() => {
+			done = true;
+		});
+		await vi.advanceTimersByTimeAsync(2500);
+		expect(w.cold.calls.startProcess).toHaveLength(1);
+		expect(done).toBe(false);
+		port.resolve();
+		const response = await expectCreatedSession(await request);
+		const session = await w.services.sessions.getSession(w.project.id, response.session_id);
+		expect(session.sandbox_id).not.toBe(w.oldId);
+		expect((await w.warmPool.store.getMember(w.oldId))?.state).toBe('retiring');
+		late.resolve();
+		deleted.resolve();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(exec).not.toHaveBeenCalled();
+		expect(w.fake.calls.writeFiles).toEqual([]);
+		expect(destroy).toHaveBeenCalledOnce();
+		const create = w.compute.create;
+		w.compute.create = (id, options) =>
+			id === w.oldId ? create(id, options) : makeFakeSandbox().instance;
+		await w.warmPool.sweep();
+		expect(w.cold.calls.destroy).toBe(0);
+		expect(
+			(await w.services.sessions.getSession(w.project.id, response.session_id))
+				.sandbox_reclaimed_at,
+		).toBeUndefined();
+		expect(await w.warmPool.store.getMember(w.oldId)).toBeUndefined();
+	} finally {
+		late.resolve();
+		deleted.resolve();
+		port.resolve();
+		vi.useRealTimers();
+	}
+});
+
+it.each([8, 16, 32])('bounds stalled warm fallback for %i simultaneous launches', async (count) => {
+	const w = await setup();
+	const pool = new WarmPoolService(
+		new WarmPoolStore(w.bucket, 'test'),
+		w.compute,
+		w.services.sessions,
+		{
+			enabled: true,
+			size: 2,
+			profiles: [{ key: 'default', resources: {} }],
+			creationTimeoutMs: 300000,
+			minimumRemainingMs: 60000,
+		},
+	);
+	await pool.sweep();
+	const old = new Set((await pool.store.read()).pools[0].members.map((m) => m.sandbox_id));
+	const api = createTestApi({ bucket: w.bucket, compute: w.compute, deps: { warmPool: pool } });
+	const endpoints = [];
+	for (let i = 0; i < count; i++) {
+		const nb = await w.services.notebooks.createNotebook(
+			w.project.id,
+			{ title: `Notebook ${i}`, description: '', code: '# ok' },
+			ACTOR,
+		);
+		endpoints.push(`/projects/${w.project.id}/notebooks/${nb.id}/sessions`);
+	}
+	vi.useFakeTimers();
+	try {
+		const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+		const created: number[] = [];
+		const start = Date.now();
+		const warm = makeFakeSandbox().instance;
+		warm.ready = () => wait(12000);
+		warm.destroy = () => wait(5000);
+		w.compute.connectExisting = () => warm;
+		w.compute.create = (id) => {
+			if (old.has(id)) return warm;
+			const cold = makeFakeSandbox().instance;
+			cold.ready = async () => {
+				created.push(Date.now() - start);
+				await wait(1300);
+				await wait(1700);
+			};
+			const launch = cold.startProcess.bind(cold);
+			cold.startProcess = async (...args) => ({
+				...(await launch(...args)),
+				waitForPort: () => wait(1800),
+			});
+			return cold;
+		};
+		const requests = Promise.all(
+			endpoints.map(async (path) => {
+				const response = await api.request('POST', path);
+				return [response.status, Date.now() - start];
+			}),
+		);
+		await vi.advanceTimersByTimeAsync(20000);
+		const results = await requests;
+		expect(old.size).toBe(2);
+		expect(created.filter((ms) => ms >= 2000)).toHaveLength(2);
+		expect(results.every(([, elapsed]) => elapsed >= 4800)).toBe(true);
+		expect(created).toHaveLength(count);
+		expect(Math.max(...created)).toBeLessThanOrEqual(2500);
+		expect(results.every(([status]) => status === 200)).toBe(true);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it('uses the successful warm readiness probe once before kernel launch', async () => {
+	const w = await setup();
+	await w.warmPool.sweep();
+	const ready = vi.fn(async () => {});
+	w.fake.instance.ready = ready;
+	await expectCreatedSession(await w.api.request('POST', w.path));
+	expect(ready).toHaveBeenCalledOnce();
+	expect(w.fake.calls.startProcess).toHaveLength(1);
 });

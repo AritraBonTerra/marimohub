@@ -1,6 +1,9 @@
+import { withDeadline } from '../../async';
 import { CaptureTelemetry } from '../../internal/captureTelemetry';
 import type { BackgroundWork } from '../../ports/backgroundWork';
+import { recordStop } from './lifecycleMetrics';
 import type { Metrics } from '../../ports/metrics';
+import type { EditorPageCaptureConfig } from './editorPage';
 import { kernelActiveConnections } from './kernelActiveConnections';
 import type { ConnectionProbe, ProbeFailure } from './kernelActiveConnections';
 import { localKernelBasePath } from './sandboxExposure';
@@ -20,11 +23,11 @@ import { logEvent } from '../../logs';
 import { captureFilesystemSnapshot } from '../content/filesystemSnapshots';
 import type { NotebookService } from '../content/NotebookService';
 import { SessionCaptureCoordinator } from './SessionCaptureCoordinator';
-import { RuntimeCaptureClient, RuntimeMissingError } from './runtimeCapture';
+import { RuntimeCaptureClient, RuntimeCaptureError, RuntimeMissingError } from './runtimeCapture';
 import { isInactive, sessionPersistsEdits } from './sessionState';
 import { isPastAuthorizationDeadline } from './SessionService';
 import { pullSourceRootPath, sandboxWorkspaceLayout } from './workspaceLayout';
-import type { SessionService, TakeoverDrainStage } from './SessionService';
+import type { SessionService, SessionStopRequest, TakeoverDrainStage } from './SessionService';
 import { stopSurfaceProcessCommand, surfaceCancelFile, surfacePidFile } from './surfaces/state';
 import { SECONDARY_SURFACE_IDS } from './surfaces/types';
 
@@ -161,7 +164,7 @@ class SecondarySurfaceStopError extends Error {
 	override readonly name = 'SecondarySurfaceStopError';
 }
 
-export interface SessionRetirerDeps {
+export interface SessionRetirerDeps extends EditorPageCaptureConfig {
 	backgroundWork?: BackgroundWork;
 	metrics?: Metrics;
 	sessions: SessionService;
@@ -169,6 +172,13 @@ export interface SessionRetirerDeps {
 	compute: SandboxProvider;
 	bucket: Bucket;
 	persistWorkspace: 'source' | 'workspace';
+	requireWorkspaceOnStop?: boolean;
+	/** Best-effort host state flush before automatic expiry. Must tolerate retries and honor cancellation. */
+	beforeEditorExpiry?: (
+		session: Session,
+		sandbox: SandboxInstance,
+		signal: AbortSignal,
+	) => Promise<void>;
 	automaticThumbnails?: boolean;
 	thumbnailDeadline?: () => number | undefined;
 	workdir?: string;
@@ -188,12 +198,69 @@ export class TakeoverRetirementError extends Error {
 	}
 }
 
+function stopReason(stop: SessionStopAttempt, missing: boolean, replacement = false) {
+	if (missing) return 'provider_loss';
+	if (replacement || stop.trigger === 'takeover') return 'replacement';
+	return stop.trigger === 'interactive' ? 'user' : stop.trigger;
+}
+
+function stopOutcome(stop: SessionStopAttempt, missing: boolean) {
+	if (stop.outcome === 'retained' || stop.outcome === 'uncertain') return stop.outcome;
+	if (stop.force) return 'forced';
+	if (stop.captured_at) return 'saved';
+	return missing ? 'lost' : 'discarded';
+}
+
 /** Centralizes capture, destruction, and claim release for session teardown. */
 export class SessionRetirer {
 	private readonly telemetry: CaptureTelemetry;
 
 	constructor(private readonly deps: SessionRetirerDeps) {
 		this.telemetry = new CaptureTelemetry(deps.metrics);
+	}
+
+	requiresWorkspace(session: Session): boolean {
+		return (
+			!!this.deps.requireWorkspaceOnStop &&
+			this.deps.persistWorkspace === 'workspace' &&
+			sessionPersistsEdits(session)
+		);
+	}
+
+	requestStop(session: Session, request: Omit<SessionStopRequest, 'requireWorkspace'> = {}) {
+		return this.deps.sessions.requestStop(session.project_id, session.session_id, {
+			...request,
+			requireWorkspace: this.requiresWorkspace(session),
+		});
+	}
+
+	private async beforeEditorExpiry(session: Session, sandbox: SandboxInstance) {
+		const run = this.deps.beforeEditorExpiry;
+		const trigger = session.stop?.trigger;
+		if (
+			!run ||
+			isPastAuthorizationDeadline(session, Date.now()) ||
+			!(
+				trigger === 'idle' ||
+				trigger === 'lifetime' ||
+				(trigger === 'reconcile' && session.status === 'expired')
+			)
+		)
+			return;
+
+		try {
+			await withDeadline((signal) => run(session, sandbox, signal), {
+				timeoutMs: Millis.seconds(3),
+				timeoutError: () => new Error('Editor expiry hook timed out'),
+			});
+		} catch {
+			// Host errors can contain private state. Still capture the notebook and retire the runtime.
+			logEvent({
+				level: 'warn',
+				event: 'editor_expiry_hook_failed',
+				session_id: session.session_id,
+			});
+		}
 	}
 
 	async reconcileRetained(session: Session): Promise<Session> {
@@ -217,28 +284,34 @@ export class SessionRetirer {
 					token: session.stop.runtime_token,
 					directory: session.stop.runtime_directory!,
 				});
-			if ((await runtime.status()).state === 'running')
-				return await this.deps.sessions.confirmRetainedRuntimeResumed(session);
+			if ((await runtime.status()).state !== 'running') return session;
 		} catch (error) {
 			// Provider-confirmed absence: `stop` fences publication before releasing ownership.
 			if (error instanceof NotFoundError) return this.stopMissingRetained(session);
-			/* The runtime watchdog remains responsible for an unconfirmed pause. */
+			// The runtime watchdog remains responsible for an unconfirmed pause.
+			return session;
 		}
-		return session;
+		return this.deps.sessions.confirmRetainedRuntimeResumed(session);
 	}
 
 	private async stopMissingRetained(session: Session): Promise<Session> {
-		const requested = await this.deps.sessions.requestStop(session.project_id, session.session_id, {
+		const retry = retryStopRequest(session.stop!);
+		const requested = await this.requestStop(session, {
 			trigger: 'reconcile',
-			...retryStopRequest(session.stop!),
+			eligibility: session,
+			...retry,
 		});
-		return this.stop(requested);
+		if (requested.stop?.request_key !== retry.key) return requested;
+		return this.stop(requested, { sandboxGone: true });
 	}
 
 	async stop(
 		selected: Session,
 		options: {
 			preserveEditorClaim?: boolean;
+			/** Provider-confirmed absence for this stop attempt only. */
+			sandboxGone?: boolean;
+			replacement?: boolean;
 			assertOwnership?: () => Promise<void>;
 			thumbnail?: ThumbnailPolicy;
 			thumbnailDeadlineAt?: number;
@@ -288,10 +361,35 @@ export class SessionRetirer {
 					renewal = undefined;
 				});
 		}, Millis.seconds(30));
-		const update = async (patch: Parameters<SessionService['updateStop']>[2]) => {
+		const update = async (
+			patch: Parameters<SessionService['updateStop']>[2],
+			receiptToken?: string,
+		) => {
 			if (leaseLost) throw new ConflictError('The stop attempt lease was lost');
 			await options.assertOwnership?.();
-			session = await sessions.updateStop(session!, leaseId, patch);
+			session = await sessions.updateStop(session!, leaseId, patch, receiptToken);
+			const stop = session.stop!;
+			if (
+				stop.outcome === 'stopped' ||
+				stop.outcome === 'retained' ||
+				stop.outcome === 'uncertain'
+			) {
+				const reason = stopReason(stop, missingRuntimeConfirmed, options.replacement);
+				const outcome = stopOutcome(stop, missingRuntimeConfirmed);
+				recordStop(this.deps.metrics, session, reason, outcome);
+				if (outcome === 'saved' && stop.version_id)
+					logEvent({
+						event: 'session_stop_saved',
+						session_id: session.session_id,
+						project_id: session.project_id,
+						notebook_id: session.notebook_id,
+						stop_attempt_id: stop.id,
+						previous_stop_attempt_id: stop.previous_id,
+						trigger: stop.trigger,
+						version_id: stop.version_id,
+						captured_at: stop.captured_at,
+					});
+			}
 		};
 		const finishMissingRuntime = async () => {
 			// Storage uncertainty must resume confirmed-absence cleanup, not abandon it.
@@ -309,6 +407,7 @@ export class SessionRetirer {
 		};
 		try {
 			if (!session.sandbox_reclaimed_at && session.sandbox_id) {
+				if (options.sandboxGone) return await finishMissingRuntime();
 				let sandbox: ReturnType<SandboxProvider['create']>;
 				try {
 					sandbox =
@@ -364,33 +463,25 @@ export class SessionRetirer {
 					await fencePublication();
 					await update({ outcome: 'stopping' });
 				} else if (session.stop!.runtime_token) {
-					// Recovery uses the token recorded before commit-stop was dispatched.
-					let state: Awaited<ReturnType<RuntimeCaptureClient['status']>>;
-					try {
-						state = await runtime.status();
-					} catch (error) {
-						if (error instanceof NotFoundError) return await finishMissingRuntime();
-						throw error;
-					}
-					if (
-						state.token !== session.stop!.runtime_token ||
-						!['paused', 'stopped'].includes(state.state ?? '')
-					) {
+					const stop = session.stop!;
+					const state = await this.recoverCheckpoint(runtime, sandbox, stop);
+					if (state === 'missing') return await finishMissingRuntime();
+					if (state === 'running' || state === 'unknown') {
 						await update({
 							outcome: 'retained',
-							runtime_state: state.state === 'running' ? 'running' : 'unknown',
+							runtime_state: state,
 							failure: { code: 'CAPTURE_EXPIRED', retryable: true },
 						});
 						return session;
 					}
-					await runtime.commitStop({
-						token: session.stop!.runtime_token,
-						directory: session.stop!.runtime_directory!,
-					});
-					await update({ outcome: 'stopping', runtime_state: 'stopped' });
+					await update(
+						{ outcome: 'stopping', runtime_state: 'stopped' },
+						state === 'receipt' ? stop.runtime_token : undefined,
+					);
 				} else if (sessionPersistsEdits(session)) {
 					await update({ outcome: 'capturing' });
 					await fencePublication();
+					await this.beforeEditorExpiry(session, sandbox);
 					await this.stopSecondarySurfaces(sandbox, session);
 					if (
 						options.thumbnail &&
@@ -426,7 +517,12 @@ export class SessionRetirer {
 						},
 					});
 					if (result.runtimeState === 'missing') return await finishMissingRuntime();
-					if (options.preserveEditorClaim && result.workspace.status === 'failed') {
+					if (
+						(options.preserveEditorClaim && result.workspace.status === 'failed') ||
+						(session.stop!.require_workspace &&
+							result.critical.status === 'durable' &&
+							result.workspace.status !== 'captured')
+					) {
 						const resumed = result.runtime
 							? await runtime.resume(result.runtime).then(
 									() => true,
@@ -492,11 +588,22 @@ export class SessionRetirer {
 				await this.finishAgentHistory(session, session.stop!.force ? undefined : sandbox);
 
 				try {
-					await this.telemetry.time('destroy', () => sandbox.destroy());
+					await this.telemetry.time('destroy', () =>
+						withDeadline(sandbox.destroy(), {
+							timeoutMs: options.preserveEditorClaim
+								? RECLAIM_TEARDOWN_GRACE_MS
+								: Millis.minutes(1),
+							timeoutError: () => new Error('Sandbox destruction timed out'),
+						}),
+					);
 				} catch (error) {
 					if (error instanceof NotFoundError) return await finishMissingRuntime();
 					throw error;
 				}
+				const absent = await this.providerAbsent(sandbox, session.sandbox_id);
+				if (absent === false || (sandbox.isAbsent && absent !== true))
+					throw new Error('Sandbox deletion is still pending');
+				await update({});
 				await sessions.markSandboxReclaimed(
 					session.project_id,
 					session.session_id,
@@ -542,10 +649,61 @@ export class SessionRetirer {
 		}
 	}
 
+	private async providerAbsent(sandbox: SandboxInstance, id: NonNullable<Session['sandbox_id']>) {
+		const compute = this.deps.compute;
+		if (!sandbox.isAbsent && !compute.listActive) return;
+		return withDeadline(
+			async () =>
+				sandbox.isAbsent
+					? sandbox.isAbsent()
+					: !(await compute.listActive!()).some((item) => item.id === id),
+			{
+				timeoutMs: Millis.seconds(5),
+				timeoutError: () => new Error('Provider absence check timed out'),
+			},
+		);
+	}
+
+	private async recoverCheckpoint(
+		runtime: RuntimeCaptureClient,
+		sandbox: SandboxInstance,
+		stop: SessionStopAttempt,
+	): Promise<'stopped' | 'receipt' | 'missing' | 'running' | 'unknown'> {
+		const token = stop.runtime_token!;
+		const confirmed = stop.outcome === 'stopping' && stop.runtime_state === 'stopped';
+		let state;
+		try {
+			state = await withDeadline(runtime.status(), {
+				timeoutMs: Millis.seconds(10),
+				timeoutError: () => new Error('Stop recovery status timed out'),
+			});
+		} catch (error) {
+			if (error instanceof NotFoundError) return 'missing';
+			if (
+				error instanceof RuntimeCaptureError &&
+				error.code === 'CAPTURE_UNAVAILABLE' &&
+				error.runtimeState === 'unknown'
+			) {
+				// A confirmed stop survives bridge loss, but never overrides a live
+				// response identifying different writers.
+				if (confirmed) return 'stopped';
+				if (await this.providerAbsent(sandbox, runtime.sandboxId)) return 'missing';
+				if (await runtime.hasStopReceipt(token)) return 'receipt';
+			}
+			throw error;
+		}
+		if (state.token !== token || !['paused', 'stopped'].includes(state.state ?? ''))
+			return state.state === 'running' ? 'running' : 'unknown';
+		if (!confirmed || state.state !== 'stopped')
+			await runtime.commitStop({ token, directory: stop.runtime_directory! });
+		return 'stopped';
+	}
+
 	/** Persistent editors use durable stop attempts; discard and security cleanup skip capture. */
 	async retire(
 		session: Session,
 		opts: {
+			reason?: 'replacement' | 'idle' | 'lifetime' | 'security' | 'provider_loss';
 			teardown?: boolean;
 			markTerminated?: boolean;
 			captureBeforeDestroy?: boolean;
@@ -555,11 +713,7 @@ export class SessionRetirer {
 	): Promise<void> {
 		if (opts.teardown === false) return;
 		if (sessionPersistsEdits(session) && opts.captureBeforeDestroy !== false) {
-			const requested = await this.deps.sessions.requestStop(
-				session.project_id,
-				session.session_id,
-				{ trigger: 'reconcile' },
-			);
+			const requested = await this.requestStop(session, { trigger: 'reconcile' });
 			const result = await this.stop(requested, {
 				thumbnail: opts.thumbnail ?? 'bounded',
 				thumbnailDeadlineAt: opts.thumbnailDeadlineAt,
@@ -569,6 +723,19 @@ export class SessionRetirer {
 			return;
 		}
 		const sandboxDestroyed = await this.destroySandbox(session);
+		if (opts.reason)
+			recordStop(
+				this.deps.metrics,
+				session,
+				opts.reason,
+				!sandboxDestroyed
+					? 'uncertain'
+					: opts.reason === 'provider_loss'
+						? 'lost'
+						: opts.reason === 'security'
+							? 'forced'
+							: 'discarded',
+			);
 		if (opts.markTerminated !== false) {
 			await this.deps.sessions
 				.markTerminated(session.project_id, session.session_id)
@@ -706,7 +873,7 @@ export class SessionRetirer {
 	): Promise<void> {
 		if (!session.sandbox_id || session.sandbox_reclaimed_at) return;
 		await lease.assertLease();
-		const requested = await this.deps.sessions.requestStop(session.project_id, session.session_id, {
+		const requested = await this.requestStop(session, {
 			trigger: 'takeover',
 			...(isRetainedStop(session.stop) && retryStopRequest(session.stop)),
 		});
@@ -754,11 +921,49 @@ export class SessionRetirer {
 		};
 		let blocked = reclaimBlockedReason(session, now, options);
 		const stop = session.sandbox_reclaimed_at ? undefined : session.stop;
-		const retry = requestedBy && isRetainedStop(stop) ? stop : undefined;
+		let confirmedAbsent = sandboxGone;
+		let retry = requestedBy && isRetainedStop(stop) ? stop : undefined;
+		let existing: SandboxInstance | undefined;
+		// A resumed runtime can disappear after a failed save. Its recorded state
+		// is not provider evidence, and enumeration may be unavailable.
+		if (
+			!requestedBy &&
+			!sandboxGone &&
+			session.status === 'expired' &&
+			session.sandbox_id &&
+			isRetainedStop(stop)
+		) {
+			try {
+				existing = reconnectSessionSandbox(
+					this.deps.compute,
+					session,
+					this.deps.metrics,
+					'teardown',
+				);
+				if (existing?.isAbsent) {
+					const absent = await this.providerAbsent(existing, session.sandbox_id);
+					if (typeof absent !== 'boolean') return this.skipReclaim(session, 'attachment_failed');
+					if (absent) confirmedAbsent = true;
+					else if (
+						stop.runtime_state === 'running' &&
+						stop.failure?.retryable !== false &&
+						!blocked &&
+						reclaimCaptures(session, now, options) &&
+						(await this.deps.sessions.ownsEditorClaim(session))
+					) {
+						// Automatic retries must observe an idle editor and save again.
+						options.requireIdle = true;
+						retry = stop;
+					}
+				}
+			} catch {
+				return this.skipReclaim(session, 'attachment_failed');
+			}
+		}
 		if (stop && !retry) {
 			if (requestedBy && blocked) return this.skipReclaim(session, blocked);
 			if (isRetainedStop(stop)) {
-				const reconciled = sandboxGone
+				const reconciled = confirmedAbsent
 					? await this.stopMissingRetained(session)
 					: await this.reconcileRetained(session);
 				if (reconciled.stop?.outcome === 'stopped') return { reclaimed: true, saved: false };
@@ -781,8 +986,7 @@ export class SessionRetirer {
 		}
 		const capture = reclaimCaptures(session, now, options);
 		const probe = reclaimProbes(session, now, options);
-		let existing: ReturnType<SandboxProvider['create']> | undefined;
-		if ((capture || probe) && session.sandbox_id) {
+		if (!existing && (capture || probe) && session.sandbox_id) {
 			// create().read/exec may launch a replacement when the original is gone.
 			try {
 				existing = reconnectSessionSandbox(
@@ -817,8 +1021,10 @@ export class SessionRetirer {
 				);
 			} catch (error) {
 				if (!(error instanceof NotFoundError)) throw error;
+				if (retry) return this.skipReclaim(session, 'kernel_unreachable');
 				return this.destroyForReclaim(session, existing);
 			}
+			if (retry && active === null) return this.skipReclaim(session, 'kernel_unreachable');
 			if (active !== null && active > 0) {
 				await this.deps.sessions.clearReclaimProbeFailure(session);
 				return this.skipReclaim(session, 'kernel_active');
@@ -827,10 +1033,10 @@ export class SessionRetirer {
 		const retryRequest = retry && retryStopRequest(retry);
 		const requested =
 			(capture && existing) || retryRequest
-				? await this.deps.sessions.requestStop(session.project_id, session.session_id, {
+				? await this.requestStop(session, {
 						trigger: 'reconcile',
 						requestedBy,
-						...(retryRequest && { ...retryRequest, force: save === false }),
+						...(retryRequest && { ...retryRequest, eligibility: session, force: save === false }),
 						unreachableEditorGraceMs: active === null ? UNREACHABLE_EDITOR_GRACE_MS : undefined,
 					})
 				: undefined;
@@ -995,6 +1201,7 @@ export class SessionRetirer {
 				Math.min(thumbnailDeadlineAt ?? Infinity, this.deps.thumbnailDeadline?.() ?? Infinity),
 			);
 		}
+		if (session.isolated_editor) return;
 		await captureFilesystemSnapshot(
 			this.deps.compute,
 			this.deps.notebooks,

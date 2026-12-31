@@ -1,3 +1,4 @@
+import { pruneSearchObjects } from '@marimo-hub/core/search/cleanup';
 import { sleep } from '@marimo-hub/core/duration';
 import type { Metrics } from '@marimo-hub/core/ports/metrics';
 import { noopMetrics } from '@marimo-hub/core/ports/metrics';
@@ -6,6 +7,7 @@ import {
 	sameSearchBuild,
 	searchSnapshotDigest,
 } from '@marimo-hub/core/search/build';
+import { MAX_SEARCH_CANDIDATES } from '@marimo-hub/core/search/limits';
 import { selectSearchCandidates } from '@marimo-hub/core/search/embeddings';
 import { withAbortSignal } from '@marimo-hub/core/async';
 import { SingleFlight } from '@marimo-hub/core/cache';
@@ -21,6 +23,7 @@ import {
 	terms,
 } from '@marimo-hub/core/search/contracts';
 import type {
+	SearchDocument,
 	SearchRetriever,
 	SearchSnapshotStore,
 	SearchBuild,
@@ -31,12 +34,46 @@ import type {
 } from '@marimo-hub/core/search/contracts';
 
 const MAX_PENDING_LOADS = 64;
-const CLEANUP_DELETE_BATCH_SIZE = 10;
 
 interface Cached {
 	snapshot: SearchSnapshot;
 	postings: Map<string, number[]>;
 	bytes: number;
+}
+
+function* keywordMatches(
+	documents: SearchDocument[],
+	postings: Map<string, number[]>,
+	query: string,
+): Generator<SearchDocument> {
+	const lists = terms(query)
+		.map((term) => postings.get(term))
+		.filter((list) => list !== undefined);
+	if (lists.length === 0) return;
+	if (lists.length === 1) {
+		for (const i of lists[0]) yield documents[i];
+		return;
+	}
+
+	// Rare terms can be ranked without visiting the rest of a large snapshot.
+	if (lists.reduce((n, list) => n + list.length, 0) <= MAX_SEARCH_CANDIDATES) {
+		const hits = new Map<number, number>();
+		for (const list of lists) for (const i of list) hits.set(i, (hits.get(i) ?? 0) + 1);
+		for (const [i] of [...hits].sort(([a, x], [b, y]) => y - x || a - b)) yield documents[i];
+		return;
+	}
+
+	// Each term occurs at most once per document. Walk in snapshot order to preserve ties.
+	const counts = new Uint16Array(documents.length);
+	for (const list of lists) for (const i of list) counts[i]++;
+	const groups: SearchDocument[][] = [];
+	for (let i = 0; i < counts.length; i++) {
+		const count = counts[i];
+		if (count) (groups[count] ??= []).push(documents[i]);
+	}
+	for (let count = groups.length - 1; count > 0; count--) {
+		if (groups[count]) yield* groups[count];
+	}
 }
 
 export class BucketSearchIndex implements SearchRetriever, SearchSnapshotStore {
@@ -150,9 +187,9 @@ export class BucketSearchIndex implements SearchRetriever, SearchSnapshotStore {
 		let yieldedAt = performance.now();
 		for (const [index, document] of snapshot.documents.entries()) {
 			for (const term of terms(`${document.title} ${document.text}`)) {
-				const list = postings.get(term) ?? [];
-				list.push(index);
-				postings.set(term, list);
+				const list = postings.get(term);
+				if (list) list.push(index);
+				else postings.set(term, [index]);
 			}
 			if (index % 128 === 127 && performance.now() - yieldedAt >= 8) {
 				await sleep(0);
@@ -230,26 +267,13 @@ export class BucketSearchIndex implements SearchRetriever, SearchSnapshotStore {
 		const { revision, head } = await this.loadHead(scope, signal);
 		signal.throwIfAborted();
 		if (!head) return;
-		const page = await this.bucket.list({ prefix: paths.snapshots, limit: 100 });
-		signal.throwIfAborted();
-		const expired = page.objects.filter(
-			(item) => item.key !== head.key && Date.now() - item.uploaded.getTime() > 24 * 3_600_000,
-		);
-		if (expired.length === 0) return;
-		signal.throwIfAborted();
-		try {
-			await this.writeHead(scope, { ...head, fence: crypto.randomUUID() }, revision, signal);
-		} catch (error) {
-			if (error instanceof PreconditionFailedError) return;
-			throw error;
-		}
-		for (let offset = 0; offset < expired.length; offset += CLEANUP_DELETE_BATCH_SIZE) {
-			signal.throwIfAborted();
-			await this.bucket.delete(
-				expired.slice(offset, offset + CLEANUP_DELETE_BATCH_SIZE).map((item) => item.key),
-			);
-		}
-		signal.throwIfAborted();
+		await pruneSearchObjects({
+			bucket: this.bucket,
+			prefix: paths.snapshots,
+			retain: head.key,
+			signal,
+			fence: () => this.writeHead(scope, { ...head, fence: crypto.randomUUID() }, revision, signal),
+		});
 	}
 
 	async candidates(
@@ -259,14 +283,9 @@ export class BucketSearchIndex implements SearchRetriever, SearchSnapshotStore {
 	) {
 		const loaded = await this.read(scope, signal);
 		if (!loaded.snapshot) return { documents: [], partial: true };
-		const matches = new Map<number, number>();
-		for (const term of terms(query))
-			for (const i of loaded.postings?.get(term) ?? []) matches.set(i, (matches.get(i) ?? 0) + 1);
 		const { documents } = loaded.snapshot;
 		const selected = selectSearchCandidates(
-			[...matches]
-				.sort(([a, countA], [b, countB]) => countB - countA || a - b)
-				.map(([i]) => documents[i]),
+			keywordMatches(documents, loaded.postings, query),
 			documents,
 			{ kinds, embedding },
 		);

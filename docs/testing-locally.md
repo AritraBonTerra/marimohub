@@ -55,11 +55,10 @@ MARIMOHUB_DATA_BROWSER=full
 MARIMOHUB_DATA_PREVIEW_IMAGE=ghcr.io/marimo-team/marimo-sandbox:latest
 ```
 
-The entrypoint also generates a random local `MARIMOHUB_SECRETS_KEK` so
-integrations with inline secrets work without setup. With
-`MARIMOHUB_DEV_PERSIST=true` the key is kept in `.context/dev-secrets-kek` so
-persisted secrets stay decryptable across restarts. Set your own
-`MARIMOHUB_SECRETS_KEK` to override this value.
+Local development generates an encryption key for inline secrets. With
+`MARIMOHUB_DEV_PERSIST=true`, it saves the key in `.context/dev-secrets-kek`.
+To supply your own key, set either `MARIMOHUB_SECRETS_KEK` or `MARIMOHUB_SECRETS_KEK_FILE`.
+Keep the same key across restarts to decrypt stored secrets.
 
 Startup is ready when the `server` process is listening on port `3000` and the
 `web` process prints a Vite local URL on port `5175`. The server owns the API;
@@ -182,6 +181,14 @@ MARIMO_INTEGRATION_PYTHON="$PWD/.context/marimo-test/bin/python" \
 
 For another runtime, replace the marimo version. Without `MARIMO_INTEGRATION_PYTHON`,
 the normal test suite skips these tests.
+
+The same interpreter runs the editor page capture tests for
+[instant notebook preview](https://github.com/marimo-team/marimohub/blob/main/development_docs/instant-notebook-preview.md):
+
+```bash
+MARIMO_INTEGRATION_PYTHON="$PWD/.context/marimo-test/bin/python" \
+  pnpm --filter @marimo-hub/core test src/services/runtime/editorPage.integration.test.ts
+```
 
 ## Live job run integration tests
 

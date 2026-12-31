@@ -21,6 +21,22 @@ export async function* iterateBucketPages(
 	} while (cursor);
 }
 
+/** Retain only matches across pages. Use for reads that leave the listed keyspace intact. */
+export async function scanBucketRecords<T>(
+	bucket: Bucket,
+	prefix: string,
+	read: (object: BucketObject) => Promise<T | null>,
+): Promise<T[]> {
+	const matches: T[] = [];
+	for await (const page of iterateBucketPages(bucket, { prefix })) {
+		const records = await mapWithConcurrency(page.objects, BUCKET_SCAN_CONCURRENCY, read);
+		for (const record of records) {
+			if (record !== null) matches.push(record);
+		}
+	}
+	return matches;
+}
+
 /**
  * List every object under a prefix, paginating on the bucket cursor until the
  * listing is no longer truncated. The default list page is ~1000 objects, so a
@@ -95,14 +111,42 @@ export async function readStoredObjects<T>(
 	return parsed.filter((value): value is Awaited<T> => value !== undefined);
 }
 
-/**
- * Recursively delete every object under a prefix (the paginated list + batch
- * delete used by the hard-delete paths). Returns the number of keys removed.
- */
-export async function deleteByPrefix(bucket: Bucket, prefix: string): Promise<number> {
-	const keys = await listAllKeys(bucket, prefix);
-	if (keys.length > 0) {
-		await bucket.delete(keys);
+// Finish listing before mutating: an adapter may use offset-based cursors.
+async function deleteMatchingKeys(
+	bucket: Bucket,
+	prefix: string,
+	include: (key: string) => boolean,
+) {
+	const keys: string[] = [];
+	if (!prefix.endsWith('/')) throw new Error('Recursive deletion requires a directory prefix');
+	const cursors = new Set<string>();
+	for await (const page of iterateBucketPages(bucket, { prefix })) {
+		if (page.truncated) {
+			if (!page.cursor || cursors.has(page.cursor))
+				throw new Error('Delete listing did not advance its cursor');
+			cursors.add(page.cursor);
+		}
+		if (page.delimitedPrefixes.length > 0) throw new Error('Incomplete delete listing');
+		for (const { key } of page.objects) {
+			if (!key.startsWith(prefix)) throw new Error('Delete listing escaped its prefix');
+			if (include(key)) keys.push(key);
+		}
 	}
+	if (keys.length > 0) await bucket.delete(keys);
 	return keys.length;
+}
+
+export async function deleteByPrefix(
+	bucket: Bucket,
+	prefix: string,
+	deleteLast: readonly string[] = [],
+): Promise<number> {
+	const deleted = await deleteMatchingKeys(bucket, prefix, (key) => !deleteLast.includes(key));
+	if (deleteLast.length === 0) return deleted;
+
+	const remaining = await deleteMatchingKeys(bucket, prefix, (key) => {
+		if (!deleteLast.includes(key)) throw new Error('Subtree changed during deletion');
+		return true;
+	});
+	return deleted + remaining;
 }

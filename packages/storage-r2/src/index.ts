@@ -1,3 +1,4 @@
+import { chunk } from '@marimo-hub/core/batching';
 import { PreconditionFailedError } from '@marimo-hub/core/errors';
 import { assertValidBucketListLimit } from '@marimo-hub/core/ports/bucket';
 import type {
@@ -73,6 +74,11 @@ export class R2BucketAdapter implements Bucket {
 		return toObjectBody(obj);
 	}
 
+	async getStream(key: string) {
+		const object = await this.r2.get(key);
+		return object ? { ...toObject(object), body: object.body } : null;
+	}
+
 	async head(key: string): Promise<BucketObject | null> {
 		const obj = await this.r2.head(key);
 		return obj ? toObject(obj) : null;
@@ -114,8 +120,8 @@ export class R2BucketAdapter implements Bucket {
 	async delete(key: string | string[]): Promise<void> {
 		if (Array.isArray(key)) {
 			// The Workers binding accepts at most 1000 keys per delete call.
-			for (let offset = 0; offset < key.length; offset += 1000) {
-				await this.r2.delete(key.slice(offset, offset + 1000));
+			for (const batch of chunk(key, 1000)) {
+				await this.r2.delete(batch);
 			}
 			return;
 		}
@@ -129,7 +135,7 @@ export class R2BucketAdapter implements Bucket {
 			delimiter: options?.delimiter,
 			cursor: options?.cursor,
 			limit: options?.limit,
-			startAfter: options?.startAfter,
+			startAfter: options?.cursor ? undefined : options?.startAfter,
 		});
 
 		return {

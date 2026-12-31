@@ -5,6 +5,7 @@ export type MetadataStore = Pick<Bucket, 'get' | 'head' | 'put' | 'delete' | 'li
 
 export interface SessionRecordQuery {
 	userId?: UserId;
+	initiatorId?: UserId;
 	projectId?: ProjectId;
 	notebookId?: NotebookId;
 	heartbeatBefore?: string;
@@ -33,6 +34,13 @@ export interface HubStorage {
 
 export function bucketStorage(bucket: Bucket): HubStorage {
 	return { artifacts: bucket, metadata: bucket, logicalBucket: bucket };
+}
+
+export class MetadataStorageError extends Error {
+	constructor(readonly kind: 'corrupt' | 'serialization' | 'commit-unknown') {
+		super(`Metadata storage ${kind}`);
+		this.name = 'MetadataStorageError';
+	}
 }
 
 export interface MetadataTransaction {

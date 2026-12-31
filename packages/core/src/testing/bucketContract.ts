@@ -56,6 +56,29 @@ export function bucketContract(
 			});
 		}
 
+		it('streams the opened version through replacement and supports cancellation', async ({
+			skip,
+		}) => {
+			if (!bucket.getStream) return skip();
+			const key = 'stream/data.bin';
+			expect(await bucket.getStream(key)).toBeNull();
+			const bytes = new Uint8Array(600_000).fill(17);
+			bytes[bytes.length - 1] = 255;
+			const original = await bucket.put(key, bytes);
+			const opened = await bucket.getStream(key);
+			expect(opened).toMatchObject({ etag: original.etag, size: bytes.length });
+			await bucket.put(key, '');
+			const data = new Uint8Array(await new Response(opened!.body).arrayBuffer());
+			expect(data.length).toBe(bytes.length);
+			expect(data.every((value, i) => value === bytes[i])).toBe(true);
+			expect(await new Response((await bucket.getStream(key))!.body).text()).toBe('');
+			await bucket.put(key, bytes);
+			const reader = (await bucket.getStream(key))!.body.getReader();
+			await reader.read();
+			await reader.cancel();
+			expect((await reader.read()).done).toBe(true);
+		});
+
 		for (const size of [1, 3]) {
 			it(`putStream rejects a ${size}-byte source declared as 2 bytes`, async ({ skip }) => {
 				if (!bucket.putStream) return skip();
@@ -252,6 +275,19 @@ export function bucketContract(
 
 			const result = await bucket.list({ prefix: 'sa/', limit: 1, startAfter: 'sa/b' });
 			expect(result.objects.map((object) => object.key)).toEqual(['sa/c']);
+		});
+
+		it('gives the page cursor precedence over startAfter', async () => {
+			for (const key of ['resume/a', 'resume/b', 'resume/c']) await bucket.put(key, 'x');
+			const options = { prefix: 'resume/', limit: 1 };
+			const first = await bucket.list(options);
+			expect(first.cursor).toBeDefined();
+			const second = await bucket.list({
+				...options,
+				cursor: first.cursor,
+				startAfter: 'resume/b',
+			});
+			expect(second.objects.map(({ key }) => key)).toEqual(['resume/b']);
 		});
 
 		it('paginates a delimited listing larger than the limit to completion', async () => {

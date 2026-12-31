@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import { withAbortSignal } from './async';
 import {
+	forEachWithConcurrency,
 	InFlightWork,
 	KeyedAdmission,
 	mapWithConcurrency,
+	prefetchOne,
 	Semaphore,
 	settleAllOrThrow,
 } from './concurrency';
@@ -106,9 +108,138 @@ describe('Semaphore', () => {
 	});
 });
 
+describe('cancellable concurrency', () => {
+	it('honors cancellation before deferred dispatch, including empty queues', async () => {
+		const controller = new AbortController();
+		const reason = new Error('cancelled');
+		const run = vi.fn(async () => 1);
+		const work = mapWithConcurrency([1], 1, run, { signal: controller.signal });
+		controller.abort(reason);
+		await expect(work).rejects.toBe(reason);
+		await expect(forEachWithConcurrency([], 1, run, { signal: controller.signal })).rejects.toBe(
+			reason,
+		);
+		expect(run).not.toHaveBeenCalled();
+	});
+
+	it('stops admitting work on abort and drains active tasks without a listener per item', async () => {
+		const controller = new AbortController();
+		const registration = vi.spyOn(controller.signal, 'addEventListener');
+		const release = Promise.withResolvers<void>();
+		const reason = new Error('stop');
+		const started: number[] = [];
+		const work = forEachWithConcurrency(
+			[0, 1, 2],
+			2,
+			async (id) => {
+				started.push(id);
+				if (id === 0) await release.promise;
+				else controller.abort(reason);
+			},
+			{ signal: controller.signal, drainOnError: true },
+		);
+		const rejected = vi.fn();
+		const settled = work.catch(rejected);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(started).toEqual([0, 1]);
+		expect(rejected).not.toHaveBeenCalled();
+		expect(registration).not.toHaveBeenCalled();
+		release.resolve();
+		await settled;
+		expect(rejected).toHaveBeenCalledWith(reason);
+	});
+
+	it('snapshots the queue and discards callback results for side effects', async () => {
+		const items = [1, 2];
+		const run = vi.fn(async (value: number) => value);
+		const work = forEachWithConcurrency(items, 1, run);
+		items.pop();
+		await expect(work).resolves.toBeUndefined();
+		expect(run.mock.calls).toEqual([
+			[1, 0],
+			[2, 1],
+		]);
+	});
+});
+
 describe('mapWithConcurrency', () => {
 	it('rejects invalid concurrency even for empty input', () => {
 		expect(() => mapWithConcurrency([], 0, async () => 1)).toThrow(/positive integer/);
+	});
+
+	it('skips holes and returns undefined at those positions like Promise.all', async () => {
+		const input = [1];
+		input[2] = 3;
+		const run = vi.fn(async (value: number) => value * 2);
+		expect(await mapWithConcurrency(input, 2, run)).toStrictEqual([2, undefined, 6]);
+		expect(run).toHaveBeenCalledTimes(2);
+	});
+
+	it('refills a free slot without waiting for a slow peer and preserves input order', async () => {
+		const first = Promise.withResolvers<void>();
+		const second = Promise.withResolvers<void>();
+		const thirdStarted = Promise.withResolvers<void>();
+		const started: number[] = [];
+		const input = ['a', 'b', 'c'];
+		const result = mapWithConcurrency(input, 2, async (value, index) => {
+			started.push(index);
+			if (index === 0) await first.promise;
+			if (index === 1) await second.promise;
+			if (index === 2) thirdStarted.resolve();
+			return value;
+		});
+		input.pop();
+		await Promise.resolve();
+		expect(started).toEqual([0, 1]);
+		second.resolve();
+		await thirdStarted.promise;
+		first.resolve();
+		expect(await result).toEqual(['a', 'b', 'c']);
+	});
+
+	it('drains queued work and reports the first failure in input order when requested', async () => {
+		const first = Promise.withResolvers<void>();
+		const last = Promise.withResolvers<void>();
+		const lastStarted = Promise.withResolvers<void>();
+		const started: number[] = [];
+		let settled = false;
+		const work = mapWithConcurrency(
+			[0, 1, 2, 3],
+			2,
+			async (index) => {
+				started.push(index);
+				if (index === 0) return first.promise;
+				if (index === 1) throw new Error('fast');
+				if (index === 3) {
+					lastStarted.resolve();
+					await last.promise;
+				}
+			},
+			{ drainOnError: true },
+		).finally(() => {
+			settled = true;
+		});
+		const rejected = expect(work).rejects.toThrow('first');
+		await lastStarted.promise;
+		expect(started).toEqual([0, 1, 2, 3]);
+		first.reject(new Error('first'));
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(settled).toBe(false);
+		last.resolve();
+		await rejected;
+	});
+
+	it('rejects while another worker is blocked and still drains later failures', async () => {
+		const slow = Promise.withResolvers<void>();
+		const drained = Promise.withResolvers<void>();
+		const result = mapWithConcurrency([0, 1, 2, 3], 2, async (value) => {
+			if (value === 0) return slow.promise;
+			if (value === 3) return drained.resolve();
+			throw new Error(String(value));
+		});
+		await expect(result).rejects.toThrow('1');
+		await drained.promise;
+		slow.resolve();
 	});
 
 	it('rejects a failed item without leaking permits to later work', async () => {
@@ -121,6 +252,40 @@ describe('mapWithConcurrency', () => {
 			}),
 		).rejects.toThrow('item failed');
 		await vi.waitFor(() => expect(started).toEqual([1, 2, 3]));
+	});
+});
+
+describe('prefetchOne', () => {
+	it('reads one page ahead and closes the source on early return', async () => {
+		const reads: number[] = [];
+		let closed = false;
+		async function* pages() {
+			try {
+				for (const page of [1, 2, 3]) {
+					reads.push(page);
+					yield page;
+				}
+			} finally {
+				closed = true;
+			}
+		}
+		for await (const page of prefetchOne(pages())) {
+			expect(page).toBe(1);
+			expect(reads).toEqual([1, 2]);
+			break;
+		}
+		expect(closed).toBe(true);
+		expect(reads).toEqual([1, 2]);
+	});
+
+	it('surfaces a failed read when the consumer advances', async () => {
+		async function* pages() {
+			yield 1;
+			throw new Error('listing failed');
+		}
+		const stream = prefetchOne(pages());
+		expect(await stream.next()).toEqual({ value: 1, done: false });
+		await expect(stream.next()).rejects.toThrow('listing failed');
 	});
 });
 

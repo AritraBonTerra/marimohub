@@ -1,3 +1,4 @@
+import type { SignedObjectRequest } from './bucket';
 import type { NotebookId, ProjectId, SandboxId, UserId } from '../ids';
 import type { SandboxStartupPhase } from '../constants';
 import type { Millis } from '../duration';
@@ -234,8 +235,30 @@ export interface SandboxInstance {
 	readFile(path: string): Promise<ReadFileResult>;
 	/** Reject symlinks/nonregular files; cap transport bytes and cancel on deadline/overflow. */
 	readFileBounded?(path: string, options: BoundedReadOptions): Promise<ReadFileResult>;
+	/** Scoped requests travel via private stdin only. Never return provider diagnostics.
+	 * Upload must check that the fingerprinted source is still current.
+	 * Download must validate the exact length before atomic replacement.
+	 */
+	directFiles?: {
+		fingerprint(path: string, size: number): Promise<{ version: string; sha256: string }>;
+		upload(
+			path: string,
+			size: number,
+			version: string,
+			request: SignedObjectRequest,
+		): Promise<void>;
+		download(path: string, size: number, request: SignedObjectRequest): Promise<void>;
+	};
+	/** Reject unsafe or changing files and check for late errors before ending the iterator.
+	 * When supplied, require the original directFiles fingerprint version from the first read.
+	 */
+	readFileStream?(path: string, size: number, version?: string): AsyncIterable<Uint8Array>;
+	/** Stage beside the destination and replace only after clean EOF and an exact size match. */
+	writeFileStream?(path: string, chunks: AsyncIterable<Uint8Array>, size: number): Promise<void>;
+	/** Maximum paths per bounded read. Defaults to 16 for adapters with the original contract. */
+	readonly maxReadBatchFiles?: number;
 	/**
-	 * Up to 16 paths, with the single-file safety checks and results in input order.
+	 * Up to maxReadBatchFiles paths, with the single-file safety checks and results in input order.
 	 * Enforce maxTotalBytes and the shared deadline before returning any successful batch.
 	 * Missing files are per-file results; transport/protocol/aggregate failures fail every result.
 	 */
@@ -293,6 +316,8 @@ export interface SandboxInstance {
 	/** Called before launch if prepareExposure does not return a URL, then after readiness. */
 	exposePort(port: number, options: ExposePortOptions): Promise<ExposePortResult>;
 	destroy(): Promise<void>;
+	/** For asynchronous deletes, confirm provider absence without creating or starting compute. */
+	isAbsent?(): Promise<boolean>;
 	/**
 	 * Return and CLEAR phase timings the adapter recorded internally — e.g. an
 	 * adapter that resolves its sandbox lazily can report what the first call
@@ -367,6 +392,8 @@ export interface SandboxStartupSnapshot extends SandboxStartupProgress {
 }
 
 export interface CreateSandboxOptions {
+	/** Trusted pod annotations for a fresh allocation. Never supplied by the HTTP client. */
+	annotations?: Record<string, string>;
 	/** Best-effort startup updates; adapters may ignore this hook. */
 	onProgress?: (progress: SandboxStartupProgress) => void;
 	notebook?: SandboxNotebook;
@@ -431,6 +458,8 @@ export interface SandboxProvider {
 		/** Enforces maxLifetimeMs and excludes deployment secrets when requested. */
 		publicAppIsolation?: boolean;
 		multiPort: boolean;
+		/** Editor mount paths depend on the sandbox ID and must be refreshed on attach. */
+		sessionSpecificPaths?: boolean;
 		/** Applies resources.cpu and resources.memoryBytes from compute profiles. */
 		computeProfiles?: boolean;
 		/** Applies resources.gpu from compute profiles; implies computeProfiles. */

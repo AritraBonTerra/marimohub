@@ -1,5 +1,5 @@
 import { context } from '@opentelemetry/api';
-import { InFlightWork } from '@marimo-hub/core';
+import { InFlightWork, sleep } from '@marimo-hub/core';
 import type { BackgroundWork, Metrics } from '@marimo-hub/core';
 
 interface Limits {
@@ -16,22 +16,24 @@ const DEFAULT_LIMITS: Limits = {
 	perLabelQueueSize: 32,
 };
 
-type Task = { label: string; run: () => Promise<unknown> };
+type ReservedLane = 'teardown' | 'capture';
+type Task = { label: string; run: () => Promise<unknown>; waiting?: boolean };
 
 const LONG_LIVED = new Set(['conversation.turn', 'surface.start']);
 
-/** Isolates teardown capacity and tracks long-lived work without occupying worker slots. */
+/** Isolates teardown and save capacity and tracks long-lived work without occupying worker slots. */
 export class DeferredWorkQueue implements BackgroundWork {
 	private readonly tasks: Task[] = [];
 	private readonly active = new Map<string, number>();
 	private running = 0;
 	private readonly limits: Limits;
 	private readonly cleanup?: DeferredWorkQueue;
+	private readonly captures?: DeferredWorkQueue;
 
 	constructor(
 		private readonly metrics: Metrics,
 		limits: Partial<Limits> = {},
-		private readonly cleanupLane = false,
+		private readonly lane?: ReservedLane,
 		private readonly pending = new InFlightWork(),
 	) {
 		this.limits = { ...DEFAULT_LIMITS, ...limits };
@@ -40,18 +42,19 @@ export class DeferredWorkQueue implements BackgroundWork {
 				throw new RangeError('Queue limits must be positive integers');
 		}
 		this.record();
-		if (!cleanupLane)
-			this.cleanup = new DeferredWorkQueue(
-				metrics,
-				{
-					concurrency: 16,
-					perLabelConcurrency: 16,
-					queueSize: 256,
-					perLabelQueueSize: 256,
-				},
-				true,
-				this.pending,
-			);
+		if (!lane) {
+			this.cleanup = this.reservedLane('teardown', 16, 256);
+			this.captures = this.reservedLane('capture', 8, 512);
+		}
+	}
+
+	private reservedLane(lane: ReservedLane, concurrency: number, queueSize: number) {
+		return new DeferredWorkQueue(
+			this.metrics,
+			{ concurrency, perLabelConcurrency: concurrency, queueSize, perLabelQueueSize: queueSize },
+			lane,
+			this.pending,
+		);
 	}
 
 	defer(label: string, run: () => Promise<unknown>): void | Promise<void> {
@@ -73,12 +76,14 @@ export class DeferredWorkQueue implements BackgroundWork {
 		}
 	}
 
-	tryDefer(label: string, run: () => Promise<unknown>): boolean {
-		return this.admit({ label, run: context.bind(context.active(), run) });
+	tryDefer(label: string, run: () => Promise<unknown>, notBefore?: () => number): boolean {
+		const queue = label === 'session.save_capture' && this.captures ? this.captures : this;
+		return queue.admit({ label, run: context.bind(context.active(), run) }, notBefore);
 	}
 
-	private admit(task: Task): boolean {
-		if (this.canStart(task.label)) {
+	private admit(task: Task, notBefore?: () => number): boolean {
+		const delay = notBefore && notBefore() > performance.now();
+		if (!delay && this.canStart(task.label)) {
 			this.start(task);
 			return true;
 		}
@@ -88,8 +93,26 @@ export class DeferredWorkQueue implements BackgroundWork {
 		)
 			return false;
 		this.tasks.push(task);
+		if (delay) {
+			task.waiting = true;
+			// Delayed tasks count against admission and drain, but never occupy workers.
+			void this.pending.track(this.wake(task, notBefore)).catch(() => {});
+		}
 		this.record(task.label);
 		return true;
+	}
+
+	private async wake(task: Task, notBefore: () => number) {
+		try {
+			for (;;) {
+				const ms = Math.ceil(notBefore() - performance.now());
+				if (!Number.isFinite(ms) || ms <= 0) return;
+				await sleep(ms);
+			}
+		} finally {
+			task.waiting = false;
+			this.pump();
+		}
 	}
 
 	async drain(): Promise<void> {
@@ -104,6 +127,8 @@ export class DeferredWorkQueue implements BackgroundWork {
 	}
 
 	private queuedCount(label: string): number {
+		// Each reserved lane serves exactly one task label.
+		if (this.lane) return this.tasks.length;
 		return this.tasks.filter((task) => task.label === label).length;
 	}
 
@@ -130,7 +155,7 @@ export class DeferredWorkQueue implements BackgroundWork {
 
 	private pump(): void {
 		while (this.running < this.limits.concurrency) {
-			const index = this.tasks.findIndex((task) => this.canStart(task.label));
+			const index = this.tasks.findIndex((task) => !task.waiting && this.canStart(task.label));
 			if (index === -1) return;
 			const [task] = this.tasks.splice(index, 1);
 			this.start(task);
@@ -140,7 +165,7 @@ export class DeferredWorkQueue implements BackgroundWork {
 	private record(label?: string): void {
 		// Telemetry failures must not strand queued work or leak an active slot.
 		try {
-			const lane = this.cleanupLane ? { lane: 'teardown' } : undefined;
+			const lane = this.lane ? { lane: this.lane } : undefined;
 			this.metrics.gauge('background.queue_depth', this.tasks.length, lane);
 			this.metrics.gauge('background.running', this.running, lane);
 			if (label !== undefined) {

@@ -1,3 +1,5 @@
+import { observeRejection, withDeadline } from '../../async';
+import { Millis, sleep } from '../../duration';
 import { CaptureTelemetry } from '../../internal/captureTelemetry';
 import { z } from 'zod';
 import { NotFoundError } from '../../errors';
@@ -6,7 +8,16 @@ import type { SandboxInstance } from '../../ports/sandbox';
 import { notebookBridgePaths } from './notebookBridgePaths';
 import { shellQuote } from './shell';
 
+const size = z.int().nonnegative();
+const artifactSizes = z.object({
+	code: size,
+	deps: size.optional(),
+	session: size.optional(),
+	html: size.optional(),
+});
+
 export interface RuntimeCheckpoint {
+	artifactSizes?: z.infer<typeof artifactSizes>;
 	token: string;
 	directory: string;
 }
@@ -17,6 +28,10 @@ export class RuntimeMissingError extends NotFoundError {
 }
 
 export class RuntimeCaptureError extends Error {
+	static isBusy(error: unknown): boolean {
+		return error instanceof RuntimeCaptureError && error.code === 'CAPTURE_BUSY';
+	}
+
 	constructor(
 		readonly code: string,
 		readonly runtimeState: 'running' | 'unknown' = 'unknown',
@@ -33,11 +48,14 @@ const replySchema = z.object({
 	token: z.uuid().optional(),
 	generation: z.number().int().nonnegative().optional(),
 	checkpoint: z.string().optional(),
+	// Older bridges omit this hint. Malformed hints fall back to a directory listing.
+	artifact_sizes: artifactSizes.optional().catch(undefined),
 	supported: z.boolean().optional(),
 });
 
 export class RuntimeCaptureClient {
 	private readonly bridgeDirectory: string;
+	private pendingStatus?: ReturnType<RuntimeCaptureClient['status']>;
 
 	constructor(
 		private readonly sandbox: SandboxInstance,
@@ -99,13 +117,20 @@ export class RuntimeCaptureClient {
 		return reply;
 	}
 
+	prefetchStatus(): void {
+		this.pendingStatus ??= this.status();
+		observeRejection(this.pendingStatus);
+	}
+
 	async prepare(
 		workdir: string,
 		entry: string,
 		htmlSnapshots = true,
 		options: { background?: boolean } = {},
 	): Promise<RuntimeCheckpoint> {
-		const status = await this.request({ action: 'status' });
+		const pending = this.pendingStatus;
+		this.pendingStatus = undefined;
+		const status = await (pending ?? this.status());
 		if (status.supported === false)
 			throw new RuntimeCaptureError(
 				'CAPTURE_RUNTIME_UNSUPPORTED',
@@ -126,9 +151,10 @@ export class RuntimeCaptureClient {
 			});
 			if (reply.state !== 'paused' || reply.token !== token || !reply.checkpoint)
 				throw new RuntimeCaptureError('CAPTURE_UNAVAILABLE');
-			return { token, directory };
+			return { token, directory, artifactSizes: reply.artifact_sizes };
 		} catch (cause) {
-			if (cause instanceof RuntimeMissingError) throw cause;
+			// A busy supervisor rejected this token. Only an admitted prepare needs recovery.
+			if (cause instanceof RuntimeMissingError || RuntimeCaptureError.isBusy(cause)) throw cause;
 			const resumed = await this.resume({ token, directory }).then(
 				() => true,
 				(error: unknown) => {
@@ -143,8 +169,72 @@ export class RuntimeCaptureClient {
 		}
 	}
 
+	// Parallel file transfers share one renewal, with no timer left after capture.
+	workspaceProgress(token: string, assertOwnership: () => Promise<void>) {
+		let next = performance.now() + 15000;
+		let pending: Promise<void> | undefined;
+		const renew = async () => {
+			await assertOwnership();
+			const reply = await this.request({ action: 'renew', token });
+			if (reply.state !== 'paused' || reply.token !== token)
+				throw new RuntimeCaptureError('CAPTURE_EXPIRED');
+			next = performance.now() + 15000;
+			pending = undefined;
+		};
+		return () => {
+			if (performance.now() < next) return;
+			return (pending ??= renew());
+		};
+	}
+
 	status() {
 		return this.request({ action: 'status' });
+	}
+
+	// The supervisor atomically journals commit-stop before killing the frozen tree.
+	async hasStopReceipt(token: string): Promise<boolean> {
+		const result = await this.sandbox.readFileBounded?.(
+			`${this.bridgeDirectory}/lifecycle/stop.json`,
+			{ maxBytes: 64 * 1024, timeoutMs: 3000 },
+		);
+		if (!result?.success) return false;
+		try {
+			const receipt: unknown = JSON.parse(
+				result.encoding === 'base64' ? atob(result.content) : result.content,
+			);
+			return z
+				.object({
+					state: z.literal('stopped'),
+					token: z.literal(token),
+					processes: z.record(z.string(), z.unknown()),
+				})
+				.safeParse(receipt).success;
+		} catch {
+			return false;
+		}
+	}
+
+	async waitForResume(): Promise<void> {
+		await withDeadline(
+			async (signal) => {
+				for (let delay = 50; ; delay = Math.min(delay * 2, 500)) {
+					try {
+						const { state } = await this.status();
+						if (state === 'running') return;
+						if (state !== 'preparing' && state !== 'paused' && state !== 'resuming')
+							throw new RuntimeCaptureError('CAPTURE_UNAVAILABLE');
+					} catch (error) {
+						// Recovery can also report contention on a status request.
+						if (!RuntimeCaptureError.isBusy(error)) throw error;
+					}
+					await sleep(delay, signal);
+				}
+			},
+			{
+				timeoutMs: Millis.seconds(10),
+				timeoutError: () => new RuntimeCaptureError('CAPTURE_BUSY'),
+			},
+		);
 	}
 
 	async resume(checkpoint: RuntimeCheckpoint): Promise<void> {

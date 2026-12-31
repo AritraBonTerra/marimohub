@@ -1,3 +1,4 @@
+import { loseNextPutResponse } from '../../testing/loseNextPutResponse';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryBucket } from '../../testing/MemoryBucket';
 import { makeWorkspaceService } from '../../testing/workspaceFixtures';
@@ -22,6 +23,27 @@ function setup() {
 	return { bucket, service };
 }
 describe('resumable workspace uploads', () => {
+	it('stops listing as soon as an active upload blocks a move', async () => {
+		const bucket = new MemoryBucket();
+		const uploads = new ResumableUploads(bucket, 'uploads/');
+		await uploads.start(
+			{
+				path: 'file.bin',
+				size: 1,
+				content_type: 'application/octet-stream',
+				create_only: false,
+			},
+			actor,
+			100,
+		);
+		const list = bucket.list.bind(bucket);
+		const pages = vi
+			.spyOn(bucket, 'list')
+			.mockImplementation((options) => list({ ...options, limit: 1 }));
+		await expect(uploads.assertReadyForMove()).rejects.toThrow('Finish or cancel');
+		expect(pages).toHaveBeenCalledOnce();
+	});
+
 	it('does not carry stale upload reservations into the destination', async () => {
 		const bucket = new MemoryBucket();
 		const source = new ResumableUploads(bucket, 'source/uploads/');
@@ -235,6 +257,24 @@ function uploadStore() {
 }
 
 describe('upload failure recovery', () => {
+	it.each(['reservation', 'receipt'])(
+		'does not leave a blocked workspace after losing the upload %s response',
+		async (stage) => {
+			const { bucket, uploads, start } = uploadStore();
+			const lost = loseNextPutResponse(
+				bucket,
+				(key) => (key === 'uploads/index.json') === (stage === 'reservation'),
+			);
+			const upload = await start(100).catch((error: unknown) => {
+				expect(error).toBe(lost);
+			});
+			if (upload) await uploads.cancel(upload.id, actor);
+			await uploads.sweep();
+			await expect(uploads.assertReadyForMove()).resolves.toBeUndefined();
+			await expect(start(100)).resolves.toMatchObject({ size: 100 });
+		},
+	);
+
 	it('releases admission when creating the upload record fails', async () => {
 		const { bucket, start } = uploadStore();
 		const put = bucket.put.bind(bucket);
@@ -410,6 +450,24 @@ describe('upload failure recovery', () => {
 		await expect(uploads.cancel(first.id, other)).rejects.toThrow('another user');
 		await uploads.cancel(first.id, actor);
 		await expect(start(0)).resolves.toMatchObject({ size: 0 });
+	});
+
+	it('rejects a storage writer that skips the final mutation check', async () => {
+		const { bucket, uploads, start } = uploadStore();
+		const upload = await start();
+		await uploads.putPart(upload.id, 1, new Uint8Array([1]), actor);
+		Object.assign(bucket, {
+			async putStream(_key: string, chunks: AsyncIterable<Uint8Array>) {
+				await chunks[Symbol.asyncIterator]().next();
+			},
+		});
+		await expect(
+			uploads.complete(upload.id, actor, async (record) => async () => {
+				await uploads.publishToBucket(record, 'destination');
+				return {};
+			}),
+		).rejects.toThrow('incomplete file transfer');
+		expect((await uploads.get(upload.id, actor)).status).toBe('publishing');
 	});
 
 	it('aborts native assembly when a part fails and never completes it', async () => {

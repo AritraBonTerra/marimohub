@@ -1,3 +1,4 @@
+import { sha256Hex } from '@marimo-hub/core/sha256';
 import { utcTimestamp } from '@marimo-hub/core/string-formats';
 import { UploadPartBody, UploadResponseSchema } from '../uploads';
 import { createRoute, z } from '@hono/zod-openapi';
@@ -70,7 +71,7 @@ import { idempotentCreate } from '../idempotency';
 import { checkComputeProfile } from '../computeProfile';
 import { appendAudit } from '../log';
 import { objectContentDisposition } from '../contentDisposition';
-import { safeObjectContentType } from './objectBrowse';
+import { safeObjectContentType, streamDownload } from './objectBrowse';
 import {
 	assertPullSourceSupported,
 	pullSourceToHead,
@@ -1254,11 +1255,14 @@ app.get('/projects/:pid/notebooks/:nid/workspace/files', async (c) => {
 		const project = await loadVisibleProject(deps.services.projects, pid, user, deps);
 		await loadAuthorizedNotebookMeta(deps, project, nid, user, 'project.read');
 	}
-	const file = await deps.services.notebooks.workspace.read(pid, nid, path);
-	return new Response(new Uint8Array(file.bytes), {
+	const file = await deps.services.notebooks.workspace.download(pid, nid, path);
+	const head = c.req.method === 'HEAD';
+	if (head) await file.body.cancel();
+	return new Response(head ? null : streamDownload(file.body, c.req.raw.signal), {
 		headers: {
 			'cache-control': 'private, no-store',
 			'content-disposition': objectContentDisposition(file.item.name, false),
+			'content-length': String(file.size),
 			'content-type': safeObjectContentType(file.item.mimeType ?? '', false),
 			'x-content-type-options': 'nosniff',
 		},
@@ -1581,7 +1585,12 @@ app.openapi(getNotebook, async (c) => {
 		readme: detail.readme,
 		source: toPublicSource(detail.source),
 	};
-	c.header('ETag', etagFor(detail.meta.updated_at));
+	// A concurrent PATCH can expose the new metadata before its README is visible.
+	if (
+		!detail.meta.readme_sha256 ||
+		(detail.readme !== null && detail.meta.readme_sha256 === (await sha256Hex(detail.readme)))
+	)
+		c.header('ETag', etagFor(detail.meta.updated_at));
 	return c.json({ success: true, data }, 200);
 });
 
@@ -1810,10 +1819,8 @@ app.openapi(duplicateNotebook, async (c) => {
 // middleware still apply (it is mounted under `/api`). Read-only, like the other
 // notebook GETs, so gated only at `viewer` (visibility) like them.
 //
-// The whole workspace is read into memory and zipped synchronously (`zipSync`).
-// Workspaces are small (notebook + data files), so this is fine; `zipSync` is
-// preferred over the async `zip()` because the latter's Worker path is unreliable
-// in the bundled, no-`node_modules` server image.
+// listWorkspaceFiles bounds the input for zipSync. The async zip() Worker path
+// is unreliable in the bundled server image.
 app.get('/projects/:pid/notebooks/:nid/workspace.zip', async (c) => {
 	const deps = c.get('deps');
 	const { notebooks, projects } = deps.services;

@@ -33,7 +33,7 @@ export interface VersionPaths {
 	html: string;
 	/** Optional marimo session-state snapshot captured on teardown (`session.json`). */
 	session: string;
-	capture: (id: string) => { html: string; session: string };
+	capture: (id: string) => { html: string; session: string; page: string };
 }
 
 interface LocalWorkspacePaths {
@@ -72,6 +72,7 @@ export interface NotebookPaths extends LocalWorkspacePaths {
 	fsSnapshot: string;
 	/** Short-lived CAS claim serializing mutations of the workspace namespace. */
 	workspaceMutationClaim: string;
+	workspaceCaptureIndex: string;
 	/** A moved notebook selects its mutable workspace through its metadata. */
 	workspaceAt: (generation?: string) => LocalWorkspacePaths;
 	code: string;
@@ -211,6 +212,7 @@ function versionPaths(base: string, vid: VersionId): VersionPaths {
 		capture: (id) => ({
 			html: `${prefix}/captures/${id}/notebook.html`,
 			session: `${prefix}/captures/${id}/session.json`,
+			page: `${prefix}/captures/${id}/page.json`,
 		}),
 	};
 }
@@ -262,6 +264,7 @@ function notebookPaths(projectBase: string, nid: NotebookId): NotebookPaths {
 		integrationSyncToken: `${base}/integration_sync_token.json`,
 		fsSnapshot: `${base}/fs_snapshot.json`,
 		workspaceMutationClaim: `${base}/workspace_mutation_claim.json`,
+		workspaceCaptureIndex: `${base}/workspace_capture_index.json`,
 		...workspace,
 		workspaceAt,
 		code: workspace.workspaceFile('notebook.py'),

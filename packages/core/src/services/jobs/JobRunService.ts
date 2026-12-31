@@ -33,7 +33,7 @@ import {
 	ProjectRunIndexSchema,
 	parseStoredJobRun,
 	readStored,
-	readStoredJobRun,
+	readStoredJson,
 	StoredObjectError,
 } from '../../schema';
 import type {
@@ -59,10 +59,18 @@ import {
 	iterateBucketPages,
 	listAllKeys,
 	listAllPrefixes,
+	scanBucketRecords,
 } from '../catalog/storage';
-import { occurrenceKeyToInstant } from './cron';
+import { occurrenceKey, occurrenceKeyToInstant } from './cron';
 import { isTerminalRunStatus, nextRunStatus } from './runState';
 import type { RunEvent } from './runState';
+
+function assertRunKey(key: string, expected: string) {
+	if (key !== expected)
+		throw new StoredObjectError(key, 'schema_mismatch', {
+			issues: [{ path: 'run_id', code: 'storage_key_mismatch' }],
+		});
+}
 
 export interface EnqueueRunInput {
 	job: JobDefinition;
@@ -237,6 +245,16 @@ export class JobRunService {
 
 	private runPaths(run: Pick<JobRun, 'project_id' | 'notebook_id' | 'job_id' | 'run_id'>) {
 		return paths.project(run.project_id).notebook(run.notebook_id).job(run.job_id).run(run.run_id);
+	}
+
+	private parseRunRecord(raw: unknown, key: string): JobRun {
+		const run = parseStoredJobRun(raw, key);
+		assertRunKey(key, this.runPaths(run).record);
+		return run;
+	}
+
+	private async readRunRecord(body: { json(): Promise<unknown> }, key: string): Promise<JobRun> {
+		return this.parseRunRecord(await readStoredJson(body, key), key);
 	}
 
 	async lastJobOperation(
@@ -428,19 +446,11 @@ export class JobRunService {
 		if (!object) return;
 		let run: JobRun;
 		try {
-			run = await readStoredJobRun(object, key);
+			run = await this.readRunRecord(object, key);
 		} catch (error) {
 			if (!(error instanceof StoredObjectError)) throw error;
 			// A deterministic failure would otherwise wedge the one-time migration on this batch.
 			this.skipStoredObject('job.run.index.migrate', key, error);
-			return;
-		}
-		if (this.runPaths(run).record !== key) {
-			this.skipStoredObject(
-				'job.run.index.migrate',
-				key,
-				new Error('Run attribution does not match its storage key'),
-			);
 			return;
 		}
 		signal?.throwIfAborted();
@@ -492,7 +502,7 @@ export class JobRunService {
 						key,
 						new Error('Invalid project run locator'),
 					);
-				return this.readHistoryRun({ ...ref, project_id: pid }, { skipMismatch: true });
+				return this.readHistoryRun({ ...ref, project_id: pid });
 			},
 		);
 		return {
@@ -528,28 +538,15 @@ export class JobRunService {
 
 	private async readHistoryRun(
 		ref: Pick<JobRun, 'project_id' | 'notebook_id' | 'job_id' | 'run_id'>,
-		{ skipMismatch = false }: { skipMismatch?: boolean } = {},
 	): Promise<JobRun | null> {
 		const key = this.runPaths(ref).record;
 		const object = await this.bucket.get(key);
 		if (!object) return null;
-		let run: JobRun;
 		try {
-			run = await readStoredJobRun(object, key);
+			return await this.readRunRecord(object, key);
 		} catch (error) {
 			return this.skipStoredObject('job.run.list', key, error);
 		}
-		if (
-			run.project_id !== ref.project_id ||
-			run.notebook_id !== ref.notebook_id ||
-			run.job_id !== ref.job_id ||
-			run.run_id !== ref.run_id
-		) {
-			const error = new Error('Run attribution does not match its history locator');
-			if (!skipMismatch) throw error;
-			return this.skipStoredObject('job.run.list', key, error);
-		}
-		return run;
 	}
 
 	private async readHistoryPage(
@@ -586,7 +583,7 @@ export class JobRunService {
 		const key = paths.project(projectId).notebook(notebookId).job(jobId).run(runId).record;
 		const obj = await this.bucket.get(key);
 		if (!obj) throw new NotFoundError(`Run ${runId} not found`);
-		return readStoredJobRun(obj, key);
+		return this.readRunRecord(obj, key);
 	}
 
 	async runExists(
@@ -671,7 +668,7 @@ export class JobRunService {
 					const record = await this.bucket.get(recordKey);
 					if (!record) return;
 					try {
-						return await readStoredJobRun(record, recordKey);
+						return await this.readRunRecord(record, recordKey);
 					} catch (err) {
 						logOperationalError(
 							'stored_object_skipped',
@@ -746,7 +743,7 @@ export class JobRunService {
 		const result = await mutateObjectWithOutcome(
 			this.bucket,
 			key,
-			(raw) => parseStoredJobRun(raw, key),
+			(raw) => this.parseRunRecord(raw, key),
 			(current) => {
 				const value = update(current);
 				return value ? JobRunSchema.parse(value) : null;
@@ -894,32 +891,49 @@ export class JobRunService {
 			(await putIfAbsent(this.bucket, key, JSON.stringify(occurrence)))
 		)
 			return { claimed: true };
+		return { claimed: false, existing: await this.readOccurrence(key) };
+	}
+
+	private async readOccurrence(key: string): Promise<JobOccurrence | null> {
 		const existing = await this.bucket.get(key);
-		if (!existing) return { claimed: false, existing: null };
+		if (!existing) return null;
 		try {
-			return { claimed: false, existing: await readStored(JobOccurrenceSchema, existing, key) };
+			return await readStored(JobOccurrenceSchema, existing, key);
 		} catch (err) {
 			logOperationalError(
 				'corrupt_job_occurrence_ignored',
 				{ operation: 'job.occurrence.read', object: key },
 				err,
 			);
-			return { claimed: false, existing: null };
+			return null;
+		}
+	}
+
+	async *incompleteOccurrences(job: JobDefinition, from: number, before: number) {
+		const path = paths.project(job.project_id).notebook(job.notebook_id).job(job.id);
+		const prefix = path.occurrencesPrefix;
+		const startAfter = path.occurrence(occurrenceKey(from - 1));
+		for await (const page of iterateBucketPages(this.bucket, { prefix, startAfter })) {
+			for (const { key } of page.objects) {
+				const instant = occurrenceKeyToInstant(key.slice(prefix.length).replace(/\.json$/, ''));
+				if (instant === null || instant < from) continue;
+				if (instant >= before) return;
+				const claim = await this.readOccurrence(key);
+				if (claim && !(await this.runExists(job.project_id, job.notebook_id, job.id, claim.run_id)))
+					yield { instant, claim };
+			}
 		}
 	}
 
 	async listActiveSnapshot(projectId?: ProjectId): Promise<ActiveRunSnapshot> {
-		const keys = await listAllKeys(
-			this.bucket,
-			projectId ? paths.jobRunMarkersForProject(projectId) : paths.jobRunMarkersPrefix,
-		);
+		const prefix = projectId ? paths.jobRunMarkersForProject(projectId) : paths.jobRunMarkersPrefix;
 		let complete = true;
-		const active = await mapWithConcurrency(keys, BUCKET_SCAN_CONCURRENCY, async (key) => {
+		const entries = await scanBucketRecords(this.bucket, prefix, async ({ key }) => {
 			const markerObj = await this.bucket.get(key);
-			if (!markerObj) return;
+			if (!markerObj) return null;
 			let marker: JobRunMarker;
 			try {
-				marker = await readStored(JobRunMarkerSchema, markerObj, key);
+				marker = await this.readMarker(markerObj, key);
 			} catch (err) {
 				complete = false;
 				logOperationalError(
@@ -927,13 +941,13 @@ export class JobRunService {
 					{ operation: 'job.run.marker.read', object: key },
 					err,
 				);
-				return;
+				return null;
 			}
 			const recordKey = this.runPaths(marker).record;
 			const recordObj = await this.bucket.get(recordKey);
 			if (!recordObj) return { marker, run: null };
 			try {
-				return { marker, run: await readStoredJobRun(recordObj, recordKey) };
+				return { marker, run: await this.readRunRecord(recordObj, recordKey) };
 			} catch (err) {
 				complete = false;
 				logOperationalError(
@@ -944,7 +958,7 @@ export class JobRunService {
 				return { marker, run: null };
 			}
 		});
-		return { entries: active.filter((entry) => entry !== undefined), complete };
+		return { entries, complete };
 	}
 
 	async listActive(projectId?: ProjectId): Promise<ActiveRun[]> {
@@ -962,9 +976,9 @@ export class JobRunService {
 	async deleteMarker(run: Pick<JobRun, 'project_id' | 'run_id'>): Promise<void> {
 		const marker = await this.getMarker(run);
 		if (marker) {
-			const source = await this.bucket.get(this.runPaths(marker).record);
-			if (source)
-				await this.publishProjectRun(await readStoredJobRun(source, this.runPaths(marker).record));
+			const key = this.runPaths(marker).record;
+			const source = await this.bucket.get(key);
+			if (source) await this.publishProjectRun(await this.readRunRecord(source, key));
 		}
 		await this.bucket
 			.delete(paths.jobRunMarker(run.project_id, run.run_id))
@@ -983,7 +997,13 @@ export class JobRunService {
 	async getMarker(run: Pick<JobRun, 'project_id' | 'run_id'>): Promise<JobRunMarker | null> {
 		const key = paths.jobRunMarker(run.project_id, run.run_id);
 		const obj = await this.bucket.get(key);
-		return obj ? readStored(JobRunMarkerSchema, obj, key) : null;
+		return obj ? this.readMarker(obj, key) : null;
+	}
+
+	private async readMarker(obj: { json(): Promise<unknown> }, key: string): Promise<JobRunMarker> {
+		const marker = await readStored(JobRunMarkerSchema, obj, key);
+		assertRunKey(key, paths.jobRunMarker(marker.project_id, marker.run_id));
+		return marker;
 	}
 
 	/** Write-once captured outputs; returns the byte counts to stamp on the record. */
@@ -1219,7 +1239,7 @@ export class JobRunService {
 						await this.bucket.delete(item.key);
 						continue;
 					}
-					const run = await readStoredJobRun(object, key);
+					const run = await this.readRunRecord(object, key);
 					if (await this.pruneRun(run, cutoff, jobPaths, item.key)) pruned++;
 				} catch (error) {
 					if (error instanceof Error && error.name === 'AbortError') throw error;

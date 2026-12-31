@@ -12,11 +12,7 @@ import {
 	CWSandboxConfigurationError,
 	CWSandboxValidationError,
 } from '@coreweave/cwsandbox';
-import {
-	encodeFileWriteBatch,
-	NOT_A_DIRECTORY_EXIT_CODE,
-	NOT_A_DIRECTORY_MARKER,
-} from '@marimo-hub/compute-commons';
+import { encodeFileWriteBatch } from '@marimo-hub/compute-commons';
 import type { SandboxId } from '@marimo-hub/core/ids';
 import { NotFoundError } from '@marimo-hub/core/errors';
 import { withDeadline } from '@marimo-hub/core/async';
@@ -24,13 +20,12 @@ import type { SandboxProvider } from '@marimo-hub/core/ports/sandbox';
 import {
 	computeContract,
 	CONTRACT_LAUNCH_READY_COMMAND,
-	isContractNonDirectoryFindCommand,
 } from '@marimo-hub/core/testing/compute-contract';
 import { listFilesFailure } from '@marimo-hub/core/ports/sandbox';
 import { expectExecResult, expectFileResult } from '@marimo-hub/core/testing/result-assertions';
 import { coreWeaveProfileResources, CoreWeaveCompute } from './index';
 import type { CoreWeaveClient, CoreWeaveConfig, CoreWeaveSandbox } from './index';
-import { contractLaunchProcess, fakeProcess, makeWorld, procResult } from './testWorld';
+import { contractProcess, fakeProcess, makeWorld, procResult } from './testWorld';
 import { instrumentCoreWeaveClient } from './tracing';
 
 /**
@@ -2005,6 +2000,33 @@ describe('CoreWeaveCompute', () => {
 			expect(recreated.runCalls.at(-1)![2]).toContain(`. '${newPath}'`);
 		});
 
+		it('does not infer absence from a partial tag lookup', async () => {
+			const world = makeWorld();
+			vi.spyOn(world.client, 'list').mockResolvedValue({ sandboxes: [], nextPageToken: 'next' });
+			const attached = makeCompute(world).connectExisting(SANDBOX_ID);
+			await expect(attached.isAbsent!()).rejects.toThrow('Incomplete');
+			await expect(attached.ready!()).rejects.toThrow('Incomplete');
+			expect(world.created).toHaveLength(0);
+		});
+
+		it('verifies provider absence without creating a replacement', async () => {
+			const world = makeWorld();
+			const compute = makeCompute(world);
+			const instance = compute.create(SANDBOX_ID);
+			await instance.ready!();
+			const attached = compute.connectExisting(SANDBOX_ID, {
+				reconnectReference: instance.reconnectReference,
+			});
+			expect(await attached.isAbsent!()).toBe(false);
+			await instance.destroy();
+			vi.spyOn(world.client, 'fromId')
+				.mockRejectedValueOnce(new Error('transport failed'))
+				.mockRejectedValueOnce(new CWSandboxNotFoundError('gone'));
+			await expect(attached.isAbsent!()).rejects.toThrow('transport failed');
+			expect(await attached.isAbsent!()).toBe(true);
+			expect(world.created).toHaveLength(1);
+		});
+
 		it('deletes the cached sandbox handle', async () => {
 			const world = makeWorld();
 			const inst = makeCompute(world).create(SANDBOX_ID);
@@ -2290,9 +2312,18 @@ describe('CoreWeaveCompute', () => {
 
 	describe('listFiles()', () => {
 		const findOutput = (lines: string[]) => `${lines.join('\0')}\0`;
-		const onlyFind = (stdout: string, exitCode = 0) => ({
-			runImpl: async (cmd: readonly string[]) =>
-				cmd.join(' ').includes('find') ? procResult({ stdout, exitCode }) : procResult(),
+		const onlyFind = (stdout: string, exitCode = 0, complete = true) => ({
+			startImpl: async () => ({
+				...fakeProcess({ exitCode }),
+				stdout: (async function* () {
+					yield stdout + (complete ? '\0LIST_COMPLETE' : '');
+				})(),
+			}),
+		});
+		it('rejects a listing cut off between records even on exit zero', async () => {
+			const world = makeWorld(onlyFind(findOutput(['f\t5\t/workspace/a']), 0, false));
+			const res = await makeCompute(world).create(SANDBOX_ID).listFiles('/workspace');
+			expect(res).toEqual(listFilesFailure('LIST_FAILED'));
 		});
 
 		it('parses find output into FileInfo, mapping types and filtering hidden files', async () => {
@@ -2573,17 +2604,9 @@ computeContract(
 					if (command.at(-1)?.includes('mh-contract-fail')) {
 						return procResult({ exitCode: 1, failed: true, ok: false, stderr: 'failed' });
 					}
-					if (isContractNonDirectoryFindCommand(command.at(-1))) {
-						return procResult({
-							exitCode: NOT_A_DIRECTORY_EXIT_CODE,
-							failed: true,
-							ok: false,
-							stderr: NOT_A_DIRECTORY_MARKER,
-						});
-					}
 					return procResult();
 				},
-				startImpl: async (command) => contractLaunchProcess(command) ?? fakeProcess(),
+				startImpl: async (command) => contractProcess(command) ?? fakeProcess(),
 			}),
 			{ ...baseConfig, extraPorts: [8443] },
 		),
@@ -2738,6 +2761,25 @@ describe('CoreWeave warm sandbox reconnect', () => {
 		expect(world.created).toHaveLength(1);
 	});
 
+	it('shares a reconnect between concurrent commands and retries a failed lookup', async () => {
+		const world = makeWorld();
+		const source = makeCompute(world).create(SANDBOX_ID, { reuse: false });
+		await source.ready!();
+		const sandbox = makeCompute(world).connectExisting(SANDBOX_ID, {
+			reconnectReference: source.reconnectReference,
+		});
+		const get = vi.spyOn(world.client, 'fromId').mockRejectedValueOnce(new Error('unavailable'));
+		const pair = () => Promise.allSettled([sandbox.exec('first'), sandbox.exec('second')]);
+		expect(await pair()).toMatchObject([{ status: 'rejected' }, { status: 'rejected' }]);
+		expect(get).toHaveBeenCalledOnce();
+		expect(await pair()).toMatchObject([
+			{ status: 'fulfilled', value: { success: true } },
+			{ status: 'fulfilled', value: { success: true } },
+		]);
+		expect(get).toHaveBeenCalledTimes(2);
+		expect(world.created).toHaveLength(1);
+	});
+
 	it('reports direct Get time separately from creation and discovery', async () => {
 		vi.useFakeTimers();
 		try {
@@ -2850,7 +2892,12 @@ describe('CoreWeave warm sandbox reconnect', () => {
 				compute(world)
 					.connectExisting(SANDBOX_ID, { reconnectReference: source.reconnectReference })
 					.exec('true'),
-			).rejects.toBeInstanceOf(NotFoundError);
+			).rejects.toThrow('identity mismatch');
+			await expect(
+				compute(world).connectExisting(SANDBOX_ID, {
+					reconnectReference: source.reconnectReference,
+				}).isAbsent!(),
+			).rejects.toThrow('Cannot verify');
 			expect(world.registry.get('cw-1')!.fake.runCalls).toEqual([]);
 			expect(world.listCalls).toEqual([]);
 		},
@@ -3032,11 +3079,76 @@ describe('CoreWeave warm sandbox reconnect', () => {
 });
 
 describe('bounded file transport', () => {
+	it.each([
+		['start', 'command_start'],
+		['write', 'stdin_timeout'],
+		['close', 'stdin'],
+	] as const)('redacts direct upload failures during %s', async (stage, reason) => {
+		const world = makeWorld();
+		const create = world.client.create.bind(world.client);
+		const start = vi.fn(async (_command: readonly string[]) => {
+			if (stage === 'start') throw new Error('private-token');
+			return {
+				...fakeProcess({ exitCode: 0 }),
+				stdin: {
+					async write() {
+						if (stage === 'write') throw new CWSandboxTimeoutError('private-token');
+					},
+					async close() {
+						throw new Error('private-token');
+					},
+				},
+			};
+		});
+		world.client.create = async (options) => {
+			const sandbox = await create(options);
+			return { ...sandbox, commands: { ...sandbox.commands, start } };
+		};
+		const instance = makeCompute(world).create(SANDBOX_ID, { reuse: false });
+		const upload = instance.directFiles!.upload('/workspace/file', 3, 'v', {
+			url: 'https://example.invalid/?private-token',
+			headers: {},
+		});
+		await expect(upload).rejects.toMatchObject({
+			reason,
+			message: 'Sandbox object transfer failed',
+		});
+		expect(start.mock.calls[0][0].join(' ')).not.toContain('private-token');
+	});
+
+	it('still closes stdin for commands explicitly consuming empty input', async () => {
+		const inputImpl = vi.fn(async () => {});
+		const instance = makeCompute(makeWorld({ inputImpl })).create(SANDBOX_ID);
+		const empty = new Uint8Array();
+		await instance.execInput!('cat', empty);
+		expect(inputImpl).toHaveBeenCalledWith(expect.anything(), empty);
+	});
+
+	it('accepts a complete fingerprint even if a command exits before stdin is ready', async () => {
+		const sha256 = 'ab'.repeat(32);
+		const world = makeWorld({
+			inputImpl: async () => {
+				throw new Error('Streaming command exited before stdin was ready');
+			},
+			startImpl: async () => ({
+				...fakeProcess({ exitCode: 0 }),
+				stdout: (async function* () {
+					yield `1:2:3:4:5 ${sha256}`;
+				})(),
+			}),
+		});
+		const instance = makeCompute(world).create(SANDBOX_ID);
+		await expect(instance.directFiles!.fingerprint('/workspace/file', 3)).resolves.toEqual({
+			version: '1:2:3:4:5',
+			sha256,
+		});
+	});
+
 	it('reads checkpoint artifacts with one remote process and preserves missing file results', async () => {
 		const startImpl = vi.fn(async () => ({
 			...fakeProcess({ exitCode: 0 }),
 			stdout: (async function* () {
-				yield '[{"content":"YQ=="},{"reason":"not_found"}]';
+				yield '[{"index":0,"content":"YQ=="},{"index":1,"reason":"not_found"}]';
 			})(),
 		}));
 		const instance = makeCompute(makeWorld({ startImpl })).create(SANDBOX_ID);
@@ -3291,7 +3403,7 @@ it('shares ingress failure between concurrent callers and retries the next expos
 
 it('counts environment and launch streams once on a cold start and drains a warm claim', async () => {
 	const world = makeWorld({
-		startImpl: async (command) => contractLaunchProcess(command) ?? fakeProcess(),
+		startImpl: async (command) => contractProcess(command) ?? fakeProcess(),
 	});
 	const compute = makeCompute(world);
 	const instance = compute.create(SANDBOX_ID, { reuse: false });
@@ -3823,3 +3935,23 @@ it('waits for the successful sibling before falling back only the missing receiv
 	await writing;
 	expect(fake.batchWrites.flat()).toEqual(files.slice(0, 128));
 });
+
+it.each([undefined, 'template'])(
+	'passes trusted annotations and separate burst limits through create (%s)',
+	async (templateId) => {
+		const world = makeWorld();
+		const compute = makeCompute(world, { ...baseConfig, templateId, profileLimitMultiplier: 5 });
+		await compute.create(SANDBOX_ID, {
+			annotations: { 'example.org/allocation': 'a' },
+			resources: { cpu: 1.5, memoryBytes: 2 * 1024 ** 3, gpu: 'ANY' },
+		}).ready!();
+		const request = templateId ? world.createdFromTemplate[0].options : world.created[0];
+		expect(request.annotations).toEqual({ 'example.org/allocation': 'a' });
+		expect(request.resources).toEqual({
+			requests: { cpu: '1.5', memory: '2048Mi' },
+			limits: { cpu: '7.5', memory: '10240Mi' },
+			gpu: { count: 1 },
+		});
+		expect(request.tags).toEqual(['marimohub', ID_TAG]);
+	},
+);
