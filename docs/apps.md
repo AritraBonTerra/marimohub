@@ -125,7 +125,8 @@ App users cannot open snapshots because their role does not grant access to save
 ## Authenticated app links
 
 From a notebook, open **Share notebook → App links** to create or copy a URL
-such as `/app/sales`. Project managers and admins can create and remove links.
+such as `/app/sales`. **App links** in a notebook's menu on the project page opens the
+same dialog without starting a session. Project managers and admins can create and remove links.
 Each name is unique across the hub and contains 1–63 characters, including `/` separators.
 Names can have segments, such as `team/sales`. Each segment contains lowercase letters,
 digits, or hyphens, and starts and ends with a letter or digit.
@@ -182,7 +183,8 @@ is missing or unreadable, its public links return 404.
 
 The App links dialog shows the published version's save time, its Git commit
 for synced notebooks, and its file count. When the notebook has a newer version,
-**Publish latest** opens the same review. All public links of a notebook share
+**Publish latest** opens the same review. When replacing a publication, the review
+marks new and changed files and lists files that will no longer be published. All public links of a notebook share
 one publication. Publishing again replaces it and stops the notebook's public
 sandboxes, so current visitors are disconnected and reopen the app to get the
 new version. Making the last link private keeps the publication.

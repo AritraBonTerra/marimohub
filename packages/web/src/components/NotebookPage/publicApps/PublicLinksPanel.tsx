@@ -20,6 +20,7 @@ type PendingToggle = {
 	registration_id: string;
 	grant: string | null;
 };
+type PendingRemoval = { slug: string; registration_id: string };
 type Links = ReturnType<typeof useDeepLinksQuery>;
 type Link = NonNullable<Links['data']>[number];
 export function usePublicLinks(
@@ -52,6 +53,7 @@ export function usePublicLinks(
 	const publication = publicationQuery.isSuccess ? publicationQuery.data : undefined;
 	const currentVersionId = notebookQuery.data?.source.current_version_id;
 	const [pendingToggle, setPendingToggle] = useState<PendingToggle | null>(null);
+	const [pendingRemoval, setPendingRemoval] = useState<PendingRemoval | null>(null);
 	/** Open while reviewing; `enable` is the link to make public once published. */
 	const [review, setReview] = useState<{ enable?: PendingToggle } | null>(null);
 	const retryAccessChange = async () => {
@@ -93,6 +95,8 @@ export function usePublicLinks(
 		updateAccess,
 		pendingToggle,
 		setPendingToggle,
+		pendingRemoval,
+		setPendingRemoval,
 		review,
 		setReview,
 		retryAccessChange,
@@ -171,16 +175,25 @@ export function AccessToggle({
 	);
 }
 
+/** On its own line, so a long URL breaks at its separators before breaking inside a word. */
+function LinkUrl({ url }: { url: string }) {
+	return <strong className="mb-2 block text-foreground">{url}</strong>;
+}
+
 export function PublicLinksPanel({
 	state,
 	pending,
 	currentLinks,
 	urlFor,
+	removing,
+	onRemove,
 }: {
 	state: State;
 	pending: boolean;
 	currentLinks: Links['data'];
 	urlFor: (slug: string) => string;
+	removing: boolean;
+	onRemove: (link: PendingRemoval) => void;
 }) {
 	const {
 		projectId,
@@ -199,10 +212,13 @@ export function PublicLinksPanel({
 		updateAccess,
 		pendingToggle,
 		setPendingToggle,
+		pendingRemoval,
+		setPendingRemoval,
 		review,
 		setReview,
 		retryAccessChange,
 	} = state;
+	const anyPublic = currentLinks?.some((link) => link.access?.mode === 'public');
 	return (
 		<>
 			{publication !== undefined && !hasSecurityLabels && (
@@ -210,9 +226,13 @@ export function PublicLinksPanel({
 					{publication ? (
 						<>
 							<p>
-								Public links serve the version saved {formatAbsolute(publication.version_saved_at)}
+								{anyPublic === false
+									? 'Published version saved'
+									: 'Public links serve the version saved'}{' '}
+								{formatAbsolute(publication.version_saved_at)}
 								{publication.commit && <> at commit {publication.commit.slice(0, 7)}</>}, with{' '}
 								{publication.files.length} {publication.files.length === 1 ? 'file' : 'files'}.
+								{anyPublic === false && ' No link is public right now.'}
 							</p>
 							{/* Workspace files can change without a new notebook version, so review stays available. */}
 							<div className="flex flex-wrap items-center gap-2">
@@ -240,7 +260,7 @@ export function PublicLinksPanel({
 								)}
 							</div>
 						</>
-					) : currentLinks?.some((link) => link.access?.mode === 'public') ? (
+					) : anyPublic ? (
 						<div className="flex flex-wrap items-center gap-2">
 							<span className="text-muted-foreground">
 								Public links stay unavailable until you publish a reviewed version.
@@ -311,10 +331,12 @@ export function PublicLinksPanel({
 				isPending={updateAccess.isPending}
 				description={
 					<>
-						Anyone with <strong>{pendingToggle ? urlFor(pendingToggle.slug) : ''}</strong> will be
-						able to open and interact with this app without signing in. Source code, edit mode,
-						cloud WIF credentials, org integrations, and the rest of marimohub stay inaccessible.
-						Visitors of this notebook’s other public links must reopen the app.
+						{pendingToggle && <LinkUrl url={urlFor(pendingToggle.slug)} />}
+						Anyone with this address will be able to open and interact with this app without signing
+						in. Source code, edit mode, cloud WIF credentials, org integrations, and the rest of
+						marimohub stay inaccessible.
+						{anyPublic !== false &&
+							' Visitors of this notebook’s other public links must reopen the app.'}
 					</>
 				}
 				onConfirm={() => {
@@ -346,7 +368,7 @@ export function PublicLinksPanel({
 				<PublishReviewDialog
 					projectId={projectId}
 					notebookId={notebookId}
-					republishing={Boolean(publication)}
+					disconnectsVisitors={Boolean(publication) && anyPublic !== false}
 					integrationsOptIn={allowIntegrationsOptIn}
 					onClose={() => setReview(null)}
 					onPublished={() => {
@@ -384,6 +406,25 @@ export function PublicLinksPanel({
 					);
 				}}
 			/>
+			{pendingRemoval && (
+				<ConfirmDialog
+					isOpen
+					onClose={() => setPendingRemoval(null)}
+					title="Remove public link?"
+					confirmLabel="Remove link"
+					pendingLabel="Removing…"
+					isPending={removing}
+					description={
+						<>
+							<LinkUrl url={urlFor(pendingRemoval.slug)} />
+							This address stops working right away, and visitors of all this notebook’s public
+							links are disconnected. The name becomes available to others, so the old address may
+							later open a different app.
+						</>
+					}
+					onConfirm={() => onRemove(pendingRemoval)}
+				/>
+			)}
 		</>
 	);
 }

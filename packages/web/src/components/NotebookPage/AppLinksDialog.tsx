@@ -1,5 +1,6 @@
 import { Protect } from '@/components/ui/Protect';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { Copy, Pencil, Trash2 } from 'lucide-react';
 import { useDeepLinksQuery, useRegisterDeepLink, useReleaseDeepLink } from '@/api/deepLinks';
 import {
@@ -9,6 +10,7 @@ import {
 	usePublicLinks,
 } from './publicApps/PublicLinksPanel';
 import { RenameLinkRow, useRenameLink, SLUG_HELP } from './publicApps/RenameLinkRow';
+import { slugProblem } from './publicApps/slugProblem';
 import { ChangeError } from './publicApps/ChangeError';
 import { DeepLinkSlugSchema } from '@marimo-hub/core/deep-link-slug';
 import { toast } from 'sonner';
@@ -48,6 +50,7 @@ export function AppLinksDialog({
 	const renameState = useRenameLink(projectId, notebookId, links);
 	const { rename, setRenaming } = renameState;
 	const { copy } = useCopyToClipboard();
+	const list = useRef<HTMLUListElement>(null);
 	const [slug, setSlug] = useState('');
 	const canonicalSlug = slug.trim().toLowerCase();
 	const valid = DeepLinkSlugSchema.safeParse(canonicalSlug).success;
@@ -56,8 +59,8 @@ export function AppLinksDialog({
 		release.reset();
 		rename.reset();
 	};
-	const removeLink = (link: { slug: string; registration_id: string }) =>
-		release.mutate(link, { onSuccess: () => toast.success('App link removed') });
+	const removeLink = (link: { slug: string; registration_id: string }, onSettled?: () => void) =>
+		release.mutate(link, { onSuccess: () => toast.success('App link removed'), onSettled });
 	const pending =
 		register.isPending || release.isPending || rename.isPending || updateAccess.isPending;
 
@@ -83,7 +86,12 @@ export function AppLinksDialog({
 				{currentLinks?.length === 0 && (
 					<p className="text-sm text-muted-foreground">No app links yet.</p>
 				)}
-				<ul className="flex flex-col gap-2">
+				<ul
+					ref={list}
+					tabIndex={-1}
+					aria-label="App links"
+					className="flex flex-col gap-2 outline-none"
+				>
 					{currentLinks?.map((link) => (
 						<li
 							key={link.registration_id}
@@ -92,7 +100,7 @@ export function AppLinksDialog({
 							<div className="min-w-0 flex-1">
 								<a
 									href={pathFor(link.slug)}
-									className="block break-all text-sm text-primary underline"
+									className="block wrap-anywhere text-sm text-primary underline"
 								>
 									{urlFor(link.slug)}
 								</a>
@@ -138,7 +146,8 @@ export function AppLinksDialog({
 									isDisabled={pending}
 									onPress={() => {
 										resetChanges();
-										removeLink(link);
+										if (link.access?.mode === 'public') access.setPendingRemoval(link);
+										else removeLink(link);
 									}}
 								>
 									<Trash2 className="size-4" />
@@ -153,6 +162,14 @@ export function AppLinksDialog({
 					pending={pending}
 					currentLinks={currentLinks}
 					urlFor={urlFor}
+					removing={release.isPending}
+					onRemove={(link) =>
+						removeLink(link, () => {
+							// The confirm would hand focus back to the removed link's button.
+							flushSync(() => access.setPendingRemoval(null));
+							list.current?.focus();
+						})
+					}
 				/>
 				{release.isError && (
 					<ChangeError error={release.error} onRetry={() => removeLink(release.variables)} />
@@ -184,12 +201,12 @@ export function AppLinksDialog({
 								register.reset();
 							}}
 							placeholder="team/overview"
-							maxLength={63}
+							error={slugProblem(canonicalSlug)}
 							isDisabled={pending}
 						/>
 						<p className="text-xs text-muted-foreground">{SLUG_HELP}</p>
 						{valid && (
-							<p className="break-all text-xs text-muted-foreground">{urlFor(canonicalSlug)}</p>
+							<p className="wrap-anywhere text-xs text-muted-foreground">{urlFor(canonicalSlug)}</p>
 						)}
 						{register.isError && (
 							<p role="alert" className="text-sm text-destructive">

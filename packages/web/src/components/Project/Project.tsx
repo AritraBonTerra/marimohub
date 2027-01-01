@@ -31,6 +31,7 @@ import {
 	FolderSearch,
 	GitBranch,
 	History,
+	Link,
 	MoreHorizontal,
 	Pencil,
 	Play,
@@ -82,6 +83,7 @@ import {
 	useUsersQuery,
 	useCapabilitiesQuery,
 } from '@/api/hooks';
+import { LazyAppLinksDialog } from '@/components/NotebookPage/publicApps/LazyAppLinksDialog';
 import { AppSessionIndicator } from './AppSessionIndicator';
 import { NotebookCollection } from './NotebookCollection';
 import { EditNotebookTagsDialog } from '@/components/Notebook/EditNotebookTagsDialog';
@@ -178,6 +180,7 @@ function useProjectContent() {
 	const [uploadedCode, setUploadedCode] = useState<string | null>(null);
 	const [uploadedFileName, setUploadedFileName] = useState<string | null>(null);
 	const deleteModal = useDialogTarget<NotebookEntry>();
+	const appLinksModal = useDialogTarget<NotebookEntry>();
 	const tagsModal = useDialogTarget<NotebookEntry>();
 	const renameModal = useDialogTarget<NotebookEntry>();
 	const moveModal = useDialogTarget<NotebookEntry>();
@@ -516,6 +519,7 @@ function useProjectContent() {
 			void navigate(`/projects/${pid}/notebooks/${nb.id}/previews`, { state: { title: nb.title } });
 		else if (key === 'jobs')
 			void navigate(`/projects/${pid}/notebooks/${nb.id}/jobs`, { state: { title: nb.title } });
+		else if (key === 'app-links') appLinksModal.open(nb);
 		else if (key === 'browse-files') workspaceBrowser.open(nb);
 		else if (key === 'sync-settings') syncSettings.open({ notebookId: nb.id, title: nb.title });
 		else if (key === 'download-file') handleDownloadFile(nb);
@@ -565,6 +569,7 @@ function useProjectContent() {
 				},
 			],
 			[
+				{ id: 'app-links', label: 'App links', icon: Link },
 				{ id: 'browse-files', label: 'Browse files', icon: FolderSearch },
 				{
 					id: 'change-image',
@@ -1077,6 +1082,16 @@ function useProjectContent() {
 					{() => <TagsField namespaces />}
 				</editProjectForm.AppField>
 			</FormDialog>
+
+			{appLinksModal.target && (
+				<LazyAppLinksDialog
+					isOpen
+					onClose={appLinksModal.close}
+					projectId={pid!}
+					notebookId={appLinksModal.target.id}
+					canManage={canManage}
+				/>
+			)}
 
 			{workspaceBrowser.isOpen && workspaceBrowser.target ? (
 				<Suspense fallback={null}>

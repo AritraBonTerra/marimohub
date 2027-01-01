@@ -25,6 +25,32 @@ export function ReviewStatus({ error, retry }: { error: Error | null; retry: () 
 	);
 }
 
+/** Shown apart from the section below, which can start out of view. */
+export function BlockedIntegrationsWarning({
+	review,
+	integrationsOptIn,
+}: {
+	review: NonNullable<Preview['data']>;
+	integrationsOptIn: boolean;
+}) {
+	const approved = review.publication?.approved_integrations ?? [];
+	const changed = approved.filter(
+		(entry) =>
+			!review.integrations.some((live) => live.id === entry.id && live.revision === entry.revision),
+	);
+	if (!review.integrations_blocked && changed.length === 0) return null;
+	return (
+		<Callout variant="warning">
+			Public links that need these integrations are blocked.
+			{!integrationsOptIn && approved.length > 0
+				? ' Project integrations are disabled on this deployment.'
+				: changed.length > 0
+					? ` Changed or removed: ${changed.map((entry) => entry.name).join(', ')}. Review the current revisions before publishing.`
+					: ' Review the integrations before publishing.'}
+		</Callout>
+	);
+}
+
 export function IntegrationsReviewSection({
 	review,
 	integrationsOptIn,
@@ -39,23 +65,9 @@ export function IntegrationsReviewSection({
 	setSelectedIds: (ids: Set<string> | null) => void;
 }) {
 	const approved = review.publication?.approved_integrations ?? [];
-	const changed = approved.filter(
-		(entry) =>
-			!review.integrations.some((live) => live.id === entry.id && live.revision === entry.revision),
-	);
 	const gateClosed = !integrationsOptIn && approved.length > 0;
 	return (
 		<>
-			{(review.integrations_blocked || changed.length > 0) && (
-				<Callout variant="warning">
-					Public links that need these integrations are blocked.
-					{gateClosed
-						? ' Project integrations are disabled on this deployment.'
-						: changed.length > 0
-							? ` Changed or removed: ${changed.map((entry) => entry.name).join(', ')}. Review the current revisions before publishing.`
-							: ' Review the integrations before publishing.'}
-				</Callout>
-			)}
 			{gateClosed && (
 				<label className="flex gap-2 text-sm">
 					<input
