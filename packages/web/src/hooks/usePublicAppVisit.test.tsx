@@ -6,16 +6,21 @@ const SLUG = 'team/sales';
 const HEARTBEAT_MS = 30_000;
 const SANDBOX_URL = 'https://sb-1.sandbox.example.net/';
 
-type Reply = { status: number; data?: object; retryAfter?: number } | 'offline';
+type Reply = { status: number; data?: object; retryAfter?: number } | 'offline' | 'pending';
 type Call = 'start' | 'poll' | 'heartbeat' | 'leave' | 'resolve';
 
-const visit = (status: 'starting' | 'running' | 'ended', token = 'v1.first'): Reply => ({
+const visit = (
+	status: 'starting' | 'running' | 'ended',
+	token = 'v1.first',
+	secondsRemaining?: number,
+): Reply => ({
 	status: 200,
 	data: {
 		slug: SLUG,
 		status,
 		sandbox_url: status === 'running' ? SANDBOX_URL : null,
 		visit_token: token,
+		session_seconds_remaining: secondsRemaining,
 		heartbeat_interval_seconds: HEARTBEAT_MS / 1000,
 		startup_timeout_seconds: 60,
 	},
@@ -42,6 +47,7 @@ function stubApi(script: Partial<Record<Call, Reply[]>>) {
 			calls.push({ call, token: new Headers(init?.headers).get('X-MH-Visit-Token') });
 			const replies = script[call] ?? [];
 			const reply = replies.length > 1 ? replies.shift()! : (replies[0] ?? visit('running'));
+			if (reply === 'pending') return new Promise<Response>(() => {});
 			if (reply === 'offline') throw new TypeError('Failed to fetch');
 			return Response.json(
 				reply.status === 200
@@ -100,13 +106,13 @@ describe('usePublicAppVisit', () => {
 		expect(result.current.sandboxUrl).toBe(SANDBOX_URL);
 	});
 	it('stops after three busy starts', async () => {
-		const calls = stubApi({ start: [{ status: 503 }] });
+		const calls = stubApi({ start: [{ status: 429 }] });
 		const { result } = await openApp();
 		await advance(5_999);
 		expect(calls).toHaveLength(2);
 		await advance(60_000);
 		expect(calls).toHaveLength(3);
-		expect(result.current.error?.code).toBe('ERROR');
+		expect(result.current).toMatchObject({ isBusy: false, error: { code: 'ERROR' } });
 	});
 	it('does not retry a missing link', async () => {
 		const calls = stubApi({ start: [NOT_FOUND], resolve: [NOT_FOUND] });
@@ -159,14 +165,93 @@ describe('usePublicAppVisit', () => {
 		expect(result.current.ended).toBe('ended');
 	});
 
-	it.each([
-		{ resolve: PUBLIC, ended: 'ended' },
-		{ resolve: NOT_FOUND, ended: 'revoked' },
-	])('resolves the slug when a startup poll returns 404: $ended', async ({ resolve, ended }) => {
-		stubApi({ start: [visit('starting')], poll: [NOT_FOUND], resolve: [resolve] });
+	it('reports a link withdrawn during startup', async () => {
+		stubApi({ start: [visit('starting')], poll: [NOT_FOUND], resolve: [NOT_FOUND] });
 		const { result } = await openApp();
-		expect(result.current).toMatchObject({ ended, isProvisioning: false, sandboxUrl: null });
+		expect(result.current).toMatchObject({
+			ended: 'revoked',
+			isProvisioning: false,
+			sandboxUrl: null,
+		});
 	});
+
+	it.each([
+		{ name: 'is lost', poll: NOT_FOUND },
+		{ name: 'stops', poll: visit('ended') },
+	])('reports a failed start when the session $name before opening', async ({ poll }) => {
+		stubApi({ start: [visit('starting')], poll: [poll], resolve: [PUBLIC] });
+		const { result } = await openApp();
+		expect(result.current).toMatchObject({
+			ended: null,
+			isProvisioning: false,
+			error: { code: 'START_FAILED', message: 'This app couldn’t start. Try again.' },
+		});
+	});
+
+	it('reports a start that outlasts the startup timeout', async () => {
+		stubApi({ start: [visit('starting')], poll: [visit('starting')] });
+		const { result } = await openApp();
+		await advance(61_000);
+		expect(result.current).toMatchObject({
+			ended: null,
+			error: { message: 'This app is taking too long to start. Try again.' },
+		});
+	});
+
+	it.each([
+		{ status: 429, isBusy: true },
+		{ status: 503, isBusy: false },
+	])('says the app is busy only while waiting out a 429: $status', async ({ status, isBusy }) => {
+		stubApi({
+			start: [{ status, retryAfter: 5 }, visit('starting')],
+			poll: [{ status, retryAfter: 5 }, visit('running')],
+		});
+		const { result } = await openApp();
+		expect(result.current).toMatchObject({ isBusy, isProvisioning: true });
+		await advance(5_000);
+		expect(result.current).toMatchObject({ isBusy, isProvisioning: true });
+		await advance(5_000);
+		expect(result.current).toMatchObject({ isBusy: false, sandboxUrl: SANDBOX_URL });
+	});
+
+	it.each([
+		{ request: 'start', script: { start: [{ status: 429, retryAfter: 5 }, 'pending'] } },
+		{
+			request: 'poll',
+			script: { start: [visit('starting')], poll: [{ status: 429, retryAfter: 5 }, 'pending'] },
+		},
+	] satisfies { request: string; script: Parameters<typeof stubApi>[0] }[])(
+		'stops saying busy once the $request retry is under way',
+		async ({ script }) => {
+			stubApi(script);
+			const { result } = await openApp();
+			await advance(4_999);
+			expect(result.current.isBusy).toBe(true);
+			await advance(1);
+			expect(result.current).toMatchObject({ isBusy: false, isProvisioning: true });
+		},
+	);
+
+	it.each([
+		{ secondsRemaining: 30, ended: 'expired' },
+		{ secondsRemaining: 600, ended: 'ended' },
+	])(
+		'blames the time limit only once it is reached: $ended',
+		async ({ secondsRemaining, ended }) => {
+			stubApi({
+				start: [visit('running', 'v1.first', secondsRemaining)],
+				heartbeat: [visit('running', 'v1.next', secondsRemaining - 5), NOT_FOUND],
+				resolve: [PUBLIC],
+			});
+			const { result } = await openApp();
+			const endsAt = result.current.endsAt;
+			expect(endsAt).toBe(Date.now() + secondsRemaining * 1000);
+			await advance(5_000);
+			expect(result.current.endsAt).toBe(endsAt);
+			await advance(HEARTBEAT_MS);
+			expect(result.current).toMatchObject({ ended, sandboxUrl: null });
+		},
+	);
 
 	it('offers a retry when a startup 404 cannot be explained', async () => {
 		stubApi({ start: [visit('starting')], poll: [NOT_FOUND], resolve: [{ status: 503 }] });

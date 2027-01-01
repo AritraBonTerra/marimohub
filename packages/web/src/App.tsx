@@ -311,7 +311,6 @@ function AppContent({ initialRoutes }: { initialRoutes: InitialRoutes }) {
 				</Suspense>
 			</AppErrorBoundary>
 
-			<Toaster />
 			<SessionStopDialog />
 		</>
 	);
@@ -328,6 +327,8 @@ function App({ initialRoutes = defaultRoutes }: { initialRoutes?: InitialRoutes 
 						<AppContent initialRoutes={initialRoutes} />
 					</AuthGate>
 				</AuthProvider>
+				{/* Outside the gate, so signed-out visitors of public apps see toasts too. */}
+				<Toaster />
 			</ThemeProvider>
 		</AppErrorBoundary>
 	);

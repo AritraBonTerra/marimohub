@@ -615,6 +615,44 @@ describe('Public app links', () => {
 		},
 	);
 
+	it('tells a visitor who joins late how long the shared session has left', async () => {
+		const { bucket, project, notebook } = await setupProjectAndNotebook();
+		const client = createTestApi({
+			bucket,
+			compute: makeFakeCompute(),
+			deps: { publicApps: makePublicConfig({ maxLifetimeMs: Millis.minutes(30) }) },
+		});
+		await publishLink(client, project.id, notebook.id, { slug: 'late' });
+		vi.useFakeTimers({ toFake: ['Date'] });
+		try {
+			const opened = Date.now();
+			const first = await openVisit(client, 'late');
+			expect(first.session_seconds_remaining).toBeGreaterThan(29 * 60);
+			expect(first.session_seconds_remaining).toBeLessThanOrEqual(30 * 60);
+
+			vi.setSystemTime(opened + Millis.minutes(10));
+			const second = await openVisit(client, 'late');
+			expect(second.sandbox_url).toBe(first.sandbox_url);
+			for (const [method, path] of [
+				['GET', 'current'],
+				['POST', 'heartbeat'],
+			] as const) {
+				const visit = await expectOk(
+					await client.app.request(`/api/public/v1/visits/${path}`, {
+						method,
+						headers: { [PUBLIC_VISIT_TOKEN_HEADER]: second.visit_token },
+					}),
+					PublicAppVisitSchema.parse,
+				);
+				expect(visit.session_seconds_remaining).toBeLessThanOrEqual(20 * 60);
+				expect(visit.session_seconds_remaining).toBeGreaterThan(19 * 60);
+			}
+			expect(second.session_seconds_remaining).toBeLessThanOrEqual(20 * 60);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it('throttles a client by its rightmost X-Forwarded-For hop while other clients succeed', async () => {
 		const { bucket, project, notebook } = await setupProjectAndNotebook();
 		const client = createTestApi({ bucket, deps: { publicApps: makePublicConfig() } });

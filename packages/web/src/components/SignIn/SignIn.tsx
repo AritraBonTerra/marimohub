@@ -31,7 +31,7 @@ const AUTH_ERROR_MESSAGES: Record<string, string> = {
  * When the OIDC callback rejected the attempt (e.g. a disallowed email domain),
  * it redirects here with `?auth_error=<code>`, which we surface inline.
  */
-export function SignIn() {
+export function SignIn({ message = 'Sign in to access your notebooks.' }: { message?: string }) {
 	const { signIn } = useAuth();
 	const { support_url } = useBranding();
 	const [searchParams] = useSearchParams();
@@ -48,7 +48,7 @@ export function SignIn() {
 			<div className="flex w-full max-w-sm flex-col items-center gap-6 rounded-xl border bg-card p-8 text-center shadow-md">
 				<div className="flex flex-col gap-1.5">
 					<h1 className="text-lg font-semibold">Sign in</h1>
-					<p className="text-sm text-muted-foreground">Sign in to access your notebooks.</p>
+					<p className="text-sm text-muted-foreground">{message}</p>
 				</div>
 
 				{errorMessage && (

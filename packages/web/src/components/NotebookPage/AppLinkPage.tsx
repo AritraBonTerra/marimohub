@@ -2,7 +2,7 @@ import { Suspense } from 'react';
 import { useParams } from 'react-router-dom';
 import { useDeepLinkQuery } from '@/api/deepLinks';
 import { useCapabilitiesQuery } from '@/api/hooks';
-import { usePublicAppQuery } from '@/api/publicApps';
+import { isPublicAppNotFound, usePublicAppQuery } from '@/api/publicApps';
 import { isNotFoundError } from '@/api/request';
 import { Button } from '@/components/ui/Button';
 import { AppEntryPage } from '@/components/Apps/AppEntryPage';
@@ -29,19 +29,25 @@ export function AppLinkPage() {
 		}
 	}
 
+	// A failed public lookup says nothing about whether the link exists.
+	const publicError =
+		notFound && !isPublicAppNotFound(publicFallback.error) ? publicFallback.error : null;
 	if (query.isError) {
+		const missing = notFound && !publicError;
 		return (
 			<div className="flex min-h-dvh flex-col items-center justify-center gap-3 p-6" role="alert">
 				<h1 className="text-lg font-semibold">
-					{isNotFoundError(query.error) ? 'App link not found' : 'Unable to open app'}
+					{missing ? 'App link not found' : 'Unable to open app'}
 				</h1>
 				<p className="text-sm text-muted-foreground">
-					{isNotFoundError(query.error)
+					{missing
 						? 'This link is unavailable or you do not have access.'
-						: query.error.message}
+						: (publicError ?? query.error).message}
 				</p>
-				{!isNotFoundError(query.error) && (
-					<Button onPress={() => void query.refetch()}>Try again</Button>
+				{!missing && (
+					<Button onPress={() => void (publicError ? publicFallback : query).refetch()}>
+						Try again
+					</Button>
 				)}
 			</div>
 		);

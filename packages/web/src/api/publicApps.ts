@@ -14,6 +14,7 @@ const appVisit = timing.extend({
 	status: z.enum(['starting', 'running', 'ended']),
 	sandbox_url: z.string().nullable(),
 	visit_token: z.string(),
+	session_seconds_remaining: z.number().nonnegative().optional(),
 });
 const publicError = z.object({ error: z.object({ code: z.string(), message: z.string() }) });
 

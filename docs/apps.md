@@ -237,7 +237,8 @@ Key isolation guarantees:
   are enabled with an unsupported backend. New visitors do not join a
   sandbox in its last 5 minutes
   (or the last half of a lifetime under 10 minutes); they get another sandbox
-  when capacity allows. The per-version limit excludes these aging sandboxes,
+  when capacity allows. Visitors see when their session ends from 5 minutes before
+  the limit, and can reopen the app afterwards. The per-version limit excludes these aging sandboxes,
   but both the original and its replacement count toward the deployment cap.
 - **Stopping a public sandbox.** Project editors can stop a public
   sandbox from the project page. Visitors can reopen the app while its link is

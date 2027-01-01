@@ -236,6 +236,13 @@ describe('App routes', () => {
 			expect(await screen.findByTitle('Public Sales App')).toBeInTheDocument();
 		});
 
+		it('confirms a copied link to signed-out visitors', async () => {
+			const user = setupUser();
+			open('/app/team/sales', () => jsonError('UNAUTHORIZED', 'Sign in', 401));
+			await user.click(await screen.findByRole('button', { name: 'Copy app link' }));
+			expect(await screen.findByText('App link copied')).toBeInTheDocument();
+		});
+
 		it.each(blocked)('asks for sign-in on a private link after %s', async (_name, me) => {
 			open('/app/team/sales', me, false);
 			expect(await screen.findByRole('heading', { name: 'Sign in' })).toBeVisible();

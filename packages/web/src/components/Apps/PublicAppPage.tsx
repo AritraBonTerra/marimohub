@@ -1,5 +1,5 @@
-import { useEffect } from 'react';
-import { Copy } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Copy, LoaderCircle } from 'lucide-react';
 import { useMatch } from 'react-router-dom';
 import { toast } from 'sonner';
 import { isPublicAppNotFound, usePublicAppQuery } from '@/api/publicApps';
@@ -30,7 +30,10 @@ export function PublicAppLinkPage() {
 	// A failed background refetch keeps its data; unmounting the visit would restart it unasked.
 	if (!query.data) {
 		if (!query.error || isPublicAppNotFound(query.error)) {
-			return <SignIn />;
+			// The API answers alike for private, withdrawn, and unknown links, so this cannot say which.
+			return (
+				<SignIn message="This link isn’t publicly available. Check the link, or sign in if you have access." />
+			);
 		}
 		return (
 			<div className="flex min-h-dvh flex-col items-center justify-center gap-3 p-6" role="alert">
@@ -43,11 +46,38 @@ export function PublicAppLinkPage() {
 	return <PublicAppPage app={query.data} isSignedIn={false} />;
 }
 
+const END_NOTICE_MS = 5 * 60_000;
+
+function SessionEndNotice({ endsAt }: { endsAt: number | null }) {
+	const [visible, setVisible] = useState(false);
+	useEffect(() => {
+		if (endsAt === null) return;
+		const timer = window.setTimeout(
+			() => setVisible(true),
+			Math.max(0, endsAt - END_NOTICE_MS - Date.now()),
+		);
+		return () => window.clearTimeout(timer);
+	}, [endsAt]);
+
+	// Always mounted, so screen readers announce the notice when it appears.
+	return (
+		<output className="block text-center text-sm">
+			{visible && endsAt !== null && (
+				<span className="block border-b bg-muted px-4 py-2">
+					This session ends at{' '}
+					{new Date(endsAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}. You can
+					reopen the app after that.
+				</span>
+			)}
+		</output>
+	);
+}
+
 export function PublicAppPage({ app, isSignedIn }: { app: PublicAppInfo; isSignedIn: boolean }) {
 	const { signIn } = useAuth();
 	const { theme } = useTheme();
 	const { copy } = useCopyToClipboard();
-	const { sandboxUrl, isProvisioning, error, ended, start } = usePublicAppVisit(
+	const { sandboxUrl, isProvisioning, isBusy, endsAt, error, ended, start } = usePublicAppVisit(
 		app.slug,
 		app.heartbeat_interval_seconds,
 	);
@@ -108,25 +138,34 @@ export function PublicAppPage({ app, isSignedIn }: { app: PublicAppInfo; isSigne
 							? 'This app is currently busy. Try again shortly.'
 							: error
 								? error.message
-								: 'This app session has ended.'}
+								: ended === 'expired'
+									? 'This session reached its time limit. Open the app to start a new one.'
+									: 'This app session has ended.'}
 					</p>
 					<Button onPress={start}>{error ? 'Retry' : 'Open app'}</Button>
 				</div>
 			) : isProvisioning || !src ? (
-				<output className="flex flex-1 items-center justify-center p-6 text-sm text-muted-foreground">
-					Starting app…
+				<output className="flex flex-1 items-center justify-center gap-2 p-6 text-sm text-muted-foreground">
+					<LoaderCircle
+						className="size-4 animate-spin motion-reduce:animate-none"
+						aria-hidden="true"
+					/>
+					{isBusy ? 'This app is busy. Trying again shortly…' : 'Starting app…'}
 				</output>
 			) : (
-				<div className="min-h-0 flex-1">
-					<NotebookFrame
-						key={frameKey}
-						src={src}
-						retrySrc={latestSrc}
-						sandboxUrl={sandboxUrl ?? undefined}
-						onQuery={onQuery}
-						title={app.title}
-					/>
-				</div>
+				<>
+					<SessionEndNotice endsAt={endsAt} />
+					<div className="min-h-0 flex-1">
+						<NotebookFrame
+							key={frameKey}
+							src={src}
+							retrySrc={latestSrc}
+							sandboxUrl={sandboxUrl ?? undefined}
+							onQuery={onQuery}
+							title={app.title}
+						/>
+					</div>
+				</>
 			)}
 		</div>
 	);

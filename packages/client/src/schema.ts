@@ -3318,6 +3318,8 @@ export interface components {
 			visit_token: string;
 			heartbeat_interval_seconds: number;
 			startup_timeout_seconds: number;
+			/** @description Time left before the shared session reaches its lifetime limit. Visitors who join a running session get less than the full lifetime. */
+			session_seconds_remaining?: number;
 		};
 		Me: {
 			groups: string[];
